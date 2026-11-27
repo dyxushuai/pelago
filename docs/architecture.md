@@ -32,7 +32,9 @@ Safety (FR1–FR2) never reads a wall clock or timing parameter:
   live keys and removing closed generations whose tombstone `< rev`.
 
 ### Watch Stream Lifecycle (`pelago-watch`)
-- `Creating(start_rev)` -> if `start_rev > 0 && start_rev <= compacted_rev` -> `Canceled(compact_rev)`
-- `Creating(start_rev)` -> emits `Created` -> if `start_rev` in `(compacted_rev, current_rev]` -> replays historical events -> `Live(next_rev = current_rev + 1)`
+- `Creating(start_rev)` -> if `key` is empty or `watch_id` is duplicate/negative -> `Rejected(watch_id = -1, created = true, canceled = true)`
+- `Creating(start_rev)` -> emits `Created` -> if `start_rev > 0 && start_rev < compacted_rev` -> `Canceled(compact_rev)`
+- `Creating(start_rev)` -> if `start_rev` in `[compacted_rev, current_rev]` -> replays historical events -> `Live(next_rev = current_rev + 1)`
 - `Live` -> on commit at `rev >= next_rev` -> delivers filtered events, advances `next_rev = rev + 1`
-- `Live` -> on `Cancel` or channel closed or compaction overtaking slow consumer -> `Canceled`
+- `Live` -> on peer snapshot install -> replays `[next_rev, snap.rev]` if `next_rev >= snap.compacted_rev`, else `Canceled(snap.compacted_rev)`
+- `Live` -> on `Cancel`, slow-consumer eviction, channel closed, or compaction overtaking `next_rev` -> `Canceled`

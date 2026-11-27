@@ -8,16 +8,16 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use pelago_mvcc::{Applied, Command, Store};
 use pelago_watch::WatchHub;
-use quepaxa::{Action, DropReason, Input, OutboundClass, ProposalId, Replica, Slot, Timestamp};
+use quepaxa::{Input, OutboundClass, ProposalId, Replica, Slot, Timestamp};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, warn};
 
 use crate::disk_writer::{DiskJob, run_disk_writer};
-use crate::events::{Ev, ReadTask};
+use crate::events::{Ev, ReadTask, cluster_id_u64, map_quepaxa_err};
 use crate::lease_schedule::LeaseSchedule;
 use crate::transport::{PeerFrame, PeerLink};
-use crate::wal::{SnapshotStore, Wal, decode_node_snapshot, encode_node_snapshot};
-use crate::{LeaseTtlReply, MemberInfo, NodeError, StatusInfo};
+use crate::wal::{SnapshotStore, Wal, decode_node_snapshot};
+use crate::{MemberInfo, NodeError, StatusInfo};
 
 pub(crate) struct RuntimeConfig {
     pub(crate) cluster_id: [u8; 16],
@@ -29,20 +29,21 @@ pub(crate) struct RuntimeConfig {
 }
 
 pub(crate) struct ReplicaRuntime {
-    cfg: RuntimeConfig,
+    pub(crate) cfg: RuntimeConfig,
     start: Instant,
-    replica: Replica,
-    store: Store,
-    watch_hub: WatchHub,
-    lease_schedule: LeaseSchedule,
-    peers: HashMap<u32, PeerLink>,
-    disk_tx: std_mpsc::Sender<DiskJob>,
-    applied: u64,
-    last_snapshot: u64,
-    snapshotting: bool,
+    pub(crate) replica: Replica,
+    pub(crate) store: Store,
+    pub(crate) watch_hub: WatchHub,
+    pub(crate) lease_schedule: LeaseSchedule,
+    pub(crate) peers: HashMap<u32, PeerLink>,
+    pub(crate) disk_tx: std_mpsc::Sender<DiskJob>,
+    pub(crate) applied: u64,
+    pub(crate) last_snapshot: u64,
+    pub(crate) snapshotting: bool,
+    pending_peer_snap: Option<u64>,
     own_snapshot: Option<(u64, Bytes)>,
-    pending_writes: HashMap<ProposalId, oneshot::Sender<Result<Applied, NodeError>>>,
-    pending_reads: HashMap<ProposalId, ReadTask>,
+    pub(crate) pending_writes: HashMap<ProposalId, oneshot::Sender<Result<Applied, NodeError>>>,
+    pub(crate) pending_reads: HashMap<ProposalId, ReadTask>,
     last_progress_tick: Instant,
 }
 
@@ -98,6 +99,7 @@ impl ReplicaRuntime {
             applied,
             last_snapshot: applied,
             snapshotting: false,
+            pending_peer_snap: None,
             own_snapshot,
             pending_writes: HashMap::new(),
             pending_reads: HashMap::new(),
@@ -117,7 +119,7 @@ impl ReplicaRuntime {
         Ok((rt, writer_handle))
     }
 
-    fn now_ts(&self) -> Timestamp {
+    pub(crate) fn now_ts(&self) -> Timestamp {
         Timestamp(self.start.elapsed().as_nanos() as u64)
     }
 
@@ -240,31 +242,53 @@ impl ReplicaRuntime {
                     );
                 }
             }
-            Ev::Peer(PeerFrame::SnapshotResponse { data, .. }) => {
-                match decode_node_snapshot(&data) {
-                    Ok(snap) => {
-                        if snap.through + 1 > self.applied {
-                            let now = self.now_ts();
-                            if self
-                                .replica
-                                .install_snapshot(now, Slot(snap.through), snap.core.clone())
-                                .is_ok()
-                            {
-                                self.store = snap.store;
-                                self.lease_schedule.seed(&self.store.list_leases(), Instant::now());
-                                self.applied = snap.through + 1;
-                                self.last_snapshot = self.applied;
-                                self.own_snapshot = Some((snap.through, data.clone()));
-                                let _ = self.disk_tx.send(DiskJob::SaveSnapshot {
-                                    through: snap.through,
-                                    core: snap.core,
-                                    bytes: data,
-                                });
-                                self.drain_actions();
+            Ev::Peer(PeerFrame::SnapshotResponse { data, .. }) => match decode_node_snapshot(&data)
+            {
+                Ok(snap) => {
+                    if snap.through + 1 > self.applied
+                        && self.pending_peer_snap.is_none_or(|t| snap.through > t)
+                    {
+                        self.pending_peer_snap = Some(snap.through);
+                        // Durably persist snapshot.bin BEFORE calling `Replica::install_snapshot`
+                        // so the checkpoint WAL truncation never outruns snapshot durability.
+                        let _ = self
+                            .disk_tx
+                            .send(DiskJob::SavePeerSnapshot { snap: Box::new(snap), bytes: data });
+                    }
+                }
+                Err(e) => warn!("node {}: ignoring invalid peer snapshot: {e}", self.cfg.id),
+            },
+            Ev::PeerSnapshotDone { snap, bytes, saved } => {
+                if self.pending_peer_snap.is_some_and(|t| t <= snap.through) {
+                    self.pending_peer_snap = None;
+                }
+                if !saved {
+                    return;
+                }
+                if snap.through + 1 > self.applied {
+                    let now = self.now_ts();
+                    match self.replica.install_snapshot(now, Slot(snap.through), snap.core) {
+                        Ok(true) => {
+                            self.store = snap.store;
+                            self.watch_hub.on_snapshot(&self.store);
+                            self.lease_schedule.seed(&self.store.list_leases(), Instant::now());
+                            self.applied = snap.through + 1;
+                            self.last_snapshot = self.applied;
+                            if self.own_snapshot.as_ref().is_none_or(|(t, _)| snap.through > *t) {
+                                self.own_snapshot = Some((snap.through, bytes));
                             }
+                            self.drain_actions();
+                        }
+                        Ok(false) => {
+                            debug!(
+                                "node {}: peer snapshot at slot {} went stale in transit",
+                                self.cfg.id, snap.through
+                            );
+                        }
+                        Err(e) => {
+                            warn!("node {}: install_snapshot failed: {e}", self.cfg.id);
                         }
                     }
-                    Err(e) => warn!("node {}: ignoring invalid peer snapshot: {e}", self.cfg.id),
                 }
             }
             Ev::Persisted { id, ok } => {
@@ -273,14 +297,18 @@ impl ReplicaRuntime {
                 let _ = self.replica.handle(now, input);
                 self.drain_actions();
             }
-            Ev::SnapshotSaved { through, core, bytes } => {
+            Ev::LocalSnapshotDone { through, core, bytes, saved } => {
                 self.snapshotting = false;
-                self.own_snapshot = Some((through, bytes));
-                let now = self.now_ts();
-                if let Err(e) = self.replica.compact(now, Slot(through), core) {
-                    warn!("node {}: replica.compact failed: {e}", self.cfg.id);
+                if saved {
+                    if self.own_snapshot.as_ref().is_none_or(|(t, _)| through > *t) {
+                        self.own_snapshot = Some((through, bytes));
+                    }
+                    let now = self.now_ts();
+                    if let Err(e) = self.replica.compact(now, Slot(through), core) {
+                        warn!("node {}: replica.compact failed: {e}", self.cfg.id);
+                    }
+                    self.drain_actions();
                 }
-                self.drain_actions();
             }
             Ev::Propose { cmd, reply } => {
                 let now = self.now_ts();
@@ -307,8 +335,8 @@ impl ReplicaRuntime {
             Ev::LeaseList { reply } => {
                 self.start_read_barrier(ReadTask::LeaseList { reply });
             }
-            Ev::WatchCreate { spec, tx, reply } => {
-                let wid = self.watch_hub.create(&self.store, spec, tx);
+            Ev::WatchCreate { spec, sink, reply } => {
+                let wid = self.watch_hub.create(&self.store, spec, sink);
                 let _ = reply.send(wid);
             }
             Ev::WatchCancel { watch_id, reply } => {
@@ -355,196 +383,15 @@ impl ReplicaRuntime {
                 let _ = reply.send(list);
             }
             Ev::TriggerSnapshot { reply } => {
-                if self.applied > 0 && !self.snapshotting {
+                if self.applied > 0
+                    && self.applied == self.replica.emitted_index()
+                    && !self.snapshotting
+                {
                     self.schedule_snapshot();
                 }
                 let _ = reply.send(Ok(self.store.revision()));
             }
             Ev::Shutdown => {}
         }
-    }
-
-    fn start_read_barrier(&mut self, task: ReadTask) {
-        let now = self.now_ts();
-        match self.replica.read_barrier(now) {
-            Ok(id) => {
-                self.pending_reads.insert(id, task);
-                self.drain_actions();
-            }
-            Err(e) => {
-                let err = map_quepaxa_err(e);
-                match task {
-                    ReadTask::Range { reply, .. } => {
-                        let _ = reply.send(Err(err));
-                    }
-                    ReadTask::LeaseTtl { reply, .. } => {
-                        let _ = reply.send(Err(err));
-                    }
-                    ReadTask::LeaseList { reply } => {
-                        let _ = reply.send(Err(err));
-                    }
-                }
-            }
-        }
-    }
-
-    fn drain_actions(&mut self) {
-        let mut actions = Vec::new();
-        self.replica.poll_actions(&mut actions);
-        let me = self.replica.id();
-        let inc = self.replica.incarnation();
-
-        for action in actions {
-            match action {
-                Action::Send(outbound) => {
-                    if let Some(link) = self.peers.get(&outbound.to.0) {
-                        link.send_outbound(outbound);
-                    }
-                }
-                Action::Persist { id, records, then, replace } => {
-                    let _ = self.disk_tx.send(DiskJob::Persist { id, records, then, replace });
-                }
-                Action::Commit { slot, entries } => {
-                    if slot.0 < self.applied {
-                        continue;
-                    }
-                    self.applied = slot.0 + 1;
-                    let now_inst = Instant::now();
-                    for entry in entries {
-                        let res = match Command::decode(&entry.payload) {
-                            Ok(cmd) => match self.store.apply(&cmd) {
-                                Ok(applied) => {
-                                    self.watch_hub.on_commit(applied.revision, &applied.events);
-                                    if let Some(cr) = applied.compacted_rev {
-                                        self.watch_hub.on_compact(applied.revision, cr);
-                                    }
-                                    if let Some(lc) = applied.lease_change {
-                                        self.lease_schedule.on_change(lc, now_inst);
-                                    }
-                                    Ok(applied)
-                                }
-                                Err(e) => Err(NodeError::Mvcc(e)),
-                            },
-                            Err(e) => Err(NodeError::Mvcc(e)),
-                        };
-                        if entry.origin == me
-                            && entry.incarnation == inc
-                            && let Some(tx) = self.pending_writes.remove(&entry.id)
-                        {
-                            let _ = tx.send(res);
-                        }
-                    }
-                    if !self.snapshotting
-                        && self.cfg.snapshot_every > 0
-                        && self.applied >= self.last_snapshot + self.cfg.snapshot_every
-                    {
-                        self.schedule_snapshot();
-                    }
-                }
-                Action::Committed { id, .. } => {
-                    // Already answered during `Action::Commit` unless resolved via snapshot install.
-                    if let Some(tx) = self.pending_writes.remove(&id) {
-                        let _ = tx.send(Err(NodeError::UnknownOutcome));
-                    }
-                }
-                Action::ReadReady { id, .. } => {
-                    if let Some(task) = self.pending_reads.remove(&id) {
-                        self.exec_read_task(task);
-                    }
-                }
-                Action::SnapshotNeeded { peer, .. } => {
-                    if let Some(link) = self.peers.get(&peer.0) {
-                        link.send_frame(
-                            PeerFrame::SnapshotRequest { from: self.cfg.id },
-                            OutboundClass::Control,
-                        );
-                    }
-                }
-                Action::Dropped { id, reason } => {
-                    let err = map_drop_reason(reason);
-                    if let Some(tx) = self.pending_writes.remove(&id) {
-                        let _ = tx.send(Err(err.clone()));
-                    }
-                    if let Some(task) = self.pending_reads.remove(&id) {
-                        match task {
-                            ReadTask::Range { reply, .. } => {
-                                let _ = reply.send(Err(err));
-                            }
-                            ReadTask::LeaseTtl { reply, .. } => {
-                                let _ = reply.send(Err(err));
-                            }
-                            ReadTask::LeaseList { reply } => {
-                                let _ = reply.send(Err(err));
-                            }
-                        }
-                    }
-                }
-                Action::Reconfigured { epoch, from, members } => {
-                    debug!("node {}: epoch {epoch} at slot {}: {members:?}", self.cfg.id, from.0);
-                }
-                Action::Retired { epoch } => {
-                    warn!("node {}: retired at epoch {epoch}", self.cfg.id);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn exec_read_task(&self, task: ReadTask) {
-        match task {
-            ReadTask::Range { req, reply } => {
-                let _ = reply.send(self.store.range(&req).map_err(NodeError::Mvcc));
-            }
-            ReadTask::LeaseTtl { id, include_keys, reply } => {
-                let revision = self.store.revision();
-                let now = Instant::now();
-                let out = match self.store.lease_info(id, include_keys) {
-                    Some(info) => {
-                        let remaining_ttl_secs = self
-                            .lease_schedule
-                            .remaining_ttl_secs(id, now)
-                            .unwrap_or(info.ttl_secs);
-                        LeaseTtlReply { revision, info: Some(info), remaining_ttl_secs }
-                    }
-                    None => LeaseTtlReply { revision, info: None, remaining_ttl_secs: -1 },
-                };
-                let _ = reply.send(Ok(out));
-            }
-            ReadTask::LeaseList { reply } => {
-                let rev = self.store.revision();
-                let _ = reply.send(Ok((rev, self.store.list_leases())));
-            }
-        }
-    }
-
-    fn schedule_snapshot(&mut self) {
-        let through = self.applied - 1;
-        let core = self.replica.core_state();
-        let bytes = encode_node_snapshot(through, &core, &self.store);
-        self.last_snapshot = self.applied;
-        self.snapshotting = true;
-        let _ = self.disk_tx.send(DiskJob::SaveSnapshot { through, core, bytes });
-    }
-}
-
-pub(crate) fn cluster_id_u64(id: [u8; 16]) -> u64 {
-    let mut b = [0u8; 8];
-    b.copy_from_slice(&id[..8]);
-    u64::from_le_bytes(b)
-}
-
-fn map_quepaxa_err(e: quepaxa::Error) -> NodeError {
-    match e {
-        quepaxa::Error::Busy => NodeError::Busy,
-        quepaxa::Error::PayloadTooLarge => NodeError::PayloadTooLarge,
-        quepaxa::Error::Fenced => NodeError::Fenced,
-        other => NodeError::Consensus(other.to_string()),
-    }
-}
-
-fn map_drop_reason(reason: DropReason) -> NodeError {
-    match reason {
-        DropReason::Fenced => NodeError::Fenced,
-        _ => NodeError::UnknownOutcome,
     }
 }

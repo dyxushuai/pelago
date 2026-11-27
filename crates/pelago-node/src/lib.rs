@@ -1,6 +1,7 @@
 //! QuePaxa consensus node runtime hosting `pelago-mvcc`, `pelago-watch`, WAL, snapshots,
 //! TCP peer mesh, and deterministic lease expiration.
 
+mod apply;
 mod disk_writer;
 mod events;
 mod lease_schedule;
@@ -15,13 +16,13 @@ use std::thread;
 use std::time::Duration;
 
 use pelago_mvcc::{Applied, Command, Error as MvccError, LeaseInfo, RangeReq, RangeResp};
-use pelago_watch::{WatchMessage, WatchSpec};
+use pelago_watch::{WatchSink, WatchSpec};
 use quepaxa::{Config as QuepaxaConfig, NodeId, Replica, Timestamp};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::events::Ev;
-use crate::runtime::{ReplicaRuntime, RuntimeConfig, cluster_id_u64};
+use crate::events::{Ev, cluster_id_u64};
+use crate::runtime::{ReplicaRuntime, RuntimeConfig};
 use crate::transport::PeerMesh;
 use crate::wal::{SnapshotStore, Wal};
 
@@ -218,14 +219,10 @@ impl NodeHandle {
     /// # Errors
     ///
     /// Returns [`NodeError::Stopped`] if the node is shutting down.
-    pub async fn create_watch(
-        &self,
-        spec: WatchSpec,
-        tx: mpsc::Sender<WatchMessage>,
-    ) -> Result<i64, NodeError> {
+    pub async fn create_watch(&self, spec: WatchSpec, sink: WatchSink) -> Result<i64, NodeError> {
         let (reply, rx) = oneshot::channel();
         self.events_tx
-            .send(Ev::WatchCreate { spec, tx, reply })
+            .send(Ev::WatchCreate { spec, sink, reply })
             .await
             .map_err(|_| NodeError::Stopped)?;
         rx.await.map_err(|_| NodeError::Stopped)

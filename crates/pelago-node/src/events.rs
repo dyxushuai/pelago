@@ -2,11 +2,12 @@
 
 use bytes::Bytes;
 use pelago_mvcc::{Applied, Command, LeaseInfo, RangeReq, RangeResp};
-use pelago_watch::{WatchMessage, WatchSpec};
-use quepaxa::PersistId;
-use tokio::sync::{mpsc, oneshot};
+use pelago_watch::{WatchSink, WatchSpec};
+use quepaxa::{DropReason, PersistId};
+use tokio::sync::oneshot;
 
 use crate::transport::PeerFrame;
+use crate::wal::NodeSnapshot;
 use crate::{LeaseTtlReply, MemberInfo, NodeError, StatusInfo};
 
 /// Events fed into the single-owner replica loop.
@@ -16,10 +17,16 @@ pub(crate) enum Ev {
         id: PersistId,
         ok: bool,
     },
-    SnapshotSaved {
+    LocalSnapshotDone {
         through: u64,
         core: Bytes,
         bytes: Bytes,
+        saved: bool,
+    },
+    PeerSnapshotDone {
+        snap: Box<NodeSnapshot>,
+        bytes: Bytes,
+        saved: bool,
     },
     Propose {
         cmd: Command,
@@ -40,7 +47,7 @@ pub(crate) enum Ev {
     },
     WatchCreate {
         spec: WatchSpec,
-        tx: mpsc::Sender<WatchMessage>,
+        sink: WatchSink,
         reply: oneshot::Sender<i64>,
     },
     WatchCancel {
@@ -79,4 +86,26 @@ pub(crate) enum ReadTask {
     LeaseList {
         reply: oneshot::Sender<Result<(i64, Vec<LeaseInfo>), NodeError>>,
     },
+}
+
+pub(crate) fn cluster_id_u64(id: [u8; 16]) -> u64 {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&id[..8]);
+    u64::from_le_bytes(b)
+}
+
+pub(crate) fn map_quepaxa_err(e: quepaxa::Error) -> NodeError {
+    match e {
+        quepaxa::Error::Busy => NodeError::Busy,
+        quepaxa::Error::PayloadTooLarge => NodeError::PayloadTooLarge,
+        quepaxa::Error::Fenced => NodeError::Fenced,
+        other => NodeError::Consensus(other.to_string()),
+    }
+}
+
+pub(crate) fn map_drop_reason(reason: DropReason) -> NodeError {
+    match reason {
+        DropReason::Fenced => NodeError::Fenced,
+        _ => NodeError::UnknownOutcome,
+    }
 }

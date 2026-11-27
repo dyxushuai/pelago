@@ -10,15 +10,18 @@ const MAX_TXN_DEPTH: usize = 16;
 
 impl Store {
     pub(crate) fn eval_txn(&mut self, req: &TxnReq) -> Result<(TxnResp, Vec<MvccEvent>), Error> {
-        self.validate_txn(req, 0)?;
-        let succeeded = self.eval_compares(&req.compare);
+        let mut put_keys = BTreeSet::new();
+        let mut del_ranges = Vec::new();
+        self.validate_txn(req, 0, &mut put_keys, &mut del_ranges)?;
+        let base_rev = self.revision;
+        let succeeded = self.eval_compares(&req.compare, base_rev);
         let branch = if succeeded { &req.success } else { &req.failure };
-        self.preflight_branch(branch)?;
-        let will_mutate = self.branch_mutates(branch);
+        self.preflight_branch(branch, base_rev)?;
+        let will_mutate = self.branch_mutates(branch, base_rev);
         let next_main = if will_mutate { self.revision + 1 } else { self.revision };
         let mut sub = 0i64;
         let mut events = Vec::new();
-        let responses = self.exec_branch(branch, next_main, &mut sub, &mut events)?;
+        let responses = self.exec_branch(branch, base_rev, next_main, &mut sub, &mut events)?;
         if will_mutate {
             self.revision = next_main;
         }
@@ -26,7 +29,13 @@ impl Store {
         Ok((resp, events))
     }
 
-    fn validate_txn(&self, req: &TxnReq, depth: usize) -> Result<(), Error> {
+    fn validate_txn<'a>(
+        &self,
+        req: &'a TxnReq,
+        depth: usize,
+        put_keys: &mut BTreeSet<&'a [u8]>,
+        del_ranges: &mut Vec<KeyRange>,
+    ) -> Result<(), Error> {
         if depth > MAX_TXN_DEPTH {
             return Err(Error::TxnTooDeep);
         }
@@ -35,14 +44,32 @@ impl Store {
                 return Err(Error::EmptyKey);
             }
         }
-        self.validate_branch(&req.success, depth)?;
-        self.validate_branch(&req.failure, depth)?;
+        // Success and failure branches are mutually exclusive, so each checks against the
+        // outer branch's writes independently; their union is propagated back to prevent
+        // subsequent outer sibling ops from colliding with either nested branch.
+        let base_del_len = del_ranges.len();
+        let mut s_puts = put_keys.clone();
+        let mut s_dels = del_ranges.clone();
+        self.validate_branch(&req.success, depth, &mut s_puts, &mut s_dels)?;
+
+        let mut f_puts = put_keys.clone();
+        let mut f_dels = del_ranges.clone();
+        self.validate_branch(&req.failure, depth, &mut f_puts, &mut f_dels)?;
+
+        put_keys.extend(s_puts);
+        put_keys.extend(f_puts);
+        del_ranges.extend_from_slice(&s_dels[base_del_len..]);
+        del_ranges.extend_from_slice(&f_dels[base_del_len..]);
         Ok(())
     }
 
-    fn validate_branch(&self, ops: &[TxnOp], depth: usize) -> Result<(), Error> {
-        let mut put_keys: BTreeSet<&[u8]> = BTreeSet::new();
-        let mut del_ranges: Vec<KeyRange> = Vec::new();
+    fn validate_branch<'a>(
+        &self,
+        ops: &'a [TxnOp],
+        depth: usize,
+        put_keys: &mut BTreeSet<&'a [u8]>,
+        del_ranges: &mut Vec<KeyRange>,
+    ) -> Result<(), Error> {
         for op in ops {
             match op {
                 TxnOp::Range(r) => {
@@ -71,22 +98,22 @@ impl Store {
                     }
                     del_ranges.push(range);
                 }
-                TxnOp::Txn(nested) => self.validate_txn(nested, depth + 1)?,
+                TxnOp::Txn(nested) => self.validate_txn(nested, depth + 1, put_keys, del_ranges)?,
             }
         }
         Ok(())
     }
 
-    fn eval_compares(&self, compares: &[Compare]) -> bool {
-        compares.iter().all(|c| self.eval_one_compare(c))
+    fn eval_compares(&self, compares: &[Compare], base_rev: i64) -> bool {
+        compares.iter().all(|c| self.eval_one_compare(c, base_rev))
     }
 
-    fn eval_one_compare(&self, c: &Compare) -> bool {
+    fn eval_one_compare(&self, c: &Compare, base_rev: i64) -> bool {
         if c.range_end.is_empty() {
-            return compare_kv(self.latest_kv(&c.key), &c.target, c.op);
+            return compare_kv(self.kv_at(&c.key, base_rev), &c.target, c.op);
         }
         let range = KeyRange::new(c.key.clone(), c.range_end.clone());
-        let matching = self.live_kvs_in_range(&range);
+        let matching = self.live_kvs_in_range_at(&range, base_rev);
         if matching.is_empty() {
             return compare_kv(None, &c.target, c.op);
         }
@@ -95,7 +122,7 @@ impl Store {
 
     /// Verifies that every operation in the chosen branch can succeed before any mutation
     /// is applied, guaranteeing all-or-nothing transaction atomicity.
-    fn preflight_branch(&self, ops: &[TxnOp]) -> Result<(), Error> {
+    fn preflight_branch(&self, ops: &[TxnOp], base_rev: i64) -> Result<(), Error> {
         for op in ops {
             match op {
                 TxnOp::Range(r) => {
@@ -112,7 +139,7 @@ impl Store {
                     }
                 }
                 TxnOp::Put(p) => {
-                    let prev = self.latest_kv(&p.key);
+                    let prev = self.kv_at(&p.key, base_rev);
                     if (p.ignore_value || p.ignore_lease) && prev.is_none() {
                         return Err(Error::KeyNotFound);
                     }
@@ -124,9 +151,9 @@ impl Store {
                 }
                 TxnOp::DeleteRange(_) => {}
                 TxnOp::Txn(nested) => {
-                    let nested_ok = self.eval_compares(&nested.compare);
+                    let nested_ok = self.eval_compares(&nested.compare, base_rev);
                     let sub_ops = if nested_ok { &nested.success } else { &nested.failure };
-                    self.preflight_branch(sub_ops)?;
+                    self.preflight_branch(sub_ops, base_rev)?;
                 }
             }
         }
@@ -135,21 +162,21 @@ impl Store {
 
     /// Pre-checks whether executing `ops` will perform at least one mutation (so all
     /// operations in the txn can share one bumped main revision, matching etcd v3).
-    fn branch_mutates(&self, ops: &[TxnOp]) -> bool {
+    fn branch_mutates(&self, ops: &[TxnOp], base_rev: i64) -> bool {
         for op in ops {
             match op {
                 TxnOp::Range(_) => {}
                 TxnOp::Put(_) => return true,
                 TxnOp::DeleteRange(d) => {
                     let range = KeyRange::new(d.key.clone(), d.range_end.clone());
-                    if !self.live_kvs_in_range(&range).is_empty() {
+                    if !self.live_kvs_in_range_at(&range, base_rev).is_empty() {
                         return true;
                     }
                 }
                 TxnOp::Txn(nested) => {
-                    let nested_ok = self.eval_compares(&nested.compare);
+                    let nested_ok = self.eval_compares(&nested.compare, base_rev);
                     let sub_ops = if nested_ok { &nested.success } else { &nested.failure };
-                    if self.branch_mutates(sub_ops) {
+                    if self.branch_mutates(sub_ops, base_rev) {
                         return true;
                     }
                 }
@@ -161,6 +188,7 @@ impl Store {
     fn exec_branch(
         &mut self,
         ops: &[TxnOp],
+        base_rev: i64,
         main_rev: i64,
         sub: &mut i64,
         events: &mut Vec<MvccEvent>,
@@ -169,7 +197,8 @@ impl Store {
         for op in ops {
             match op {
                 TxnOp::Range(r) => {
-                    // Range inside a txn sees the state as of the txn's revision.
+                    // Range inside a txn reads the pre-txn snapshot (`base_rev`), matching etcd v3,
+                    // while its response header carries the txn's resulting `main_rev`.
                     let mut resp = self.range(r)?;
                     resp.revision = main_rev;
                     out.push(TxnOpResp::Range(resp));
@@ -186,9 +215,9 @@ impl Store {
                     out.push(TxnOpResp::DeleteRange(resp));
                 }
                 TxnOp::Txn(nested) => {
-                    let nested_ok = self.eval_compares(&nested.compare);
+                    let nested_ok = self.eval_compares(&nested.compare, base_rev);
                     let sub_ops = if nested_ok { &nested.success } else { &nested.failure };
-                    let responses = self.exec_branch(sub_ops, main_rev, sub, events)?;
+                    let responses = self.exec_branch(sub_ops, base_rev, main_rev, sub, events)?;
                     out.push(TxnOpResp::Txn(TxnResp {
                         revision: main_rev,
                         succeeded: nested_ok,

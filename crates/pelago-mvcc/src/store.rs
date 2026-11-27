@@ -260,12 +260,22 @@ impl Store {
         Ok(batches)
     }
 
-    pub(crate) fn latest_kv(&self, key: &[u8]) -> Option<&KeyValue> {
-        self.keys.get(key)?.latest()
+    pub(crate) fn kv_at(&self, key: &[u8], rev: i64) -> Option<&KeyValue> {
+        self.keys.get(key)?.get_at(rev)
     }
 
     pub(crate) fn live_kvs_in_range(&self, range: &KeyRange) -> Vec<&KeyValue> {
-        self.keys.range(range.btree_bounds()).filter_map(|(_, hist)| hist.latest()).collect()
+        let Some(bounds) = range.btree_bounds() else {
+            return Vec::new();
+        };
+        self.keys.range(bounds).filter_map(|(_, hist)| hist.latest()).collect()
+    }
+
+    pub(crate) fn live_kvs_in_range_at(&self, range: &KeyRange, rev: i64) -> Vec<&KeyValue> {
+        let Some(bounds) = range.btree_bounds() else {
+            return Vec::new();
+        };
+        self.keys.range(bounds).filter_map(|(_, hist)| hist.get_at(rev)).collect()
     }
 
     pub(crate) fn put_at(
@@ -399,7 +409,7 @@ impl Store {
         if rev > self.revision {
             return Err(Error::FutureRevision { current_rev: self.revision });
         }
-        if rev < self.compacted_rev {
+        if rev < 0 || (self.compacted_rev > 0 && rev <= self.compacted_rev) {
             return Err(Error::Compacted { compacted_rev: self.compacted_rev });
         }
         self.compacted_rev = rev;

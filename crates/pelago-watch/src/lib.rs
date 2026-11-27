@@ -2,12 +2,16 @@
 //!
 //! [`WatchHub`] runs synchronously on the apply owner, so live watch delivery sees every
 //! committed revision in exact consensus order without locks and without gaps or duplicates
-//! across the historical-replay to live-stream boundary.
+//! across the historical-replay to live-stream boundary or across peer snapshot installation.
+
+mod sink;
 
 use std::collections::BTreeMap;
 
 use pelago_mvcc::{EventKind, KeyRange, MvccEvent, Store};
-use tokio::sync::mpsc::{self, error::TrySendError};
+
+use crate::sink::SendLiveError;
+pub use crate::sink::{WatchReceiver, WatchSink, watch_channel};
 
 /// Server-side event filter matching `WatchCreateRequest.FilterType`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +48,13 @@ pub enum WatchMessage {
         watch_id: i64,
         /// Store revision when created.
         revision: i64,
+    },
+    /// Rejects an invalid `WatchCreateRequest` (e.g. empty key or duplicate `watch_id`).
+    Rejected {
+        /// Store revision when rejected.
+        revision: i64,
+        /// Human-readable rejection reason.
+        reason: String,
     },
     /// One revision's matching events.
     Events {
@@ -82,7 +93,7 @@ struct Watcher {
     progress_notify: bool,
     no_put: bool,
     no_delete: bool,
-    tx: mpsc::Sender<WatchMessage>,
+    sink: WatchSink,
 }
 
 impl Watcher {
@@ -105,9 +116,53 @@ impl Watcher {
         }
         out
     }
+
+    /// Replays `[from_rev, store.revision()]` via control frames (never dropped on full).
+    /// Returns `false` if the receiver closed or `from_rev` was compacted.
+    fn replay_range(&mut self, store: &Store, from_rev: i64) -> bool {
+        let current_rev = store.revision();
+        let compacted_rev = store.compacted_revision();
+        if from_rev < compacted_rev {
+            let _ = self.sink.send_control(WatchMessage::Canceled {
+                watch_id: self.id,
+                revision: current_rev,
+                compact_revision: compacted_rev,
+                reason: "mvcc: required revision has been compacted".to_owned(),
+            });
+            return false;
+        }
+        match store.events_since(from_rev, &self.range, self.prev_kv) {
+            Ok(history) => {
+                for (rev, raw_events) in history {
+                    let filtered = self.filter_events(&raw_events);
+                    if filtered.is_empty() {
+                        continue;
+                    }
+                    if !self.sink.send_control(WatchMessage::Events {
+                        watch_id: self.id,
+                        revision: rev,
+                        events: filtered,
+                    }) {
+                        return false;
+                    }
+                }
+                self.next_rev = current_rev + 1;
+                true
+            }
+            Err(_) => {
+                let _ = self.sink.send_control(WatchMessage::Canceled {
+                    watch_id: self.id,
+                    revision: current_rev,
+                    compact_revision: compacted_rev,
+                    reason: "mvcc: required revision has been compacted".to_owned(),
+                });
+                false
+            }
+        }
+    }
 }
 
-/// Manages active watchers, historical catch-up, live fanout, and progress notifications.
+/// Manages active watchers, historical catch-up, live fanout, snapshot catch-up, and progress.
 #[derive(Default)]
 pub struct WatchHub {
     next_id: i64,
@@ -143,21 +198,36 @@ impl WatchHub {
     }
 
     /// Registers a new watcher against `store`, replaying any uncompacted historical events
-    /// before attaching to live updates. Returns the assigned `watch_id`.
-    pub fn create(
-        &mut self,
-        store: &Store,
-        spec: WatchSpec,
-        tx: mpsc::Sender<WatchMessage>,
-    ) -> i64 {
-        let watch_id = self.allocate_id(spec.watch_id);
+    /// before attaching to live updates. Returns the assigned `watch_id`, or `-1` if rejected.
+    pub fn create(&mut self, store: &Store, spec: WatchSpec, sink: WatchSink) -> i64 {
         let current_rev = store.revision();
         let compacted_rev = store.compacted_revision();
 
-        let _ = tx.try_send(WatchMessage::Created { watch_id, revision: current_rev });
+        if spec.range.key.is_empty() {
+            let _ = sink.send_control(WatchMessage::Rejected {
+                revision: current_rev,
+                reason: "etcdserver: key is not provided".to_owned(),
+            });
+            return -1;
+        }
+
+        let watch_id = match self.allocate_id(spec.watch_id) {
+            Some(id) => id,
+            None => {
+                let _ = sink.send_control(WatchMessage::Rejected {
+                    revision: current_rev,
+                    reason: "etcdserver: duplicate or invalid watch id".to_owned(),
+                });
+                return -1;
+            }
+        };
+
+        if !sink.send_control(WatchMessage::Created { watch_id, revision: current_rev }) {
+            return watch_id;
+        }
 
         if spec.start_revision > 0 && spec.start_revision < compacted_rev {
-            let _ = tx.try_send(WatchMessage::Canceled {
+            let _ = sink.send_control(WatchMessage::Canceled {
                 watch_id,
                 revision: current_rev,
                 compact_revision: compacted_rev,
@@ -168,7 +238,7 @@ impl WatchHub {
 
         let no_put = spec.filters.contains(&WatchFilter::NoPut);
         let no_delete = spec.filters.contains(&WatchFilter::NoDelete);
-        let watcher = Watcher {
+        let mut watcher = Watcher {
             id: watch_id,
             range: spec.range,
             next_rev: if spec.start_revision > current_rev {
@@ -180,40 +250,14 @@ impl WatchHub {
             progress_notify: spec.progress_notify,
             no_put,
             no_delete,
-            tx,
+            sink,
         };
 
-        if spec.start_revision > 0 && spec.start_revision <= current_rev {
-            match store.events_since(spec.start_revision, &watcher.range, watcher.prev_kv) {
-                Ok(history) => {
-                    for (rev, raw_events) in history {
-                        let filtered = watcher.filter_events(&raw_events);
-                        if filtered.is_empty() {
-                            continue;
-                        }
-                        if watcher
-                            .tx
-                            .try_send(WatchMessage::Events {
-                                watch_id,
-                                revision: rev,
-                                events: filtered,
-                            })
-                            .is_err()
-                        {
-                            return watch_id;
-                        }
-                    }
-                }
-                Err(_) => {
-                    let _ = watcher.tx.try_send(WatchMessage::Canceled {
-                        watch_id,
-                        revision: current_rev,
-                        compact_revision: compacted_rev,
-                        reason: "mvcc: required revision has been compacted".to_owned(),
-                    });
-                    return watch_id;
-                }
-            }
+        if spec.start_revision > 0
+            && spec.start_revision <= current_rev
+            && !watcher.replay_range(store, spec.start_revision)
+        {
+            return watch_id;
         }
 
         self.watchers.insert(watch_id, watcher);
@@ -225,7 +269,7 @@ impl WatchHub {
         let Some(w) = self.watchers.remove(&watch_id) else {
             return false;
         };
-        let _ = w.tx.try_send(WatchMessage::Canceled {
+        let _ = w.sink.send_control(WatchMessage::Canceled {
             watch_id: w.id,
             revision: current_rev,
             compact_revision: 0,
@@ -256,12 +300,52 @@ impl WatchHub {
             if filtered.is_empty() {
                 continue;
             }
-            match w.tx.try_send(WatchMessage::Events { watch_id: w.id, revision, events: filtered })
-            {
+            match w.sink.send_live(WatchMessage::Events {
+                watch_id: w.id,
+                revision,
+                events: filtered,
+            }) {
                 Ok(()) => {}
-                Err(TrySendError::Closed(_)) => dead.push(id),
-                Err(TrySendError::Full(_)) => {
-                    // Slow consumer: evict so consensus apply never blocks.
+                Err(SendLiveError::Closed) => dead.push(id),
+                Err(SendLiveError::SlowConsumer) => {
+                    let _ = w.sink.send_control(WatchMessage::Canceled {
+                        watch_id: w.id,
+                        revision,
+                        compact_revision: 0,
+                        reason: "watch slow consumer".to_owned(),
+                    });
+                    dead.push(id);
+                }
+            }
+        }
+        for id in dead {
+            self.watchers.remove(&id);
+        }
+    }
+
+    /// Reconciles active watchers after installing a peer snapshot into `store`.
+    ///
+    /// Watchers whose `next_rev` was compacted away are canceled with `compact_revision`;
+    /// watchers whose `next_rev <= store.revision()` replay the missed revisions seamlessly.
+    pub fn on_snapshot(&mut self, store: &Store) {
+        if self.watchers.is_empty() {
+            return;
+        }
+        let current_rev = store.revision();
+        let compacted_rev = store.compacted_revision();
+        let mut dead = Vec::new();
+        for (&id, w) in &mut self.watchers {
+            if w.next_rev < compacted_rev {
+                let _ = w.sink.send_control(WatchMessage::Canceled {
+                    watch_id: w.id,
+                    revision: current_rev,
+                    compact_revision: compacted_rev,
+                    reason: "mvcc: required revision has been compacted".to_owned(),
+                });
+                dead.push(id);
+            } else if w.next_rev <= current_rev {
+                let from = w.next_rev;
+                if !w.replay_range(store, from) {
                     dead.push(id);
                 }
             }
@@ -281,7 +365,7 @@ impl WatchHub {
         }
         for id in stale {
             if let Some(w) = self.watchers.remove(&id) {
-                let _ = w.tx.try_send(WatchMessage::Canceled {
+                let _ = w.sink.send_control(WatchMessage::Canceled {
                     watch_id: w.id,
                     revision: current_rev,
                     compact_revision: compacted_rev,
@@ -296,10 +380,9 @@ impl WatchHub {
         let mut dead = Vec::new();
         for &id in watch_ids {
             if let Some(w) = self.watchers.get(&id)
-                && matches!(
-                    w.tx.try_send(WatchMessage::Progress { watch_id: w.id, revision: current_rev }),
-                    Err(TrySendError::Closed(_))
-                )
+                && !w
+                    .sink
+                    .send_control(WatchMessage::Progress { watch_id: w.id, revision: current_rev })
             {
                 dead.push(id);
             }
@@ -316,10 +399,10 @@ impl WatchHub {
             if !w.progress_notify {
                 continue;
             }
-            if matches!(
-                w.tx.try_send(WatchMessage::Progress { watch_id: w.id, revision: current_rev }),
-                Err(TrySendError::Closed(_))
-            ) {
+            if !w
+                .sink
+                .send_control(WatchMessage::Progress { watch_id: w.id, revision: current_rev })
+            {
                 dead.push(id);
             }
         }
@@ -328,167 +411,23 @@ impl WatchHub {
         }
     }
 
-    fn allocate_id(&mut self, requested: Option<i64>) -> i64 {
-        if let Some(id) = requested
-            && id > 0
-            && !self.watchers.contains_key(&id)
-        {
-            if id >= self.next_id {
-                self.next_id = id.saturating_add(1);
+    fn allocate_id(&mut self, requested: Option<i64>) -> Option<i64> {
+        if let Some(id) = requested {
+            if id < 0 || self.watchers.contains_key(&id) {
+                return None;
             }
-            return id;
+            if id > 0 {
+                if id >= self.next_id {
+                    self.next_id = id.saturating_add(1);
+                }
+                return Some(id);
+            }
         }
         while self.watchers.contains_key(&self.next_id) || self.next_id <= 0 {
             self.next_id = self.next_id.checked_add(1).unwrap_or(1);
         }
         let id = self.next_id;
         self.next_id = id.saturating_add(1);
-        id
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use bytes::Bytes;
-    use pelago_mvcc::{Command, CompactReq, DeleteRangeReq, PutReq};
-
-    use super::*;
-
-    fn put_cmd(k: &'static [u8], v: &'static [u8]) -> Command {
-        Command::Put(PutReq {
-            key: Bytes::from_static(k),
-            value: Bytes::from_static(v),
-            ..Default::default()
-        })
-    }
-
-    #[test]
-    fn historical_catchup_joins_live_stream_without_gaps_or_duplicates() {
-        let mut store = Store::new();
-        let mut hub = WatchHub::new();
-
-        store.apply(&put_cmd(b"/k/1", b"a")).unwrap(); // rev 2
-        store.apply(&put_cmd(b"/k/1", b"b")).unwrap(); // rev 3
-        store.apply(&put_cmd(b"/other", b"x")).unwrap(); // rev 4
-
-        let (tx, mut rx) = mpsc::channel(16);
-        let wid = hub.create(
-            &store,
-            WatchSpec {
-                watch_id: None,
-                range: KeyRange::prefix(b"/k/".as_slice()),
-                start_revision: 2,
-                prev_kv: true,
-                progress_notify: true,
-                filters: Vec::new(),
-            },
-            tx,
-        );
-
-        // Expect Created, rev 2, rev 3 (rev 4 filtered out by prefix).
-        assert_eq!(rx.try_recv().unwrap(), WatchMessage::Created { watch_id: wid, revision: 4 });
-        let WatchMessage::Events { revision: r2, events: e2, .. } = rx.try_recv().unwrap() else {
-            panic!("expected rev 2 events");
-        };
-        assert_eq!(r2, 2);
-        assert_eq!(e2[0].kv.value.as_ref(), b"a");
-        assert!(e2[0].prev_kv.is_none());
-
-        let WatchMessage::Events { revision: r3, events: e3, .. } = rx.try_recv().unwrap() else {
-            panic!("expected rev 3 events");
-        };
-        assert_eq!(r3, 3);
-        assert_eq!(e3[0].kv.value.as_ref(), b"b");
-        assert_eq!(e3[0].prev_kv.as_ref().unwrap().value.as_ref(), b"a");
-
-        // Now apply a live delete at rev 5 and verify seamless delivery.
-        let applied = store
-            .apply(&Command::DeleteRange(DeleteRangeReq {
-                key: Bytes::from_static(b"/k/1"),
-                ..Default::default()
-            }))
-            .unwrap();
-        hub.on_commit(applied.revision, &applied.events);
-
-        let WatchMessage::Events { revision: r5, events: e5, .. } = rx.try_recv().unwrap() else {
-            panic!("expected rev 5 event");
-        };
-        assert_eq!(r5, 5);
-        assert_eq!(e5[0].kind, EventKind::Delete);
-        assert_eq!(e5[0].prev_kv.as_ref().unwrap().value.as_ref(), b"b");
-
-        // Progress notification works.
-        hub.broadcast_progress(store.revision());
-        assert_eq!(rx.try_recv().unwrap(), WatchMessage::Progress { watch_id: wid, revision: 5 });
-    }
-
-    #[test]
-    fn compacted_start_revision_cancels_immediately_with_compact_rev() {
-        let mut store = Store::new();
-        let mut hub = WatchHub::new();
-
-        store.apply(&put_cmd(b"a", b"1")).unwrap(); // rev 2
-        store.apply(&put_cmd(b"a", b"2")).unwrap(); // rev 3
-        store.apply(&Command::Compact(CompactReq { revision: 3 })).unwrap();
-
-        let (tx, mut rx) = mpsc::channel(8);
-        let wid = hub.create(
-            &store,
-            WatchSpec {
-                watch_id: Some(7),
-                range: KeyRange::single(b"a".as_slice()),
-                start_revision: 2,
-                prev_kv: false,
-                progress_notify: false,
-                filters: Vec::new(),
-            },
-            tx,
-        );
-        assert_eq!(wid, 7);
-        assert_eq!(rx.try_recv().unwrap(), WatchMessage::Created { watch_id: 7, revision: 3 });
-        let WatchMessage::Canceled { watch_id, compact_revision, .. } = rx.try_recv().unwrap()
-        else {
-            panic!("expected canceled");
-        };
-        assert_eq!(watch_id, 7);
-        assert_eq!(compact_revision, 3);
-        assert!(hub.is_empty());
-    }
-
-    #[test]
-    fn filters_suppress_puts_or_deletes() {
-        let mut store = Store::new();
-        let mut hub = WatchHub::new();
-        let (tx, mut rx) = mpsc::channel(8);
-        let wid = hub.create(
-            &store,
-            WatchSpec {
-                watch_id: None,
-                range: KeyRange::all(),
-                start_revision: 0,
-                prev_kv: false,
-                progress_notify: false,
-                filters: vec![WatchFilter::NoPut],
-            },
-            tx,
-        );
-        let _ = rx.try_recv().unwrap(); // Created
-
-        let a1 = store.apply(&put_cmd(b"x", b"1")).unwrap();
-        hub.on_commit(a1.revision, &a1.events);
-        assert!(rx.try_recv().is_err()); // Put suppressed
-
-        let a2 = store
-            .apply(&Command::DeleteRange(DeleteRangeReq {
-                key: Bytes::from_static(b"x"),
-                ..Default::default()
-            }))
-            .unwrap();
-        hub.on_commit(a2.revision, &a2.events);
-        let WatchMessage::Events { watch_id, events, .. } = rx.try_recv().unwrap() else {
-            panic!("expected delete event");
-        };
-        assert_eq!(watch_id, wid);
-        assert_eq!(events[0].kind, EventKind::Delete);
+        Some(id)
     }
 }

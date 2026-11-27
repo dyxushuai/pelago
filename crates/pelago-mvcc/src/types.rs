@@ -78,18 +78,21 @@ impl KeyRange {
         candidate >= self.key.as_ref() && candidate < self.range_end.as_ref()
     }
 
-    /// Returns `BTreeMap::range` bounds equivalent to [`Self::matches`].
-    pub(crate) fn btree_bounds(&self) -> (Bound<Bytes>, Bound<Bytes>) {
+    /// Returns `BTreeMap::range` bounds equivalent to [`Self::matches`], or `None` if empty.
+    pub(crate) fn btree_bounds(&self) -> Option<(Bound<Bytes>, Bound<Bytes>)> {
         if self.range_end.is_empty() {
-            return (Bound::Included(self.key.clone()), Bound::Included(self.key.clone()));
+            return Some((Bound::Included(self.key.clone()), Bound::Included(self.key.clone())));
         }
         if self.range_end.as_ref() == b"\0" {
             if self.key.as_ref() == b"\0" {
-                return (Bound::Unbounded, Bound::Unbounded);
+                return Some((Bound::Unbounded, Bound::Unbounded));
             }
-            return (Bound::Included(self.key.clone()), Bound::Unbounded);
+            return Some((Bound::Included(self.key.clone()), Bound::Unbounded));
         }
-        (Bound::Included(self.key.clone()), Bound::Excluded(self.range_end.clone()))
+        if self.key.as_ref() >= self.range_end.as_ref() {
+            return None;
+        }
+        Some((Bound::Included(self.key.clone()), Bound::Excluded(self.range_end.clone())))
     }
 }
 
@@ -177,6 +180,9 @@ pub enum Error {
     /// Lease TTL must be positive.
     #[error("lease TTL must be positive, got {0}")]
     InvalidTtl(i64),
+    /// Requested explicit lease ID must be non-negative.
+    #[error("invalid lease ID: {0}")]
+    InvalidLeaseId(i64),
     /// Nested transaction exceeded maximum nesting depth.
     #[error("transaction nesting depth exceeded")]
     TxnTooDeep,

@@ -7,7 +7,7 @@ use pelago_proto::etcdserverpb::watch_server::Watch;
 use pelago_proto::etcdserverpb::{
     WatchCreateRequest, WatchRequest, WatchResponse, watch_create_request, watch_request,
 };
-use pelago_watch::{WatchFilter, WatchMessage, WatchSpec};
+use pelago_watch::{WatchFilter, WatchMessage, WatchSpec, watch_channel};
 use tokio::sync::{mpsc, watch};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
@@ -15,7 +15,8 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::convert::{from_event, header};
 
-const WATCH_BUFFER: usize = 256;
+const GRPC_WATCH_BUFFER: usize = 256;
+const MAX_LIVE_WATCH_QUEUE: usize = 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct WatchService {
@@ -42,8 +43,8 @@ impl Watch for WatchService {
         let mut fwd_sd = self.shutdown.clone();
         let mut req_sd = self.shutdown.clone();
 
-        let (grpc_tx, grpc_rx) = mpsc::channel::<Result<WatchResponse, Status>>(WATCH_BUFFER);
-        let (hub_tx, mut hub_rx) = mpsc::channel::<WatchMessage>(WATCH_BUFFER);
+        let (grpc_tx, grpc_rx) = mpsc::channel::<Result<WatchResponse, Status>>(GRPC_WATCH_BUFFER);
+        let (hub_sink, mut hub_rx) = watch_channel(MAX_LIVE_WATCH_QUEUE);
 
         // Forward WatchHub messages to gRPC response stream until shutdown or disconnect.
         let fwd_node = node.clone();
@@ -84,15 +85,19 @@ impl Watch for WatchService {
                 match req.request_union {
                     Some(watch_request::RequestUnion::CreateRequest(cr)) => {
                         let spec = parse_watch_create(cr);
-                        if let Ok(wid) = node.create_watch(spec, hub_tx.clone()).await {
-                            owned_watches.push(wid);
+                        if let Ok(wid) = node.create_watch(spec, hub_sink.clone()).await {
+                            if wid >= 0 {
+                                owned_watches.push(wid);
+                            }
                         } else {
                             break;
                         }
                     }
                     Some(watch_request::RequestUnion::CancelRequest(cancel)) => {
-                        let _ = node.cancel_watch(cancel.watch_id).await;
-                        owned_watches.retain(|&id| id != cancel.watch_id);
+                        if owned_watches.contains(&cancel.watch_id) {
+                            let _ = node.cancel_watch(cancel.watch_id).await;
+                            owned_watches.retain(|&id| id != cancel.watch_id);
+                        }
                     }
                     Some(watch_request::RequestUnion::ProgressRequest(_)) => {
                         node.request_watch_progress(owned_watches.clone()).await;
@@ -119,7 +124,7 @@ fn parse_watch_create(cr: WatchCreateRequest) -> WatchSpec {
         }
     }
     WatchSpec {
-        watch_id: if cr.watch_id > 0 { Some(cr.watch_id) } else { None },
+        watch_id: if cr.watch_id != 0 { Some(cr.watch_id) } else { None },
         range: KeyRange::new(Bytes::from(cr.key), Bytes::from(cr.range_end)),
         start_revision: cr.start_revision,
         prev_kv: cr.prev_kv,
@@ -137,6 +142,16 @@ fn watch_msg_to_proto(node: &NodeHandle, msg: WatchMessage) -> WatchResponse {
             canceled: false,
             compact_revision: 0,
             cancel_reason: String::new(),
+            fragment: false,
+            events: Vec::new(),
+        },
+        WatchMessage::Rejected { revision, reason } => WatchResponse {
+            header: header(node, revision),
+            watch_id: -1,
+            created: true,
+            canceled: true,
+            compact_revision: 0,
+            cancel_reason: reason,
             fragment: false,
             events: Vec::new(),
         },

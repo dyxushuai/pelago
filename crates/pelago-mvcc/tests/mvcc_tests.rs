@@ -394,3 +394,203 @@ proptest! {
         prop_assert_eq!(restored, s1);
     }
 }
+
+#[test]
+fn inverted_and_equal_key_range_does_not_panic() {
+    let mut store = Store::new();
+    store.apply(&put(b"a", b"1")).unwrap();
+    store.apply(&put(b"m", b"2")).unwrap();
+    store.apply(&put(b"z", b"3")).unwrap();
+
+    // Inverted range [z, a) and empty range [m, m) must return empty, never panic.
+    let inv = store
+        .range(&RangeReq {
+            key: Bytes::from_static(b"z"),
+            range_end: Bytes::from_static(b"a"),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(inv.kvs.is_empty());
+    assert_eq!(inv.count, 0);
+
+    let eq = store
+        .range(&RangeReq {
+            key: Bytes::from_static(b"m"),
+            range_end: Bytes::from_static(b"m"),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(eq.kvs.is_empty());
+
+    let del = store
+        .apply(&Command::DeleteRange(DeleteRangeReq {
+            key: Bytes::from_static(b"z"),
+            range_end: Bytes::from_static(b"a"),
+            prev_kv: true,
+        }))
+        .unwrap();
+    assert_eq!(del.revision, 4);
+    assert!(del.events.is_empty());
+
+    let txn = store
+        .apply(&Command::Txn(TxnReq {
+            compare: vec![Compare {
+                op: CompareOp::Equal,
+                key: Bytes::from_static(b"z"),
+                range_end: Bytes::from_static(b"a"),
+                target: CompareTarget::Version(0),
+            }],
+            success: vec![],
+            failure: vec![],
+        }))
+        .unwrap();
+    let Reply::Txn(t) = txn.reply else { panic!("expected txn") };
+    assert!(t.succeeded);
+}
+
+#[test]
+fn nested_txn_atomicity_and_cross_level_duplicate_key() {
+    let mut store = Store::new();
+
+    // Nested compare must evaluate against pre-txn state, NOT earlier uncommitted Put in same txn.
+    let txn_ok = Command::Txn(TxnReq {
+        compare: vec![],
+        success: vec![
+            TxnOp::Put(PutReq {
+                key: Bytes::from_static(b"k"),
+                value: Bytes::from_static(b"new"),
+                ..Default::default()
+            }),
+            TxnOp::Txn(TxnReq {
+                compare: vec![Compare {
+                    op: CompareOp::Equal,
+                    key: Bytes::from_static(b"k"),
+                    range_end: Bytes::new(),
+                    target: CompareTarget::Value(Bytes::from_static(b"new")),
+                }],
+                success: vec![TxnOp::Put(PutReq {
+                    key: Bytes::from_static(b"k2"),
+                    value: Bytes::from_static(b"bad"),
+                    lease: 999,
+                    ..Default::default()
+                })],
+                failure: vec![],
+            }),
+        ],
+        failure: vec![],
+    });
+    let res = store.apply(&txn_ok).unwrap();
+    assert_eq!(res.revision, 2);
+    // Subsequent write must succeed without any revision invariant panic.
+    let r2 = store.apply(&put(b"k", b"v2")).unwrap();
+    assert_eq!(r2.revision, 3);
+
+    // Cross-level duplicate key (outer Put + nested Put on same key) must be rejected.
+    let dup_nested = Command::Txn(TxnReq {
+        compare: vec![],
+        success: vec![
+            TxnOp::Put(PutReq {
+                key: Bytes::from_static(b"dup"),
+                value: Bytes::from_static(b"1"),
+                ..Default::default()
+            }),
+            TxnOp::Txn(TxnReq {
+                compare: vec![],
+                success: vec![TxnOp::Put(PutReq {
+                    key: Bytes::from_static(b"dup"),
+                    value: Bytes::from_static(b"2"),
+                    ..Default::default()
+                })],
+                failure: vec![],
+            }),
+        ],
+        failure: vec![],
+    });
+    assert_eq!(store.apply(&dup_nested), Err(Error::DuplicateKey));
+
+    // Sibling after nested txn writing same key must also be rejected.
+    let dup_after_nested = Command::Txn(TxnReq {
+        compare: vec![],
+        success: vec![
+            TxnOp::Txn(TxnReq {
+                compare: vec![],
+                success: vec![TxnOp::Put(PutReq {
+                    key: Bytes::from_static(b"dup2"),
+                    value: Bytes::from_static(b"1"),
+                    ..Default::default()
+                })],
+                failure: vec![],
+            }),
+            TxnOp::Put(PutReq {
+                key: Bytes::from_static(b"dup2"),
+                value: Bytes::from_static(b"2"),
+                ..Default::default()
+            }),
+        ],
+        failure: vec![],
+    });
+    assert_eq!(store.apply(&dup_after_nested), Err(Error::DuplicateKey));
+
+    // Mutually exclusive success/failure branches of a nested txn MAY write the same key.
+    let exclusive_ok = Command::Txn(TxnReq {
+        compare: vec![],
+        success: vec![TxnOp::Txn(TxnReq {
+            compare: vec![Compare {
+                op: CompareOp::Equal,
+                key: Bytes::from_static(b"excl"),
+                range_end: Bytes::new(),
+                target: CompareTarget::Version(0),
+            }],
+            success: vec![TxnOp::Put(PutReq {
+                key: Bytes::from_static(b"excl"),
+                value: Bytes::from_static(b"a"),
+                ..Default::default()
+            })],
+            failure: vec![TxnOp::Put(PutReq {
+                key: Bytes::from_static(b"excl"),
+                value: Bytes::from_static(b"b"),
+                ..Default::default()
+            })],
+        })],
+        failure: vec![],
+    });
+    assert!(store.apply(&exclusive_ok).is_ok());
+}
+
+#[test]
+fn lease_negative_id_double_compact_and_malformed_codecs_rejected() {
+    let mut store = Store::new();
+    assert_eq!(
+        store.apply(&Command::LeaseGrant { id: -5, ttl_secs: 10 }),
+        Err(Error::InvalidLeaseId(-5))
+    );
+
+    store.apply(&put(b"a", b"1")).unwrap(); // rev 2
+    store.apply(&put(b"a", b"2")).unwrap(); // rev 3
+    store.apply(&Command::Compact(CompactReq { revision: 3 })).unwrap();
+    // Repeating compaction at or below compacted_rev returns Compacted (matching etcd v3).
+    assert_eq!(
+        store.apply(&Command::Compact(CompactReq { revision: 3 })),
+        Err(Error::Compacted { compacted_rev: 3 })
+    );
+    assert_eq!(
+        store.apply(&Command::Compact(CompactReq { revision: -1 })),
+        Err(Error::Compacted { compacted_rev: 3 })
+    );
+
+    // Malformed command bytes must return Err, never panic.
+    assert!(Command::decode(&[]).is_err());
+    assert!(Command::decode(&[99, 1]).is_err());
+    assert!(Command::decode(&[1, 255]).is_err());
+    let mut valid_with_trailing = put(b"k", b"v").encode().to_vec();
+    valid_with_trailing.push(0xaa);
+    assert!(Command::decode(&valid_with_trailing).is_err());
+
+    // Snapshot with valid CRC but invalid revision bounds (revision = 0) must be rejected.
+    let mut snap = encode_snapshot(&store).to_vec();
+    snap[8..16].copy_from_slice(&0i64.to_le_bytes());
+    let len = snap.len();
+    let crc = crc32fast::hash(&snap[..len - 4]);
+    snap[len - 4..].copy_from_slice(&crc.to_le_bytes());
+    assert!(matches!(decode_snapshot(&snap), Err(SnapshotError::Corrupt(_))));
+}

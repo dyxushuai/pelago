@@ -30,21 +30,23 @@ impl Store {
 
         let range = KeyRange::new(req.key.clone(), req.range_end.clone());
         let mut matched: Vec<KeyValue> = Vec::new();
-        for (_, hist) in self.keys.range(range.btree_bounds()) {
-            let Some(kv) = hist.get_at(target_rev) else { continue };
-            if req.min_mod_revision > 0 && kv.mod_revision < req.min_mod_revision {
-                continue;
+        if let Some(bounds) = range.btree_bounds() {
+            for (_, hist) in self.keys.range(bounds) {
+                let Some(kv) = hist.get_at(target_rev) else { continue };
+                if req.min_mod_revision > 0 && kv.mod_revision < req.min_mod_revision {
+                    continue;
+                }
+                if req.max_mod_revision > 0 && kv.mod_revision > req.max_mod_revision {
+                    continue;
+                }
+                if req.min_create_revision > 0 && kv.create_revision < req.min_create_revision {
+                    continue;
+                }
+                if req.max_create_revision > 0 && kv.create_revision > req.max_create_revision {
+                    continue;
+                }
+                matched.push(kv.clone());
             }
-            if req.max_mod_revision > 0 && kv.mod_revision > req.max_mod_revision {
-                continue;
-            }
-            if req.min_create_revision > 0 && kv.create_revision < req.min_create_revision {
-                continue;
-            }
-            if req.max_create_revision > 0 && kv.create_revision > req.max_create_revision {
-                continue;
-            }
-            matched.push(kv.clone());
         }
 
         let count = i64::try_from(matched.len()).unwrap_or(i64::MAX);

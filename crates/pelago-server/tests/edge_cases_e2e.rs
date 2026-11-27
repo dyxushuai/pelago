@@ -151,3 +151,120 @@ async fn compacted_watch_cancel_lease_revoke_and_put_flags() {
     let _ = grpc_task.await;
     node.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_large_historical_catchup_cross_stream_isolation_and_empty_key() {
+    let (node, sd_tx, grpc_task, _dir, mut client) = start_single_node().await;
+
+    // Create 300 historical revisions (> 256 Watch channel buffer).
+    let first = client.put(b"/bulk/000", b"v0", 0).await.unwrap().header.unwrap().revision;
+    for i in 1..300 {
+        client.put(format!("/bulk/{i:03}"), format!("v{i}"), 0).await.unwrap();
+    }
+
+    // Inverted range against a NON-EMPTY store must return empty Ok, never panic the server.
+    let inv = client
+        .kv_mut()
+        .range(pelago_proto::etcdserverpb::RangeRequest {
+            key: b"z".to_vec(),
+            range_end: b"a".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(inv.kvs.is_empty());
+
+    // Open Watch from `first`: MUST deliver all 300 historical events AND stay live for event 301!
+    let (wtx, wrx) = mpsc::channel(8);
+    wtx.send(WatchRequest {
+        request_union: Some(watch_request::RequestUnion::CreateRequest(WatchCreateRequest {
+            key: b"/bulk/".to_vec(),
+            range_end: pelago_client::prefix_end(b"/bulk/"),
+            start_revision: first,
+            progress_notify: false,
+            filters: Vec::new(),
+            prev_kv: false,
+            watch_id: 0,
+            fragment: false,
+        })),
+    })
+    .await
+    .unwrap();
+    let mut stream_a =
+        client.watch_mut().watch(ReceiverStream::new(wrx)).await.unwrap().into_inner();
+    let created = tokio::time::timeout(Duration::from_secs(3), stream_a.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(created.created);
+    let wid_a = created.watch_id;
+
+    let mut received = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while received < 300 {
+        let msg = tokio::time::timeout_at(deadline, stream_a.next())
+            .await
+            .expect("historical catch-up timed out (watch silently died)")
+            .unwrap()
+            .unwrap();
+        assert!(!msg.canceled, "watch unexpectedly canceled during historical catch-up");
+        received += msg.events.len();
+    }
+    assert_eq!(received, 300);
+
+    // Cross-stream isolation: Stream B must NOT be able to cancel Stream A's watch_id.
+    let (wtx_b, wrx_b) = mpsc::channel(8);
+    wtx_b
+        .send(WatchRequest {
+            request_union: Some(watch_request::RequestUnion::CancelRequest(
+                pelago_proto::etcdserverpb::WatchCancelRequest { watch_id: wid_a },
+            )),
+        })
+        .await
+        .unwrap();
+    let mut stream_b =
+        client.watch_mut().watch(ReceiverStream::new(wrx_b)).await.unwrap().into_inner();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Empty key WatchCreateRequest on Stream B must be rejected cleanly with canceled=true.
+    wtx_b
+        .send(WatchRequest {
+            request_union: Some(watch_request::RequestUnion::CreateRequest(WatchCreateRequest {
+                key: Vec::new(),
+                range_end: Vec::new(),
+                start_revision: 0,
+                progress_notify: false,
+                filters: Vec::new(),
+                prev_kv: false,
+                watch_id: 0,
+                fragment: false,
+            })),
+        })
+        .await
+        .unwrap();
+    let rej = tokio::time::timeout(Duration::from_secs(2), stream_b.next())
+        .await
+        .expect("empty key watch rejection timed out")
+        .unwrap()
+        .unwrap();
+    assert!(rej.canceled);
+    assert_eq!(rej.watch_id, -1);
+
+    // Put #301: Stream A MUST still be alive and receive it!
+    client.put(b"/bulk/300", b"v300", 0).await.unwrap();
+    let live = tokio::time::timeout(Duration::from_secs(3), stream_a.next())
+        .await
+        .expect("stream A died after historical catch-up or cross-stream cancel")
+        .unwrap()
+        .unwrap();
+    assert!(!live.canceled);
+    assert_eq!(live.events[0].kv.as_ref().unwrap().key, b"/bulk/300");
+
+    drop(wtx);
+    drop(wtx_b);
+    let _ = sd_tx.send(());
+    let _ = grpc_task.await;
+    node.shutdown().await;
+}

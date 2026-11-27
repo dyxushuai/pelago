@@ -444,3 +444,121 @@ async fn crash_restart_recovery_with_wal_and_snapshot() {
 
     cluster.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_snapshot_transfer_and_concurrent_burst_snapshot_restart() {
+    // snapshot_every = 3 forces repeated snapshots + quepaxa log compaction.
+    let mut cluster = TestCluster::start(3, 3).await;
+    let mut c0 = cluster.client(0).await;
+
+    // 1. Stop node 1, commit 8 sequential slots on nodes 0 & 2 (no compaction past 0 yet? Actually
+    //    we want node 1 to receive multiple Commit actions in one catch-up batch, then restart it).
+    cluster.stop_member(1).await;
+    for i in 0..8 {
+        c0.put(format!("/catchup/{i:02}"), format!("v-{i}"), 0).await.unwrap();
+    }
+    // Restart node 1 -> catches up slots 0..=7 in a multi-commit batch (exercises snapshot_every),
+    // wait for snapshot.bin to flush, then stop & restart node 1 AGAIN to verify snapshot.bin is valid!
+    cluster.start_member(1).await;
+    let mut c1 = cluster.client(1).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(r) = c1.get_prefix(b"/catchup/").await
+            && r.kvs.len() == 8
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "node 1 failed initial catch-up");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        cluster.dirs[&1].path().join("snapshot.bin").exists(),
+        "node 1 should have written snapshot.bin"
+    );
+    cluster.stop_member(1).await;
+    cluster.start_member(1).await;
+    let mut c1_re = cluster.client(1).await;
+    assert_eq!(c1_re.get_prefix(b"/catchup/").await.unwrap().kvs.len(), 8);
+
+    // 2. Stop node 2 and wipe its data_dir, then commit 10 more sequential slots on nodes 0 & 1
+    //    so both compacted well past slot 0 -> forces Action::SnapshotNeeded -> peer SnapshotResponse!
+    cluster.stop_member(2).await;
+    cluster.dirs.insert(2, tempfile::tempdir().expect("fresh tempdir for lagging node"));
+    for i in 8..18 {
+        c0.put(format!("/catchup/{i:02}"), format!("v-{i}"), 0).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        cluster.dirs[&0].path().join("snapshot.bin").exists(),
+        "node 0 must have compacted snapshot.bin"
+    );
+
+    // Start wiped node 2 -> MUST install peer snapshot from node 0/1 and save snapshot.bin locally!
+    cluster.start_member(2).await;
+    c0.put(b"/catchup/18", b"v-18", 0).await.unwrap();
+
+    let mut c2 = cluster.client(2).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(resp) = c2.get_prefix(b"/catchup/").await
+            && resp.kvs.len() == 19
+            && cluster.dirs[&2].path().join("snapshot.bin").exists()
+        {
+            assert_eq!(resp.kvs[0].value, b"v-0");
+            assert_eq!(resp.kvs[18].value, b"v-18");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "lagging node 2 failed to catch up via peer snapshot"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Restart node 2 again from its peer-installed snapshot.bin to prove restart durability!
+    cluster.stop_member(2).await;
+    cluster.start_member(2).await;
+    let mut c2_re = cluster.client(2).await;
+    assert_eq!(c2_re.get_prefix(b"/catchup/").await.unwrap().kvs.len(), 19);
+
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_commit_catchup_snapshot_is_restartable() {
+    // Nodes 0 & 2 keep full log (snapshot_every = 1000); node 1 snapshots every 3 slots.
+    // Stopping node 1 while 8 slots commit forces node 1 to receive multiple Action::Commit
+    // entries in a single poll_actions batch crossing snapshot_every.
+    let mut cluster = TestCluster::start(3, 1000).await;
+    let mut c0 = cluster.client(0).await;
+
+    cluster.stop_member(1).await;
+    for i in 0..8 {
+        c0.put(format!("/burst/{i:02}"), format!("v-{i}"), 0).await.unwrap();
+    }
+
+    cluster.snapshot_every = 3;
+    cluster.start_member(1).await;
+    let mut c1 = cluster.client(1).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(r) = c1.get_prefix(b"/burst/").await
+            && r.kvs.len() == 8
+            && cluster.dirs[&1].path().join("snapshot.bin").exists()
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "node 1 failed to catch up & snapshot");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Restart node 1 from its newly written snapshot.bin: if schedule_snapshot ran mid-loop
+    // with `through + 1 != core.next`, startup fails with InvalidCoreState!
+    cluster.stop_member(1).await;
+    cluster.start_member(1).await;
+    let mut c1_re = cluster.client(1).await;
+    assert_eq!(c1_re.get_prefix(b"/burst/").await.unwrap().kvs.len(), 8);
+
+    cluster.shutdown().await;
+}

@@ -101,6 +101,9 @@ pub fn decode_snapshot(input: &[u8]) -> Result<Store, SnapshotError> {
     let mut r = SnapReader::new(&body[SNAPSHOT_MAGIC.len()..]);
     let revision = r.i64()?;
     let compacted_rev = r.i64()?;
+    if revision < 1 || compacted_rev < 0 || compacted_rev > revision {
+        return Err(SnapshotError::Corrupt("invalid revision or compacted_rev bounds"));
+    }
 
     let next_id = r.i64()?;
     let lease_count = r.u32()? as usize;
@@ -124,10 +127,15 @@ pub fn decode_snapshot(input: &[u8]) -> Result<Store, SnapshotError> {
         let key = r.bytes()?;
         let entry_count = r.u32()? as usize;
         let mut entries = Vec::with_capacity(entry_count.min(64));
+        let mut prev_rev: Option<Revision> = None;
         for _ in 0..entry_count {
             let main = r.i64()?;
             let sub = r.i64()?;
             let rev = Revision::new(main, sub);
+            if prev_rev.is_some_and(|p| rev <= p) {
+                return Err(SnapshotError::Corrupt("non-monotonic key history revisions"));
+            }
+            prev_rev = Some(rev);
             let tag = r.u8()?;
             let entry = match tag {
                 1 => {

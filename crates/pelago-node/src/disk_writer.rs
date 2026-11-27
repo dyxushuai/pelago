@@ -10,12 +10,18 @@ use tracing::{error, warn};
 
 use crate::events::Ev;
 use crate::transport::PeerLink;
-use crate::wal::{SnapshotStore, Wal};
+use crate::wal::{NodeSnapshot, SnapshotStore, Wal};
 
 pub(crate) enum DiskJob {
     Persist { id: PersistId, records: Vec<Bytes>, then: Vec<Outbound>, replace: bool },
-    SaveSnapshot { through: u64, core: Bytes, bytes: Bytes },
+    SaveLocalSnapshot { through: u64, core: Bytes, bytes: Bytes },
+    SavePeerSnapshot { snap: Box<NodeSnapshot>, bytes: Bytes },
     Stop,
+}
+
+enum SnapJob {
+    Local { through: u64, core: Bytes, bytes: Bytes },
+    Peer { snap: Box<NodeSnapshot>, bytes: Bytes },
 }
 
 /// Persists WAL batches with group commit, releases gated outbound messages strictly after
@@ -38,7 +44,7 @@ pub(crate) fn run_disk_writer(
         let mut last_persist: Option<PersistId> = None;
         let mut ok = true;
         let mut stop = false;
-        let mut snap_jobs: Vec<(u64, Bytes, Bytes)> = Vec::new();
+        let mut snap_jobs: Vec<SnapJob> = Vec::new();
 
         for job in batch {
             match job {
@@ -52,8 +58,11 @@ pub(crate) fn run_disk_writer(
                     then_msgs.extend(then);
                     last_persist = Some(id);
                 }
-                DiskJob::SaveSnapshot { through, core, bytes } => {
-                    snap_jobs.push((through, core, bytes));
+                DiskJob::SaveLocalSnapshot { through, core, bytes } => {
+                    snap_jobs.push(SnapJob::Local { through, core, bytes });
+                }
+                DiskJob::SavePeerSnapshot { snap, bytes } => {
+                    snap_jobs.push(SnapJob::Peer { snap, bytes });
                 }
                 DiskJob::Stop => stop = true,
             }
@@ -76,13 +85,41 @@ pub(crate) fn run_disk_writer(
             }
         }
 
-        for (through, core, bytes) in snap_jobs {
-            match snapshots.save(through, &bytes) {
-                Ok(true) => {
-                    let _ = events_tx.blocking_send(Ev::SnapshotSaved { through, core, bytes });
+        for snap_job in snap_jobs {
+            match snap_job {
+                SnapJob::Local { through, core, bytes } => {
+                    let saved = match snapshots.save(through, &bytes) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            warn!("local snapshot save failed: {e}");
+                            false
+                        }
+                    };
+                    // Always notify runtime so `snapshotting` is never permanently stuck.
+                    if events_tx
+                        .blocking_send(Ev::LocalSnapshotDone { through, core, bytes, saved })
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
-                Ok(false) => {}
-                Err(e) => warn!("snapshot save failed: {e}"),
+                SnapJob::Peer { snap, bytes } => {
+                    let saved = match snapshots.save(snap.through, &bytes) {
+                        Ok(_) => true,
+                        Err(e) => {
+                            error!(
+                                "peer snapshot save failed at slot {}; refusing to install: {e}",
+                                snap.through
+                            );
+                            false
+                        }
+                    };
+                    // Always notify runtime so `pending_peer_snap` is cleared on failure too.
+                    if events_tx.blocking_send(Ev::PeerSnapshotDone { snap, bytes, saved }).is_err()
+                    {
+                        return;
+                    }
+                }
             }
         }
 

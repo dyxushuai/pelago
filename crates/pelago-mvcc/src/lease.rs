@@ -62,6 +62,9 @@ impl LeaseTable {
         if ttl_secs <= 0 {
             return Err(Error::InvalidTtl(ttl_secs));
         }
+        if requested_id < 0 {
+            return Err(Error::InvalidLeaseId(requested_id));
+        }
         let id = if requested_id == 0 {
             while self.leases.contains_key(&self.next_id) || self.next_id <= 0 {
                 self.next_id = self.next_id.checked_add(1).unwrap_or(1);

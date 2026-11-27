@@ -56,6 +56,7 @@ pub(crate) fn mvcc_err(err: MvccError) -> Status {
             Status::failed_precondition("etcdserver: lease already exists")
         }
         MvccError::InvalidTtl(_) => Status::invalid_argument("etcdserver: invalid lease TTL"),
+        MvccError::InvalidLeaseId(_) => Status::invalid_argument("etcdserver: invalid lease ID"),
         MvccError::TxnTooDeep => {
             Status::invalid_argument("etcdserver: too many operations in txn request")
         }
