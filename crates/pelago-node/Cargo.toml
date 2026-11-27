@@ -1,0 +1,25 @@
+[package]
+name = "pelago-node"
+description = "QuePaxa consensus runtime for pelago: durable WAL, snapshots, TCP peer mesh, MVCC apply, Watch, and lease expiry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+crc32fast.workspace = true
+getrandom.workspace = true
+pelago-mvcc.workspace = true
+pelago-watch.workspace = true
+quepaxa.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

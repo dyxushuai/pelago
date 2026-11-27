@@ -1,0 +1,19 @@
+[package]
+name = "pelago-watch"
+description = "Gap-free historical and live Watch hub with filtering and ProgressNotify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pelago-mvcc.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+

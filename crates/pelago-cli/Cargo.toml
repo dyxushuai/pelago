@@ -1,0 +1,30 @@
+[package]
+name = "pelago-cli"
+description = "pelagod daemon and pelagoctl command-line client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "pelagod"
+path = "src/bin/pelagod.rs"
+
+[[bin]]
+name = "pelagoctl"
+path = "src/bin/pelagoctl.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+mimalloc.workspace = true
+pelago-client.workspace = true
+pelago-node.workspace = true
+pelago-proto.workspace = true
+pelago-server.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "pelago-mvcc"
+description = "Pure deterministic MVCC state machine with history, compaction, transactions, and epoch-fenced leases"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+crc32fast.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
