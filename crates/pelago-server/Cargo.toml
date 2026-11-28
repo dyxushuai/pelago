@@ -16,6 +16,7 @@ pelago-mvcc.workspace = true
 pelago-node.workspace = true
 pelago-proto.workspace = true
 pelago-watch.workspace = true
+rustls.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
@@ -24,5 +25,6 @@ tracing.workspace = true
 [dev-dependencies]
 pelago-client.workspace = true
 pelago-node = { path = "../pelago-node", features = ["test-util"] }
+rcgen.workspace = true
 tempfile.workspace = true
 

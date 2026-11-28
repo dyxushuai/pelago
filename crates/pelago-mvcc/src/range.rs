@@ -2,7 +2,8 @@
 
 use bytes::Bytes;
 
-use crate::command::{RangeReq, RangeResp, SortOrder, SortTarget};
+use crate::command::{HashKvResp, RangeReq, RangeResp, SortOrder, SortTarget};
+use crate::key_index::VersionEntry;
 use crate::store::Store;
 use crate::types::{Error, KeyRange, KeyValue};
 
@@ -75,6 +76,61 @@ impl Store {
         }
 
         Ok(RangeResp { revision: self.revision, kvs: matched, more, count })
+    }
+
+    /// Computes a deterministic CRC32 hash of MVCC key-value entries up to `rev`
+    /// (`rev <= 0` hashes through the current revision), matching `Maintenance.HashKV`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Compacted`] or [`Error::FutureRevision`] if `rev` is out of bounds.
+    pub fn hash_kv(&self, rev: i64) -> Result<HashKvResp, Error> {
+        let target_rev = if rev <= 0 {
+            self.revision
+        } else {
+            if rev < self.compacted_rev {
+                return Err(Error::Compacted { compacted_rev: self.compacted_rev });
+            }
+            if rev > self.revision {
+                return Err(Error::FutureRevision { current_rev: self.revision });
+            }
+            rev
+        };
+
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(b"pelago-mvcc-hashkv-v1");
+        hasher.update(&self.compacted_rev.to_le_bytes());
+        for (key, hist) in &self.keys {
+            for (r, entry) in hist.entries() {
+                if r.main > target_rev {
+                    break;
+                }
+                hasher.update(&(key.len() as u64).to_le_bytes());
+                hasher.update(key);
+                hasher.update(&r.main.to_le_bytes());
+                hasher.update(&r.sub.to_le_bytes());
+                match entry {
+                    VersionEntry::Put(kv) => {
+                        hasher.update(&[1]);
+                        hasher.update(&kv.create_revision.to_le_bytes());
+                        hasher.update(&kv.mod_revision.to_le_bytes());
+                        hasher.update(&kv.version.to_le_bytes());
+                        hasher.update(&kv.lease.to_le_bytes());
+                        hasher.update(&(kv.value.len() as u64).to_le_bytes());
+                        hasher.update(&kv.value);
+                    }
+                    VersionEntry::Delete { mod_revision } => {
+                        hasher.update(&[2]);
+                        hasher.update(&mod_revision.to_le_bytes());
+                    }
+                }
+            }
+        }
+        Ok(HashKvResp {
+            revision: self.revision,
+            hash: hasher.finalize(),
+            compact_revision: self.compacted_rev,
+        })
     }
 }
 

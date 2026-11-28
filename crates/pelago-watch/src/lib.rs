@@ -5,13 +5,15 @@
 //! across the historical-replay to live-stream boundary or across peer snapshot installation.
 
 mod sink;
+mod watcher;
 
 use std::collections::BTreeMap;
 
-use pelago_mvcc::{EventKind, KeyRange, MvccEvent, Store};
+use pelago_mvcc::{KeyRange, MvccEvent, Store};
 
 use crate::sink::SendLiveError;
 pub use crate::sink::{WatchReceiver, WatchSink, watch_channel};
+use crate::watcher::{StreamState, Watcher};
 
 /// Opaque identifier isolating each gRPC `Watch` stream's `watch_id` namespace.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -76,7 +78,7 @@ pub enum WatchMessage {
         /// Current committed store revision.
         revision: i64,
     },
-    /// Watcher was canceled by client, compaction, or slow-consumer eviction.
+    /// Watcher was canceled by client or compaction.
     Canceled {
         /// Target watch ID.
         watch_id: i64,
@@ -87,120 +89,13 @@ pub enum WatchMessage {
         /// Human-readable cancellation reason.
         reason: String,
     },
-    /// Fatal stream-level server error (e.g. replica fencing), instructing the gRPC layer
-    /// to terminate the Watch stream with `codes.Unavailable` so clients fail over cleanly.
+    /// Fatal stream-level server error (e.g. replica fencing or slow consumer), instructing
+    /// the gRPC layer to terminate the Watch stream with `codes.Unavailable` so clients fail
+    /// over or reconnect and resume from their last processed revision without silent cancels.
     StreamError {
         /// Human-readable error message.
         reason: String,
     },
-}
-
-struct Watcher {
-    id: i64,
-    range: KeyRange,
-    next_rev: i64,
-    prev_kv: bool,
-    progress_notify: bool,
-    no_put: bool,
-    no_delete: bool,
-    sink: WatchSink,
-}
-
-impl Watcher {
-    fn filter_events(&self, events: &[MvccEvent]) -> Vec<MvccEvent> {
-        let mut out = Vec::new();
-        for ev in events {
-            match ev.kind {
-                EventKind::Put if self.no_put => continue,
-                EventKind::Delete if self.no_delete => continue,
-                _ => {}
-            }
-            if !self.range.matches(&ev.kv.key) {
-                continue;
-            }
-            out.push(MvccEvent {
-                kind: ev.kind,
-                kv: ev.kv.clone(),
-                prev_kv: if self.prev_kv { ev.prev_kv.clone() } else { None },
-            });
-        }
-        out
-    }
-
-    /// Replays `[from_rev, store.revision()]` via control frames (never dropped on full).
-    /// Returns `false` if the receiver closed or `from_rev` was compacted.
-    fn replay_range(&mut self, store: &Store, from_rev: i64) -> bool {
-        let current_rev = store.revision();
-        let compacted_rev = store.compacted_revision();
-        if from_rev < compacted_rev {
-            let _ = self.sink.send_control(WatchMessage::Canceled {
-                watch_id: self.id,
-                revision: current_rev,
-                compact_revision: compacted_rev,
-                reason: "mvcc: required revision has been compacted".to_owned(),
-            });
-            return false;
-        }
-        match store.events_since(from_rev, &self.range, self.prev_kv) {
-            Ok(history) => {
-                for (_rev, raw_events) in history {
-                    let filtered = self.filter_events(&raw_events);
-                    if filtered.is_empty() {
-                        continue;
-                    }
-                    // Header.Revision must stay monotonic at `store.revision()` (matching upstream
-                    // etcd v3 `watchable_store.go`), while each event retains its `mod_revision`.
-                    if !self.sink.send_control(WatchMessage::Events {
-                        watch_id: self.id,
-                        revision: current_rev,
-                        events: filtered,
-                    }) {
-                        return false;
-                    }
-                }
-                self.next_rev = current_rev + 1;
-                true
-            }
-            Err(_) => {
-                let _ = self.sink.send_control(WatchMessage::Canceled {
-                    watch_id: self.id,
-                    revision: current_rev,
-                    compact_revision: compacted_rev,
-                    reason: "mvcc: required revision has been compacted".to_owned(),
-                });
-                false
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-struct StreamState {
-    next_id: i64,
-    sink: Option<WatchSink>,
-    watchers: BTreeMap<i64, Watcher>,
-}
-
-impl StreamState {
-    fn allocate_id(&mut self, requested: Option<i64>) -> Option<i64> {
-        if let Some(id) = requested {
-            if id < 0 || self.watchers.contains_key(&id) {
-                return None;
-            }
-            if id > 0 {
-                if id >= self.next_id {
-                    self.next_id = id.saturating_add(1);
-                }
-                return Some(id);
-            }
-        }
-        while self.watchers.contains_key(&self.next_id) || self.next_id < 0 {
-            self.next_id = self.next_id.checked_add(1).unwrap_or(0);
-        }
-        let id = self.next_id;
-        self.next_id = id.saturating_add(1);
-        Some(id)
-    }
 }
 
 /// Manages active watchers across isolated per-stream namespaces, historical catch-up,
@@ -367,8 +262,10 @@ impl WatchHub {
         if events.is_empty() || self.streams.is_empty() {
             return;
         }
-        for stream in self.streams.values_mut() {
+        let mut slow_streams = Vec::new();
+        for (&stream_id, stream) in &mut self.streams {
             let mut dead = Vec::new();
+            let mut slow = false;
             for (&id, w) in &mut stream.watchers {
                 if revision < w.next_rev {
                     continue;
@@ -386,18 +283,27 @@ impl WatchHub {
                     Ok(()) => {}
                     Err(SendLiveError::Closed) => dead.push(id),
                     Err(SendLiveError::SlowConsumer) => {
-                        let _ = w.sink.send_control(WatchMessage::Canceled {
-                            watch_id: w.id,
-                            revision,
-                            compact_revision: 0,
-                            reason: "watch slow consumer".to_owned(),
-                        });
-                        dead.push(id);
+                        slow = true;
+                        break;
                     }
                 }
             }
-            for id in dead {
-                stream.watchers.remove(&id);
+            if slow {
+                slow_streams.push(stream_id);
+            } else {
+                for id in dead {
+                    stream.watchers.remove(&id);
+                }
+            }
+        }
+        for stream_id in slow_streams {
+            if let Some(stream) = self.streams.remove(&stream_id) {
+                let msg = WatchMessage::StreamError { reason: "watch slow consumer".to_owned() };
+                if let Some(sink) = stream.sink {
+                    let _ = sink.send_control(msg);
+                } else if let Some((_, w)) = stream.watchers.into_iter().next() {
+                    let _ = w.sink.send_control(msg);
+                }
             }
         }
     }

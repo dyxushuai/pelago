@@ -1,5 +1,6 @@
 //! `etcdserverpb.Cluster` and `etcdserverpb.Maintenance` gRPC services.
 
+use pelago_mvcc::{Command, Reply};
 use pelago_node::NodeHandle;
 use pelago_proto::etcdserverpb::cluster_server::Cluster;
 use pelago_proto::etcdserverpb::maintenance_server::Maintenance;
@@ -8,14 +9,18 @@ use pelago_proto::etcdserverpb::{
     HashKvRequest, HashKvResponse, HashRequest, HashResponse, Member, MemberAddRequest,
     MemberAddResponse, MemberListRequest, MemberListResponse, MemberPromoteRequest,
     MemberPromoteResponse, MemberRemoveRequest, MemberRemoveResponse, MemberUpdateRequest,
-    MemberUpdateResponse, StatusRequest, StatusResponse,
+    MemberUpdateResponse, SnapshotRequest, SnapshotResponse, StatusRequest, StatusResponse,
+    alarm_request,
 };
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
 use crate::convert::{header, node_err};
 
 /// Version advertised in `Maintenance.Status` (compatible with etcd v3 clients & kube-apiserver).
 const ETCD_COMPAT_VERSION: &str = "3.5.17-pelago";
+const SNAPSHOT_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ClusterService {
@@ -91,17 +96,75 @@ impl MaintenanceService {
 
 #[tonic::async_trait]
 impl Maintenance for MaintenanceService {
+    type SnapshotStream = ReceiverStream<Result<SnapshotResponse, Status>>;
+
     async fn alarm(
         &self,
-        _request: Request<AlarmRequest>,
+        request: Request<AlarmRequest>,
     ) -> Result<Response<AlarmResponse>, Status> {
-        let status = self.node.status().await.map_err(node_err)?;
-        let alarms = if status.fenced {
-            vec![AlarmMember { member_id: status.member_id, alarm: AlarmType::Corrupt as i32 }]
-        } else {
-            Vec::new()
-        };
-        Ok(Response::new(AlarmResponse { header: header(&self.node, status.revision), alarms }))
+        let req = request.into_inner();
+        let action = alarm_request::AlarmAction::try_from(req.action)
+            .map_err(|_| Status::invalid_argument("unknown alarm action"))?;
+        let alarm_type = AlarmType::try_from(req.alarm)
+            .map_err(|_| Status::invalid_argument("unknown alarm type"))?;
+        let alarm_code = alarm_type as u8;
+
+        match action {
+            alarm_request::AlarmAction::Get => {
+                let (revision, all) = self.node.alarms().await.map_err(node_err)?;
+                let alarms = all
+                    .into_iter()
+                    .filter(|&(m, a)| {
+                        (req.member_id == 0 || m == req.member_id)
+                            && (alarm_code == 0 || a == alarm_code)
+                    })
+                    .map(|(member_id, alarm)| AlarmMember { member_id, alarm: i32::from(alarm) })
+                    .collect();
+                Ok(Response::new(AlarmResponse { header: header(&self.node, revision), alarms }))
+            }
+            alarm_request::AlarmAction::Activate => {
+                if alarm_code == 0 {
+                    let st = self.node.status().await.map_err(node_err)?;
+                    return Ok(Response::new(AlarmResponse {
+                        header: header(&self.node, st.revision),
+                        alarms: Vec::new(),
+                    }));
+                }
+                let target_member =
+                    if req.member_id == 0 { self.node.member_id() } else { req.member_id };
+                let applied = self
+                    .node
+                    .propose(Command::AlarmActivate { member_id: target_member, alarm: alarm_code })
+                    .await
+                    .map_err(node_err)?;
+                let Reply::Alarm { revision, alarms } = applied.reply else {
+                    return Err(Status::internal("unexpected reply for AlarmActivate"));
+                };
+                let alarms = alarms
+                    .into_iter()
+                    .map(|(member_id, alarm)| AlarmMember { member_id, alarm: i32::from(alarm) })
+                    .collect();
+                Ok(Response::new(AlarmResponse { header: header(&self.node, revision), alarms }))
+            }
+            alarm_request::AlarmAction::Deactivate => {
+                let applied = self
+                    .node
+                    .propose(Command::AlarmDeactivate {
+                        member_id: req.member_id,
+                        alarm: alarm_code,
+                    })
+                    .await
+                    .map_err(node_err)?;
+                let Reply::Alarm { revision, alarms } = applied.reply else {
+                    return Err(Status::internal("unexpected reply for AlarmDeactivate"));
+                };
+                let alarms = alarms
+                    .into_iter()
+                    .map(|(member_id, alarm)| AlarmMember { member_id, alarm: i32::from(alarm) })
+                    .collect();
+                Ok(Response::new(AlarmResponse { header: header(&self.node, revision), alarms }))
+            }
+        }
     }
 
     async fn status(
@@ -152,5 +215,44 @@ impl Maintenance for MaintenanceService {
             hash: res.hash,
             compact_revision: res.compact_revision,
         }))
+    }
+
+    async fn snapshot(
+        &self,
+        _request: Request<SnapshotRequest>,
+    ) -> Result<Response<Self::SnapshotStream>, Status> {
+        let (revision, bytes) = self.node.export_snapshot().await.map_err(node_err)?;
+        let hdr = header(&self.node, revision);
+        let (tx, rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            let total = bytes.len();
+            if total == 0 {
+                let _ = tx
+                    .send(Ok(SnapshotResponse {
+                        header: hdr,
+                        remaining_bytes: 0,
+                        blob: Vec::new(),
+                    }))
+                    .await;
+                return;
+            }
+            let mut offset = 0;
+            let mut first = true;
+            while offset < total {
+                let end = (offset + SNAPSHOT_CHUNK_BYTES).min(total);
+                let remaining = (total - end) as u64;
+                let resp = SnapshotResponse {
+                    header: if first { hdr } else { None },
+                    remaining_bytes: remaining,
+                    blob: bytes[offset..end].to_vec(),
+                };
+                first = false;
+                if tx.send(Ok(resp)).await.is_err() {
+                    break;
+                }
+                offset = end;
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
     }
 }

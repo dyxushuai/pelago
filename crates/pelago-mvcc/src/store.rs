@@ -1,12 +1,12 @@
 //! Core MVCC [`Store`] implementation: reads, mutations, compaction, leases, and event replay.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 
 use crate::command::{
-    Applied, Command, CompactReq, DeleteRangeReq, DeleteRangeResp, HashKvResp, LeaseChange, PutReq,
-    PutResp, Reply,
+    Applied, Command, CompactReq, DeleteRangeReq, DeleteRangeResp, LeaseChange, PutReq, PutResp,
+    Reply,
 };
 use crate::key_index::{KeyHistory, VersionEntry};
 use crate::lease::{LeaseInfo, LeaseTable};
@@ -21,6 +21,7 @@ pub struct Store {
     /// Keys touched at each main revision `>= compacted_rev`, for fast historical watch replay.
     pub(crate) rev_index: BTreeMap<i64, Vec<Bytes>>,
     pub(crate) leases: LeaseTable,
+    pub(crate) alarms: BTreeSet<(u64, u8)>,
 }
 
 impl Default for Store {
@@ -39,6 +40,7 @@ impl Store {
             keys: BTreeMap::new(),
             rev_index: BTreeMap::new(),
             leases: LeaseTable::default(),
+            alarms: BTreeSet::new(),
         }
     }
 
@@ -211,7 +213,48 @@ impl Store {
                     compacted_rev: None,
                 })
             }
+            Command::AlarmActivate { member_id, alarm } => {
+                let alarms = if *alarm == 0 {
+                    Vec::new()
+                } else {
+                    self.alarms.insert((*member_id, *alarm));
+                    vec![(*member_id, *alarm)]
+                };
+                Ok(Applied {
+                    revision: self.revision,
+                    reply: Reply::Alarm { revision: self.revision, alarms },
+                    events: Vec::new(),
+                    lease_change: None,
+                    compacted_rev: None,
+                })
+            }
+            Command::AlarmDeactivate { member_id, alarm } => {
+                let removed: Vec<(u64, u8)> = self
+                    .alarms
+                    .iter()
+                    .copied()
+                    .filter(|&(m, a)| {
+                        (*member_id == 0 || m == *member_id) && (*alarm == 0 || a == *alarm)
+                    })
+                    .collect();
+                for item in &removed {
+                    self.alarms.remove(item);
+                }
+                Ok(Applied {
+                    revision: self.revision,
+                    reply: Reply::Alarm { revision: self.revision, alarms: removed },
+                    events: Vec::new(),
+                    lease_change: None,
+                    compacted_rev: None,
+                })
+            }
         }
+    }
+
+    /// Lists all active replicated alarms as `(member_id, alarm_type)` pairs.
+    #[must_use]
+    pub fn alarms(&self) -> Vec<(u64, u8)> {
+        self.alarms.iter().copied().collect()
     }
 
     /// Queries lease details (and optionally attached keys).
@@ -224,61 +267,6 @@ impl Store {
     #[must_use]
     pub fn list_leases(&self) -> Vec<LeaseInfo> {
         self.leases.list()
-    }
-
-    /// Computes a deterministic CRC32 hash of MVCC key-value entries up to `rev`
-    /// (`rev <= 0` hashes through the current revision), matching `Maintenance.HashKV`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Compacted`] or [`Error::FutureRevision`] if `rev` is out of bounds.
-    pub fn hash_kv(&self, rev: i64) -> Result<HashKvResp, Error> {
-        let target_rev = if rev <= 0 {
-            self.revision
-        } else {
-            if rev < self.compacted_rev {
-                return Err(Error::Compacted { compacted_rev: self.compacted_rev });
-            }
-            if rev > self.revision {
-                return Err(Error::FutureRevision { current_rev: self.revision });
-            }
-            rev
-        };
-
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(b"pelago-mvcc-hashkv-v1");
-        hasher.update(&self.compacted_rev.to_le_bytes());
-        for (key, hist) in &self.keys {
-            for (r, entry) in hist.entries() {
-                if r.main > target_rev {
-                    break;
-                }
-                hasher.update(&(key.len() as u64).to_le_bytes());
-                hasher.update(key);
-                hasher.update(&r.main.to_le_bytes());
-                hasher.update(&r.sub.to_le_bytes());
-                match entry {
-                    VersionEntry::Put(kv) => {
-                        hasher.update(&[1]);
-                        hasher.update(&kv.create_revision.to_le_bytes());
-                        hasher.update(&kv.mod_revision.to_le_bytes());
-                        hasher.update(&kv.version.to_le_bytes());
-                        hasher.update(&kv.lease.to_le_bytes());
-                        hasher.update(&(kv.value.len() as u64).to_le_bytes());
-                        hasher.update(&kv.value);
-                    }
-                    VersionEntry::Delete { mod_revision } => {
-                        hasher.update(&[2]);
-                        hasher.update(&mod_revision.to_le_bytes());
-                    }
-                }
-            }
-        }
-        Ok(HashKvResp {
-            revision: self.revision,
-            hash: hasher.finalize(),
-            compact_revision: self.compacted_rev,
-        })
     }
 
     /// Replays historical events matching `range` for revisions in `[start_rev, self.revision]`.

@@ -39,8 +39,8 @@ Safety (FR1–FR2) never reads a wall clock or timing parameter:
 - `Creating(start_rev)` -> if `start_rev` in `[compacted_rev, current_rev]` -> replays historical events -> `Live(next_rev = current_rev + 1)`
 - `Live` -> on commit at `rev >= next_rev` -> delivers filtered events, advances `next_rev = rev + 1`
 - `Live` -> on peer snapshot install -> replays `[next_rev, snap.rev]` if `next_rev >= snap.compacted_rev`, else `Canceled(snap.compacted_rev)`
-- `Live` -> on `Cancel`, slow-consumer eviction, channel closed, or compaction overtaking `next_rev` -> `Canceled`
-- `Live` -> on replica fencing (`StorageFailed`) -> terminates the gRPC Watch stream with `codes.Unavailable` (`StreamError`) so multi-endpoint clients fail over to healthy replicas seamlessly
+- `Live` -> on `Cancel` or compaction overtaking `next_rev` -> `Canceled`
+- `Live` -> on slow-consumer eviction or replica fencing (`StorageFailed`) -> terminates the gRPC Watch stream with `codes.Unavailable` (`StreamError`) so clients like Go `client/v3` transparently reconnect and resume from their last processed revision (or surface `ErrCompacted` if compacted), never emitting `Canceled { compact_revision: 0 }`
 
 ### Replica Health & Fencing Lifecycle (`pelago-node`)
 - `Healthy`: advertises strictly non-zero wire `member_id` (`id + 1`) and `leader_id`; serves linearizable reads/writes, watches, `HashKV`, and `MemberList(linearizable=true)`.

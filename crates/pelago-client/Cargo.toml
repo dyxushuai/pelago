@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 pelago-proto.workspace = true
+rustls.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true

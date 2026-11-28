@@ -4,6 +4,10 @@
 mod election;
 mod lock;
 
+use std::fmt;
+use std::io;
+use std::path::Path;
+
 use pelago_proto::etcdserverpb::cluster_client::ClusterClient;
 use pelago_proto::etcdserverpb::kv_client::KvClient;
 use pelago_proto::etcdserverpb::lease_client::LeaseClient;
@@ -13,11 +17,13 @@ use pelago_proto::etcdserverpb::{
     CompactionRequest, DeleteRangeRequest, DeleteRangeResponse, LeaseGrantRequest,
     LeaseGrantResponse, LeaseLeasesRequest, LeaseLeasesResponse, LeaseRevokeRequest,
     LeaseTimeToLiveRequest, LeaseTimeToLiveResponse, MemberListRequest, MemberListResponse,
-    PutRequest, PutResponse, RangeRequest, RangeResponse, StatusRequest, StatusResponse,
+    PutRequest, PutResponse, RangeRequest, RangeResponse, SnapshotRequest, StatusRequest,
+    StatusResponse,
 };
 use pelago_proto::mvccpb::KeyValue;
 use thiserror::Error;
-use tonic::transport::Channel;
+use tokio_stream::StreamExt;
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
 
 pub use election::{LeaderTicket, campaign, current_leader};
 pub use lock::{LockGuard, acquire_lock};
@@ -42,6 +48,63 @@ pub enum ClientError {
     NotLeader,
 }
 
+/// Client TLS / mTLS configuration for [`PelagoClient::connect_with_tls`].
+#[derive(Clone, Default)]
+pub struct ClientTlsOptions {
+    /// PEM-encoded CA certificate(s) for verifying the server certificate.
+    pub ca_pem: Option<Vec<u8>>,
+    /// PEM-encoded client certificate chain for mTLS.
+    pub cert_pem: Option<Vec<u8>>,
+    /// PEM-encoded client private key for mTLS.
+    pub key_pem: Option<Vec<u8>>,
+    /// Optional domain name override for server certificate verification.
+    pub domain_name: Option<String>,
+}
+
+impl fmt::Debug for ClientTlsOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientTlsOptions")
+            .field("has_ca", &self.ca_pem.is_some())
+            .field("has_identity", &(self.cert_pem.is_some() && self.key_pem.is_some()))
+            .field("domain_name", &self.domain_name)
+            .finish()
+    }
+}
+
+impl ClientTlsOptions {
+    /// Loads optional CA and client mTLS PEM materials from disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if any specified file cannot be read.
+    pub fn from_files(
+        ca_path: Option<&Path>,
+        cert_path: Option<&Path>,
+        key_path: Option<&Path>,
+        domain_name: Option<String>,
+    ) -> io::Result<Self> {
+        let ca_pem = ca_path.map(std::fs::read).transpose()?;
+        let cert_pem = cert_path.map(std::fs::read).transpose()?;
+        let key_pem = key_path.map(std::fs::read).transpose()?;
+        Ok(Self { ca_pem, cert_pem, key_pem, domain_name })
+    }
+
+    fn to_tonic_config(&self) -> ClientTlsConfig {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut cfg = ClientTlsConfig::new();
+        if let Some(ca) = &self.ca_pem {
+            cfg = cfg.ca_certificate(Certificate::from_pem(ca));
+        }
+        if let (Some(cert), Some(key)) = (&self.cert_pem, &self.key_pem) {
+            cfg = cfg.identity(Identity::from_pem(cert, key));
+        }
+        if let Some(domain) = &self.domain_name {
+            cfg = cfg.domain_name(domain.clone());
+        }
+        cfg
+    }
+}
+
 /// Cloneable gRPC client wrapping all etcd v3 services exposed by `pelago`.
 #[derive(Clone, Debug)]
 pub struct PelagoClient {
@@ -61,6 +124,23 @@ impl PelagoClient {
     pub async fn connect(endpoint: impl Into<String>) -> Result<Self, ClientError> {
         let channel = Channel::from_shared(endpoint.into())
             .map_err(|e| ClientError::InvalidEndpoint(e.to_string()))?
+            .connect()
+            .await?;
+        Ok(Self::from_channel(channel))
+    }
+
+    /// Connects to a TLS/mTLS `pelagod` (or etcd v3) gRPC endpoint such as `https://127.0.0.1:2379`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the endpoint, TLS config, or connection fails.
+    pub async fn connect_with_tls(
+        endpoint: impl Into<String>,
+        tls: &ClientTlsOptions,
+    ) -> Result<Self, ClientError> {
+        let channel = Channel::from_shared(endpoint.into())
+            .map_err(|e| ClientError::InvalidEndpoint(e.to_string()))?
+            .tls_config(tls.to_tonic_config())?
             .connect()
             .await?;
         Ok(Self::from_channel(channel))
@@ -224,6 +304,21 @@ impl PelagoClient {
     pub async fn status(&mut self) -> Result<StatusResponse, ClientError> {
         let resp = self.maintenance.status(StatusRequest {}).await?;
         Ok(resp.into_inner())
+    }
+
+    /// Streams a point-in-time snapshot via `Maintenance.Snapshot` and returns its bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Grpc`] if the snapshot RPC or stream fails.
+    pub async fn snapshot(&mut self) -> Result<Vec<u8>, ClientError> {
+        let mut stream = self.maintenance.snapshot(SnapshotRequest {}).await?.into_inner();
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let msg = chunk?;
+            out.extend_from_slice(&msg.blob);
+        }
+        Ok(out)
     }
 
     /// Lists cluster members.

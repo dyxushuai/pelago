@@ -49,6 +49,16 @@ pub(crate) fn encode_command(cmd: &Command) -> Bytes {
             buf.put_i64_le(*id);
             buf.put_u64_le(*expected_epoch);
         }
+        Command::AlarmActivate { member_id, alarm } => {
+            buf.put_u8(9);
+            buf.put_u64_le(*member_id);
+            buf.put_u8(*alarm);
+        }
+        Command::AlarmDeactivate { member_id, alarm } => {
+            buf.put_u8(10);
+            buf.put_u64_le(*member_id);
+            buf.put_u8(*alarm);
+        }
     }
     buf.freeze()
 }
@@ -69,6 +79,8 @@ pub(crate) fn decode_command(input: &[u8]) -> Result<Command, Error> {
         6 => Command::LeaseRevoke { id: r.i64()? },
         7 => Command::LeaseKeepAlive { id: r.i64()? },
         8 => Command::LeaseExpire { id: r.i64()?, expected_epoch: r.u64()? },
+        9 => Command::AlarmActivate { member_id: r.u64()?, alarm: r.u8()? },
+        10 => Command::AlarmDeactivate { member_id: r.u64()?, alarm: r.u8()? },
         _ => return Err(Error::InvalidCommand("unknown command tag")),
     };
     if !r.is_empty() {

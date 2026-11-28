@@ -412,6 +412,24 @@ impl ReplicaRuntime {
                     fenced: self.fenced,
                 });
             }
+            Ev::Alarms { reply } => {
+                let mut alarms = self.store.alarms();
+                if self.fenced {
+                    let local = (wire_member_id(self.cfg.id), 2);
+                    if !alarms.contains(&local) {
+                        alarms.push(local);
+                    }
+                }
+                let _ = reply.send((self.store.revision(), alarms));
+            }
+            Ev::ExportSnapshot { reply } => {
+                if self.fenced {
+                    let _ = reply.send(Err(NodeError::Fenced));
+                    return;
+                }
+                let bytes = pelago_mvcc::encode_snapshot(&self.store);
+                let _ = reply.send(Ok((self.store.revision(), bytes)));
+            }
             Ev::Members { linearizable, reply } => {
                 if linearizable {
                     self.start_read_barrier(ReadTask::Members { reply });

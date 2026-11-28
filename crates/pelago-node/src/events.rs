@@ -66,6 +66,12 @@ pub(crate) enum Ev {
     Status {
         reply: oneshot::Sender<StatusInfo>,
     },
+    Alarms {
+        reply: oneshot::Sender<(i64, Vec<(u64, u8)>)>,
+    },
+    ExportSnapshot {
+        reply: oneshot::Sender<Result<(i64, Bytes), NodeError>>,
+    },
     Members {
         linearizable: bool,
         reply: oneshot::Sender<Result<(i64, Vec<MemberInfo>), NodeError>>,

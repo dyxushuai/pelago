@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use pelago_node::{ClusterNode, NodeConfig};
-use pelago_server::PelagoServer;
+use pelago_node::{ClusterNode, NodeConfig, PeerTlsConfig};
+use pelago_server::{PelagoServer, ServerTlsOptions, serve_health};
+use tokio::sync::watch;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -32,11 +33,15 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:2380")]
     listen_peer: SocketAddr,
 
+    /// Optional HTTP health probe listen address (`/health`, `/livez`, `/readyz`).
+    #[arg(long)]
+    listen_health: Option<SocketAddr>,
+
     /// Cluster peers as comma-separated `id=host:port` pairs (defaults to single-node self).
     #[arg(long, default_value = "")]
     peers: String,
 
-    /// Advertised client gRPC URLs as comma-separated `id=http://host:port` pairs.
+    /// Advertised client gRPC URLs as comma-separated `id=http(s)://host:port` pairs.
     #[arg(long, default_value = "")]
     client_urls: String,
 
@@ -51,6 +56,46 @@ struct Args {
     /// Watch `ProgressNotify` broadcast interval in seconds.
     #[arg(long, default_value_t = 10)]
     progress_notify_secs: u64,
+
+    /// Max queued live watch events per gRPC Watch stream before slow-consumer eviction.
+    #[arg(long, default_value_t = 1_024)]
+    max_live_watch_queue: usize,
+
+    /// Path to client gRPC server TLS certificate PEM.
+    #[arg(long)]
+    cert_file: Option<PathBuf>,
+
+    /// Path to client gRPC server TLS private key PEM.
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+
+    /// Path to trusted CA PEM for client mTLS authentication.
+    #[arg(long)]
+    trusted_ca_file: Option<PathBuf>,
+
+    /// Require client TLS certificates signed by `--trusted-ca-file` (mTLS).
+    #[arg(long)]
+    client_cert_auth: bool,
+
+    /// Path to peer TCP TLS certificate PEM.
+    #[arg(long)]
+    peer_cert_file: Option<PathBuf>,
+
+    /// Path to peer TCP TLS private key PEM.
+    #[arg(long)]
+    peer_key_file: Option<PathBuf>,
+
+    /// Path to peer CA PEM for verifying peer certificates.
+    #[arg(long)]
+    peer_trusted_ca_file: Option<PathBuf>,
+
+    /// Require peer mTLS client certificate authentication.
+    #[arg(long)]
+    peer_client_cert_auth: bool,
+
+    /// Optional TLS server name override for outbound peer certificate verification.
+    #[arg(long)]
+    peer_server_name: Option<String>,
 }
 
 fn parse_peers(
@@ -84,6 +129,7 @@ fn parse_client_urls(
     spec: &str,
     self_id: u32,
     self_client: SocketAddr,
+    tls_enabled: bool,
 ) -> Result<HashMap<u32, String>> {
     let mut map = HashMap::new();
     for item in spec.split(',') {
@@ -97,8 +143,57 @@ fn parse_client_urls(
         let id: u32 = id_s.parse().with_context(|| format!("invalid client-urls id '{id_s}'"))?;
         map.insert(id, url_s.trim().to_owned());
     }
-    map.entry(self_id).or_insert_with(|| format!("http://{self_client}"));
+    let scheme = if tls_enabled { "https" } else { "http" };
+    map.entry(self_id).or_insert_with(|| format!("{scheme}://{self_client}"));
     Ok(map)
+}
+
+fn build_client_tls(args: &Args) -> Result<Option<ServerTlsOptions>> {
+    match (&args.cert_file, &args.key_file) {
+        (Some(cert), Some(key)) => {
+            if args.client_cert_auth && args.trusted_ca_file.is_none() {
+                bail!("--client-cert-auth requires --trusted-ca-file");
+            }
+            let ca = if args.client_cert_auth { args.trusted_ca_file.as_deref() } else { None };
+            let opts = ServerTlsOptions::from_files(cert, key, ca)
+                .context("failed to load client TLS files")?;
+            Ok(Some(opts))
+        }
+        (None, None) => {
+            if args.client_cert_auth || args.trusted_ca_file.is_some() {
+                bail!("--client-cert-auth / --trusted-ca-file require --cert-file and --key-file");
+            }
+            Ok(None)
+        }
+        _ => bail!("--cert-file and --key-file must both be specified"),
+    }
+}
+
+fn build_peer_tls(args: &Args) -> Result<Option<PeerTlsConfig>> {
+    match (&args.peer_cert_file, &args.peer_key_file, &args.peer_trusted_ca_file) {
+        (Some(cert), Some(key), Some(ca)) => {
+            let cfg = PeerTlsConfig::from_files(
+                cert,
+                key,
+                ca,
+                args.peer_client_cert_auth,
+                args.peer_server_name.clone(),
+            )
+            .context("failed to load peer TLS files")?;
+            Ok(Some(cfg))
+        }
+        (None, None, None) => {
+            if args.peer_client_cert_auth || args.peer_server_name.is_some() {
+                bail!(
+                    "--peer-client-cert-auth / --peer-server-name require --peer-cert-file, --peer-key-file, and --peer-trusted-ca-file"
+                );
+            }
+            Ok(None)
+        }
+        _ => bail!(
+            "--peer-cert-file, --peer-key-file, and --peer-trusted-ca-file must all be specified together"
+        ),
+    }
 }
 
 fn derive_cluster_id(name: &str) -> [u8; 16] {
@@ -111,35 +206,84 @@ fn derive_cluster_id(name: &str) -> [u8; 16] {
     h.to_le_bytes()
 }
 
+async fn wait_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    let client_tls = build_client_tls(&args)?;
+    let peer_tls = build_peer_tls(&args)?;
     let peers = parse_peers(&args.peers, args.id, args.listen_peer)?;
-    let client_urls = parse_client_urls(&args.client_urls, args.id, args.listen_client)?;
+    let client_urls =
+        parse_client_urls(&args.client_urls, args.id, args.listen_client, client_tls.is_some())?;
     let cluster_id = derive_cluster_id(&args.cluster);
 
     let mut cfg = NodeConfig::new(cluster_id, args.id, args.listen_peer, peers, args.data_dir);
     cfg.snapshot_every = args.snapshot_every;
     cfg.progress_notify_interval = Duration::from_secs(args.progress_notify_secs.max(1));
     cfg.client_urls = client_urls;
+    cfg.peer_tls = peer_tls;
 
     let node = ClusterNode::start(cfg, tokio::runtime::Handle::current())
         .context("failed to start pelago consensus node")?;
-    let server = PelagoServer::new(node.handle());
 
-    eprintln!(
-        "pelagod: node {} listening client={} peer={}",
-        args.id,
-        args.listen_client,
-        node.peer_addr()
-    );
+    let mut server =
+        PelagoServer::new(node.handle()).with_max_live_watch_queue(args.max_live_watch_queue);
+    if let Some(tls) = client_tls {
+        server = server.with_tls(tls);
+    }
 
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
+    let (sd_tx, mut sd_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        wait_shutdown_signal().await;
         eprintln!("pelagod: shutting down...");
+        let _ = sd_tx.send(true);
+    });
+
+    let health_task = if let Some(health_addr) = args.listen_health {
+        let mut h_sd = sd_rx.clone();
+        let h_node = node.handle();
+        Some(tokio::spawn(async move {
+            let sig = async move {
+                let _ = h_sd.wait_for(|v| *v).await;
+            };
+            if let Err(e) = serve_health(health_addr, h_node, sig).await {
+                eprintln!("pelagod: health server error on {health_addr}: {e}");
+            }
+        }))
+    } else {
+        None
     };
 
-    server.serve(args.listen_client, shutdown).await.context("gRPC server error")?;
+    eprintln!(
+        "pelagod: node {} listening client={} peer={}{}",
+        args.id,
+        args.listen_client,
+        node.peer_addr(),
+        args.listen_health.map_or_else(String::new, |a| format!(" health={a}"))
+    );
+
+    let grpc_sig = async move {
+        let _ = sd_rx.wait_for(|v| *v).await;
+    };
+    server.serve(args.listen_client, grpc_sig).await.context("gRPC server error")?;
+    if let Some(t) = health_task {
+        let _ = t.await;
+    }
     node.shutdown().await;
     Ok(())
 }

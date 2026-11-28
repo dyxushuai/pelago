@@ -19,18 +19,28 @@ use tonic::{Request, Response, Status, Streaming};
 use crate::convert::{from_event, header};
 
 const GRPC_WATCH_BUFFER: usize = 256;
-const MAX_LIVE_WATCH_QUEUE: usize = 1024;
+pub(crate) const DEFAULT_MAX_LIVE_WATCH_QUEUE: usize = 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct WatchService {
     node: NodeHandle,
     shutdown: watch::Receiver<bool>,
     next_stream_id: Arc<AtomicU64>,
+    max_live_watch_queue: usize,
 }
 
 impl WatchService {
-    pub(crate) fn new(node: NodeHandle, shutdown: watch::Receiver<bool>) -> Self {
-        Self { node, shutdown, next_stream_id: Arc::new(AtomicU64::new(1)) }
+    pub(crate) fn new(
+        node: NodeHandle,
+        shutdown: watch::Receiver<bool>,
+        max_live_watch_queue: usize,
+    ) -> Self {
+        Self {
+            node,
+            shutdown,
+            next_stream_id: Arc::new(AtomicU64::new(1)),
+            max_live_watch_queue: max_live_watch_queue.max(1),
+        }
     }
 }
 
@@ -51,8 +61,9 @@ impl Watch for WatchService {
         let mut fwd_sd = self.shutdown.clone();
         let mut req_sd = self.shutdown.clone();
 
-        let (grpc_tx, grpc_rx) = mpsc::channel::<Result<WatchResponse, Status>>(GRPC_WATCH_BUFFER);
-        let (hub_sink, mut hub_rx) = watch_channel(MAX_LIVE_WATCH_QUEUE);
+        let grpc_buf = self.max_live_watch_queue.min(GRPC_WATCH_BUFFER);
+        let (grpc_tx, grpc_rx) = mpsc::channel::<Result<WatchResponse, Status>>(grpc_buf);
+        let (hub_sink, mut hub_rx) = watch_channel(self.max_live_watch_queue);
         let (fwd_closed_tx, mut fwd_closed_rx) = oneshot::channel::<()>();
 
         // Forward WatchHub messages to gRPC response stream until shutdown or disconnect.

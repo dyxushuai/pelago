@@ -41,6 +41,7 @@ service Maintenance {
   rpc Defragment(DefragmentRequest) returns (DefragmentResponse);
   rpc Hash(HashRequest) returns (HashResponse);
   rpc HashKV(HashKVRequest) returns (HashKVResponse);
+  rpc Snapshot(SnapshotRequest) returns (stream SnapshotResponse);
 }
 
 message ResponseHeader {
@@ -394,4 +395,12 @@ message HashKVResponse {
   ResponseHeader header = 1;
   uint32 hash = 2;
   int64 compact_revision = 3;
+}
+
+message SnapshotRequest {}
+
+message SnapshotResponse {
+  ResponseHeader header = 1;
+  uint64 remaining_bytes = 2;
+  bytes blob = 3;
 }

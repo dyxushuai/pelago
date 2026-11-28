@@ -264,6 +264,20 @@ pub enum Command {
         /// Required fencing epoch; stale expirations are deterministic no-ops.
         expected_epoch: u64,
     },
+    /// Activate a cluster alarm (`alarm` is the etcd `AlarmType` enum value).
+    AlarmActivate {
+        /// Target member ID.
+        member_id: u64,
+        /// Non-zero alarm type (`1 = NOSPACE`, `2 = CORRUPT`).
+        alarm: u8,
+    },
+    /// Deactivate matching cluster alarms (`0` acts as wildcard for either field).
+    AlarmDeactivate {
+        /// Target member ID (`0` matches all members).
+        member_id: u64,
+        /// Alarm type (`0` matches all alarm types).
+        alarm: u8,
+    },
 }
 
 /// Reply produced by applying a [`Command`].
@@ -313,6 +327,13 @@ pub enum Reply {
         revision: i64,
         /// Whether the lease actually expired (false if already gone or renewed).
         expired: bool,
+    },
+    /// Reply to [`Command::AlarmActivate`] or [`Command::AlarmDeactivate`].
+    Alarm {
+        /// Current store revision.
+        revision: i64,
+        /// Alarms activated or deactivated by the command.
+        alarms: Vec<(u64, u8)>,
     },
 }
 

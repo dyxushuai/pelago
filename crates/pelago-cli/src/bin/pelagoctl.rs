@@ -1,8 +1,10 @@
 //! `pelagoctl` — command-line etcd v3 client for `pelagod`.
 
-use anyhow::Result;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use pelago_client::{PelagoClient, prefix_end};
+use pelago_client::{ClientTlsOptions, PelagoClient, prefix_end};
 use pelago_proto::etcdserverpb::{WatchCreateRequest, WatchRequest, watch_request};
 use pelago_proto::mvccpb::event::EventType;
 use tokio::sync::mpsc;
@@ -12,9 +14,25 @@ use tokio_stream::wrappers::ReceiverStream;
 #[derive(Debug, Parser)]
 #[command(name = "pelagoctl", about = "CLI client for pelago etcd v3 server")]
 struct Args {
-    /// gRPC endpoint URL.
+    /// gRPC endpoint URL (`http://...` or `https://...`).
     #[arg(long, default_value = "http://127.0.0.1:2379")]
     endpoint: String,
+
+    /// Path to CA certificate PEM for verifying TLS server certificates.
+    #[arg(long)]
+    cacert: Option<PathBuf>,
+
+    /// Path to client certificate PEM for mTLS.
+    #[arg(long)]
+    cert: Option<PathBuf>,
+
+    /// Path to client private key PEM for mTLS.
+    #[arg(long)]
+    key: Option<PathBuf>,
+
+    /// Optional TLS server domain name override.
+    #[arg(long)]
+    tls_domain: Option<String>,
 
     #[command(subcommand)]
     cmd: Cmd,
@@ -61,12 +79,32 @@ enum Cmd {
     Status,
     /// List cluster members.
     MemberList,
+    /// Save a point-in-time MVCC snapshot to a file.
+    Snapshot { output: PathBuf },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let mut client = PelagoClient::connect(args.endpoint).await?;
+    let use_tls = args.endpoint.starts_with("https://")
+        || args.cacert.is_some()
+        || args.cert.is_some()
+        || args.key.is_some();
+    let mut client = if use_tls {
+        if args.cert.is_some() != args.key.is_some() {
+            bail!("--cert and --key must both be specified for mTLS");
+        }
+        let tls = ClientTlsOptions::from_files(
+            args.cacert.as_deref(),
+            args.cert.as_deref(),
+            args.key.as_deref(),
+            args.tls_domain,
+        )
+        .context("failed to load client TLS files")?;
+        PelagoClient::connect_with_tls(args.endpoint, &tls).await?
+    } else {
+        PelagoClient::connect(args.endpoint).await?
+    };
 
     match args.cmd {
         Cmd::Put { key, value, lease } => {
@@ -176,6 +214,12 @@ async fn main() -> Result<()> {
                     m.id, m.name, m.peer_ur_ls, m.client_ur_ls
                 );
             }
+        }
+        Cmd::Snapshot { output } => {
+            let bytes = client.snapshot().await?;
+            std::fs::write(&output, &bytes)
+                .with_context(|| format!("write snapshot to {}", output.display()))?;
+            println!("saved {} bytes to {}", bytes.len(), output.display());
         }
     }
     Ok(())

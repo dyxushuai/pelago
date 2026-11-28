@@ -147,11 +147,11 @@ fn filters_suppress_puts_or_deletes() {
 }
 
 #[test]
-fn slow_consumer_receives_explicit_canceled_notification() {
+fn slow_consumer_terminates_stream_with_error_not_zero_compact_cancel() {
     let mut store = Store::new();
     let mut hub = WatchHub::new();
     let (sink, mut rx) = watch_channel(2);
-    let wid = hub.create(
+    let wid1 = hub.create(
         &store,
         S1,
         WatchSpec {
@@ -162,11 +162,26 @@ fn slow_consumer_receives_explicit_canceled_notification() {
             progress_notify: false,
             filters: Vec::new(),
         },
+        sink.clone(),
+    );
+    let wid2 = hub.create(
+        &store,
+        S1,
+        WatchSpec {
+            watch_id: None,
+            range: KeyRange::prefix(b"other/".as_slice()),
+            start_revision: 0,
+            prev_kv: false,
+            progress_notify: false,
+            filters: Vec::new(),
+        },
         sink,
     );
-    assert_eq!(rx.try_recv().unwrap(), WatchMessage::Created { watch_id: wid, revision: 1 });
+    assert_eq!(rx.try_recv().unwrap(), WatchMessage::Created { watch_id: wid1, revision: 1 });
+    assert_eq!(rx.try_recv().unwrap(), WatchMessage::Created { watch_id: wid2, revision: 1 });
 
-    // Deliver 3 live events without draining -> 3rd triggers slow-consumer eviction + Canceled!
+    // Deliver 3 live events without draining -> 3rd triggers slow-consumer eviction with
+    // StreamError (never Canceled { compact_revision: 0 }) and evicts the entire stream.
     for i in 0..3 {
         let a = store
             .apply(&Command::Put(PutReq {
@@ -181,11 +196,11 @@ fn slow_consumer_receives_explicit_canceled_notification() {
 
     assert!(matches!(rx.try_recv().unwrap(), WatchMessage::Events { revision: 2, .. }));
     assert!(matches!(rx.try_recv().unwrap(), WatchMessage::Events { revision: 3, .. }));
-    let WatchMessage::Canceled { watch_id, reason, .. } = rx.try_recv().unwrap() else {
-        panic!("expected explicit Canceled on slow consumer eviction");
+    let WatchMessage::StreamError { reason } = rx.try_recv().unwrap() else {
+        panic!("expected StreamError on slow consumer eviction, never Canceled");
     };
-    assert_eq!(watch_id, wid);
     assert!(reason.contains("slow"));
+    assert!(rx.try_recv().is_err(), "no trailing frames after StreamError");
 }
 
 #[test]

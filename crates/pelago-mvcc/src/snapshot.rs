@@ -10,8 +10,8 @@ use crate::lease::{LeaseRecord, LeaseTable};
 use crate::store::Store;
 use crate::types::{KeyValue, Revision};
 
-/// Snapshot format magic prefix and version byte (`PLGSNAP` + version `1`).
-pub const SNAPSHOT_MAGIC: &[u8; 8] = b"PLGSNAP\x01";
+/// Snapshot format magic prefix and version byte (`PLGSNAP` + version `2`).
+pub const SNAPSHOT_MAGIC: &[u8; 8] = b"PLGSNAP\x02";
 
 /// Errors decoding a binary MVCC snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -73,6 +73,13 @@ pub fn encode_snapshot(store: &Store) -> Bytes {
                 }
             }
         }
+    }
+
+    // Alarms
+    buf.put_u32_le(u32::try_from(store.alarms.len()).expect("too many alarms"));
+    for &(member_id, alarm) in &store.alarms {
+        buf.put_u64_le(member_id);
+        buf.put_u8(alarm);
     }
 
     let crc = crc32fast::hash(&buf);
@@ -163,6 +170,13 @@ pub fn decode_snapshot(input: &[u8]) -> Result<Store, SnapshotError> {
         }
         keys.insert(key, KeyHistory::from_entries(entries));
     }
+    let alarm_count = r.u32()? as usize;
+    let mut alarms = BTreeSet::new();
+    for _ in 0..alarm_count {
+        let member_id = r.u64()?;
+        let alarm = r.u8()?;
+        alarms.insert((member_id, alarm));
+    }
     if !r.is_empty() {
         return Err(SnapshotError::Corrupt("trailing bytes"));
     }
@@ -179,6 +193,7 @@ pub fn decode_snapshot(input: &[u8]) -> Result<Store, SnapshotError> {
         keys,
         rev_index,
         leases: LeaseTable::from_raw(next_id, raw_leases),
+        alarms,
     })
 }
 
