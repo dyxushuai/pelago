@@ -5,7 +5,7 @@ Cross-region strongly consistent coordination KV service built on
 wire-compatible API subset designed for Kubernetes (`kube-apiserver`), CoreDNS,
 and distributed service discovery / coordination workloads.
 
-> **Status:** Private development. See `AGENTS.md` for visibility and release gate criteria.
+> Verified against upstream Kubernetes `kube-apiserver v1.32.2`, CoreDNS `1.12.0`, unmodified Go `client/v3` + `etcdctl v3.5.17`, and 3-node LAN / 5-region emulated WAN benchmarks vs `etcd v3.7.2` (see `docs/benchmarks.md`).
 
 ## Workspace Layout
 
@@ -49,3 +49,7 @@ cargo run --bin pelagoctl -- --endpoint http://127.0.0.1:2379 get /hello
 cargo run --bin pelagoctl -- --endpoint http://127.0.0.1:2379 snapshot /tmp/cluster.snap
 cargo run --bin pelagoctl -- snapshot-restore /tmp/cluster.snap --data-dir /tmp/pelago-node-0 --force
 ```
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

@@ -2,11 +2,8 @@
 
 ## Visibility & Isolation
 
-- `pelago` is **private** until it matches or beats `etcd` in head-to-head benchmarks and
-  passes verified integration with mainstream public service-registry / control-plane
-  ecosystems (including Kubernetes `kube-apiserver`).
-- `pelago` depends one-way on `quepaxa`. Never mention `pelago` anywhere inside the
-  `quepaxa` repository, its commits, PRs, issues, or docs.
+- `pelago` is an open-source repository depending one-way on `quepaxa`.
+- Never mention `pelago` anywhere inside the `quepaxa` repository, its commits, PRs, issues, or docs.
 
 ## Architecture Constraints
 
