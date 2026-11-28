@@ -185,6 +185,7 @@ impl PeerLink {
 
 /// Manages the inbound TCP/TLS listener and outbound links to every peer.
 pub(crate) struct PeerMesh {
+    #[allow(dead_code)]
     pub(crate) links: HashMap<u32, PeerLink>,
     pub(crate) listen_addr: SocketAddr,
 }

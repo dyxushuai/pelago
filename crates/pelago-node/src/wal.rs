@@ -175,7 +175,7 @@ impl SnapshotStore {
     }
 }
 
-/// Validates a `Maintenance.Snapshot` (`PLGSNAP` v2) blob and atomically writes it as the
+/// Validates a `Maintenance.Snapshot` (`PLGSNAP` v3) blob and atomically writes it as the
 /// initial `bootstrap.snap` seed in `data_dir`, returning the restored MVCC revision.
 ///
 /// # Errors

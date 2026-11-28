@@ -192,6 +192,59 @@ impl NodeHandle {
         rx.await.map_err(|_| NodeError::Stopped)?
     }
 
+    /// Adds a voting member to the cluster dynamically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeError`] if `peer_urls` are invalid, another reconfiguration is pending, or
+    /// consensus rejects the request.
+    pub async fn member_add(
+        &self,
+        name: impl Into<String>,
+        peer_urls: Vec<String>,
+        client_urls: Vec<String>,
+    ) -> Result<(i64, MemberInfo, Vec<MemberInfo>), NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.events_tx
+            .send(Ev::MemberAdd { name: name.into(), peer_urls, client_urls, reply })
+            .await
+            .map_err(|_| NodeError::Stopped)?;
+        rx.await.map_err(|_| NodeError::Stopped)?
+    }
+
+    /// Removes a cluster member by wire member ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeError`] if the member does not exist, is the last member, or consensus fails.
+    pub async fn member_remove(&self, wire_id: u64) -> Result<(i64, Vec<MemberInfo>), NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.events_tx
+            .send(Ev::MemberRemove { wire_id, reply })
+            .await
+            .map_err(|_| NodeError::Stopped)?;
+        rx.await.map_err(|_| NodeError::Stopped)?
+    }
+
+    /// Updates a cluster member's peer (and optionally client) URLs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeError`] if the member does not exist, `peer_urls` are invalid, or commit fails.
+    pub async fn member_update(
+        &self,
+        wire_id: u64,
+        peer_urls: Vec<String>,
+        client_urls: Vec<String>,
+    ) -> Result<(i64, Vec<MemberInfo>), NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.events_tx
+            .send(Ev::MemberUpdate { wire_id, peer_urls, client_urls, reply })
+            .await
+            .map_err(|_| NodeError::Stopped)?;
+        rx.await.map_err(|_| NodeError::Stopped)?
+    }
+
     /// Computes a linearizable deterministic `Maintenance.HashKV` over MVCC history up to `revision`.
     ///
     /// # Errors

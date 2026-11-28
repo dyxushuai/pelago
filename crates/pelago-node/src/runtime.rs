@@ -8,18 +8,22 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use pelago_mvcc::{Applied, Command, Store};
+use pelago_mvcc::{Command, Store};
 use pelago_watch::WatchHub;
 use quepaxa::{Input, OutboundClass, ProposalId, Replica, Slot, Timestamp};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
 use crate::apply::PendingPersist;
 use crate::disk_writer::{DiskJob, run_disk_writer};
-use crate::events::{DiskDone, Ev, ReadTask, map_quepaxa_err, wire_cluster_id, wire_member_id};
+use crate::events::{
+    DiskDone, Ev, PendingWrite, ReadTask, map_quepaxa_err, wire_cluster_id, wire_member_id,
+};
 use crate::fault::FaultState;
 use crate::lease_schedule::LeaseSchedule;
-use crate::transport::{PeerFrame, PeerLink};
+use crate::membership::PendingReconfig;
+use crate::peer_table::PeerTable;
+use crate::transport::PeerFrame;
 use crate::wal::{SnapshotStore, Wal, decode_node_snapshot};
 use crate::{NodeError, StatusInfo};
 
@@ -39,7 +43,7 @@ pub(crate) struct ReplicaRuntime {
     pub(crate) store: Store,
     pub(crate) watch_hub: WatchHub,
     pub(crate) lease_schedule: LeaseSchedule,
-    pub(crate) peers: HashMap<u32, PeerLink>,
+    pub(crate) peers: PeerTable,
     pub(crate) disk_tx: std_mpsc::Sender<DiskJob>,
     pub(crate) applied: u64,
     pub(crate) last_snapshot: u64,
@@ -49,8 +53,9 @@ pub(crate) struct ReplicaRuntime {
     pub(crate) pending_peer_snap: Option<u64>,
     pub(crate) own_snapshot: Option<(u64, Bytes)>,
     pub(crate) pending_disk: Option<PendingPersist>,
-    pub(crate) pending_writes: HashMap<ProposalId, oneshot::Sender<Result<Applied, NodeError>>>,
+    pub(crate) pending_writes: HashMap<ProposalId, PendingWrite>,
     pub(crate) pending_reads: HashMap<ProposalId, ReadTask>,
+    pub(crate) pending_reconfig: Option<PendingReconfig>,
     last_progress_tick: Instant,
 }
 
@@ -61,7 +66,7 @@ impl ReplicaRuntime {
         replica: Replica,
         wal: Wal,
         snapshots: SnapshotStore,
-        peers: HashMap<u32, PeerLink>,
+        peers: PeerTable,
         disk_done_tx: mpsc::UnboundedSender<DiskDone>,
         fault: FaultState,
         fenced_flag: Arc<AtomicBool>,
@@ -92,6 +97,7 @@ impl ReplicaRuntime {
 
         let mut lease_schedule = LeaseSchedule::default();
         lease_schedule.seed(&store.list_leases(), Instant::now());
+        peers.sync_from_meta(store.member_meta());
 
         let (disk_tx, disk_rx) = std_mpsc::channel();
         let writer_peers = peers.clone();
@@ -121,6 +127,7 @@ impl ReplicaRuntime {
             pending_disk: None,
             pending_writes: HashMap::new(),
             pending_reads: HashMap::new(),
+            pending_reconfig: None,
             last_progress_tick: Instant::now(),
         };
 
@@ -213,6 +220,7 @@ impl ReplicaRuntime {
                         match events_rx.try_recv() {
                             Ok(Ev::Shutdown) => {
                                 self.flush_pending_disk();
+                                self.peers.shutdown_all();
                                 let _ = self.disk_tx.send(DiskJob::Stop);
                                 return;
                             }
@@ -231,6 +239,7 @@ impl ReplicaRuntime {
                                 match events_rx.try_recv() {
                                     Ok(Ev::Shutdown) => {
                                         self.flush_pending_disk();
+                                        self.peers.shutdown_all();
                                         let _ = self.disk_tx.send(DiskJob::Stop);
                                         return;
                                     }
@@ -256,6 +265,7 @@ impl ReplicaRuntime {
         }
 
         self.flush_pending_disk();
+        self.peers.shutdown_all();
         let _ = self.disk_tx.send(DiskJob::Stop);
     }
 
@@ -318,10 +328,9 @@ impl ReplicaRuntime {
                 if self.fenced {
                     return;
                 }
-                if let Some((_, ref data)) = self.own_snapshot
-                    && let Some(link) = self.peers.get(&from)
-                {
-                    link.send_frame(
+                if let Some((_, ref data)) = self.own_snapshot {
+                    self.peers.send_frame(
+                        from,
                         PeerFrame::SnapshotResponse { from: self.cfg.id, data: data.clone() },
                         OutboundClass::Bulk,
                     );
@@ -353,7 +362,7 @@ impl ReplicaRuntime {
                 let now = self.now_ts();
                 match self.replica.propose(now, cmd.encode()) {
                     Ok(id) => {
-                        self.pending_writes.insert(id, reply);
+                        self.pending_writes.insert(id, PendingWrite::Command(reply));
                         self.drain_actions();
                     }
                     Err(e) => {
@@ -440,6 +449,15 @@ impl ReplicaRuntime {
                 } else {
                     let _ = reply.send(Ok((self.store.revision(), self.build_member_list())));
                 }
+            }
+            Ev::MemberAdd { name, peer_urls, client_urls, reply } => {
+                self.handle_member_add(name, peer_urls, client_urls, reply);
+            }
+            Ev::MemberRemove { wire_id, reply } => {
+                self.handle_member_remove(wire_id, reply);
+            }
+            Ev::MemberUpdate { wire_id, peer_urls, client_urls, reply } => {
+                self.handle_member_update(wire_id, peer_urls, client_urls, reply);
             }
             Ev::HashKv { revision, reply } => {
                 self.start_read_barrier(ReadTask::HashKv { revision, reply });

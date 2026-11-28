@@ -1,7 +1,7 @@
 //! `etcdserverpb.Cluster` and `etcdserverpb.Maintenance` gRPC services.
 
 use pelago_mvcc::{Command, Reply};
-use pelago_node::NodeHandle;
+use pelago_node::{MemberInfo, NodeHandle};
 use pelago_proto::etcdserverpb::cluster_server::Cluster;
 use pelago_proto::etcdserverpb::maintenance_server::Maintenance;
 use pelago_proto::etcdserverpb::{
@@ -33,27 +33,70 @@ impl ClusterService {
     }
 }
 
+fn to_proto_member(m: MemberInfo) -> Member {
+    Member {
+        id: m.id,
+        name: m.name,
+        peer_ur_ls: m.peer_urls,
+        client_ur_ls: m.client_urls,
+        is_learner: false,
+    }
+}
+
 #[tonic::async_trait]
 impl Cluster for ClusterService {
     async fn member_add(
         &self,
-        _request: Request<MemberAddRequest>,
+        request: Request<MemberAddRequest>,
     ) -> Result<Response<MemberAddResponse>, Status> {
-        Err(Status::unimplemented("dynamic MemberAdd is not yet enabled"))
+        let req = request.into_inner();
+        if req.is_learner {
+            return Err(Status::unimplemented("learners are not used in QuePaxa clusters"));
+        }
+        if req.peer_ur_ls.is_empty() {
+            return Err(Status::invalid_argument("etcdserver: member peerURLs cannot be empty"));
+        }
+        let (revision, added, list) =
+            self.node.member_add("", req.peer_ur_ls, Vec::new()).await.map_err(node_err)?;
+        Ok(Response::new(MemberAddResponse {
+            header: header(&self.node, revision),
+            member: Some(to_proto_member(added)),
+            members: list.into_iter().map(to_proto_member).collect(),
+        }))
     }
 
     async fn member_remove(
         &self,
-        _request: Request<MemberRemoveRequest>,
+        request: Request<MemberRemoveRequest>,
     ) -> Result<Response<MemberRemoveResponse>, Status> {
-        Err(Status::unimplemented("dynamic MemberRemove is not yet enabled"))
+        let id = request.into_inner().id;
+        if id == 0 {
+            return Err(Status::invalid_argument("etcdserver: member ID cannot be 0"));
+        }
+        let (revision, list) = self.node.member_remove(id).await.map_err(node_err)?;
+        Ok(Response::new(MemberRemoveResponse {
+            header: header(&self.node, revision),
+            members: list.into_iter().map(to_proto_member).collect(),
+        }))
     }
 
     async fn member_update(
         &self,
-        _request: Request<MemberUpdateRequest>,
+        request: Request<MemberUpdateRequest>,
     ) -> Result<Response<MemberUpdateResponse>, Status> {
-        Err(Status::unimplemented("dynamic MemberUpdate is not yet enabled"))
+        let req = request.into_inner();
+        if req.id == 0 {
+            return Err(Status::invalid_argument("etcdserver: member ID cannot be 0"));
+        }
+        if req.peer_ur_ls.is_empty() {
+            return Err(Status::invalid_argument("etcdserver: member peerURLs cannot be empty"));
+        }
+        let (revision, list) =
+            self.node.member_update(req.id, req.peer_ur_ls, Vec::new()).await.map_err(node_err)?;
+        Ok(Response::new(MemberUpdateResponse {
+            header: header(&self.node, revision),
+            members: list.into_iter().map(to_proto_member).collect(),
+        }))
     }
 
     async fn member_list(
@@ -62,16 +105,7 @@ impl Cluster for ClusterService {
     ) -> Result<Response<MemberListResponse>, Status> {
         let linearizable = request.into_inner().linearizable;
         let (revision, list) = self.node.members(linearizable).await.map_err(node_err)?;
-        let members = list
-            .into_iter()
-            .map(|m| Member {
-                id: m.id,
-                name: m.name,
-                peer_ur_ls: m.peer_urls,
-                client_ur_ls: m.client_urls,
-                is_learner: false,
-            })
-            .collect();
+        let members = list.into_iter().map(to_proto_member).collect();
         Ok(Response::new(MemberListResponse { header: header(&self.node, revision), members }))
     }
 

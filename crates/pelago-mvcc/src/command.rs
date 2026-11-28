@@ -229,6 +229,17 @@ pub struct CompactReq {
     pub revision: i64,
 }
 
+/// Replicated cluster member metadata stored deterministically in [`crate::Store`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemberMeta {
+    /// Human-readable member name.
+    pub name: String,
+    /// Peer consensus transport URLs.
+    pub peer_urls: Vec<String>,
+    /// Client gRPC URLs.
+    pub client_urls: Vec<String>,
+}
+
 /// Replicated state-machine command committed through consensus.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -277,6 +288,18 @@ pub enum Command {
         member_id: u64,
         /// Alarm type (`0` matches all alarm types).
         alarm: u8,
+    },
+    /// Upsert replicated metadata for cluster member `id`.
+    MemberMetaUpsert {
+        /// Internal consensus node ID.
+        id: u32,
+        /// Member metadata.
+        meta: MemberMeta,
+    },
+    /// Remove replicated metadata for cluster member `id`.
+    MemberMetaRemove {
+        /// Internal consensus node ID.
+        id: u32,
     },
 }
 
@@ -334,6 +357,11 @@ pub enum Reply {
         revision: i64,
         /// Alarms activated or deactivated by the command.
         alarms: Vec<(u64, u8)>,
+    },
+    /// Reply to [`Command::MemberMetaUpsert`] or [`Command::MemberMetaRemove`].
+    MemberMeta {
+        /// Current store revision.
+        revision: i64,
     },
 }
 
