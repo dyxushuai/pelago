@@ -16,11 +16,13 @@ discovery / registry workloads.
 - `crates/pelago-server` — etcd v3 gRPC server built on `tonic`.
 - `crates/pelago-client` — Rust etcd v3 client plus distributed `Lock` and `Election` recipes.
 - `crates/pelago-cli` — `pelagod` daemon and `pelagoctl` CLI.
+- `tests/etcd-compat` — Unmodified Go `go.etcd.io/etcd/client/v3` (`KV`, `Watch`, `Lease`, `Cluster`, `Maintenance`, `concurrency`, `naming/endpoints`), Kubernetes `kube-apiserver`/Kine patterns, process-kill failover, and `etcdctl` CLI compatibility suite.
 
 ## Quick Start
 
 ```sh
 scripts/check.sh
+scripts/check-etcd-compat.sh
 
 # Single-node local server
 cargo run --bin pelagod -- \
