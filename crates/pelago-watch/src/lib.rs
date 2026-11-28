@@ -146,6 +146,10 @@ impl WatchHub {
         let current_rev = store.revision();
         let compacted_rev = store.compacted_revision();
 
+        if sink.is_failed() {
+            return -1;
+        }
+
         if spec.range.key.is_empty() {
             let _ = sink.send_control(WatchMessage::Rejected {
                 revision: current_rev,
@@ -241,7 +245,7 @@ impl WatchHub {
 
     /// Sends a stream-level error frame to `sink` without mutating hub state.
     pub fn send_stream_error(sink: &WatchSink, reason: impl Into<String>) {
-        let _ = sink.send_control(WatchMessage::StreamError { reason: reason.into() });
+        sink.fail(reason.into());
     }
 
     /// Terminates every active watch stream with a stream-level error (e.g. replica fencing),
@@ -249,10 +253,9 @@ impl WatchHub {
     pub fn fail_all_streams(&mut self, reason: &str) {
         for (_, stream) in std::mem::take(&mut self.streams) {
             if let Some(sink) = stream.sink {
-                let _ = sink.send_control(WatchMessage::StreamError { reason: reason.to_owned() });
+                sink.fail(reason.to_owned());
             } else if let Some((_, w)) = stream.watchers.into_iter().next() {
-                let _ =
-                    w.sink.send_control(WatchMessage::StreamError { reason: reason.to_owned() });
+                w.sink.fail(reason.to_owned());
             }
         }
     }
@@ -298,11 +301,11 @@ impl WatchHub {
         }
         for stream_id in slow_streams {
             if let Some(stream) = self.streams.remove(&stream_id) {
-                let msg = WatchMessage::StreamError { reason: "watch slow consumer".to_owned() };
+                let reason = "watch slow consumer".to_owned();
                 if let Some(sink) = stream.sink {
-                    let _ = sink.send_control(msg);
+                    sink.fail(reason);
                 } else if let Some((_, w)) = stream.watchers.into_iter().next() {
-                    let _ = w.sink.send_control(msg);
+                    w.sink.fail(reason);
                 }
             }
         }

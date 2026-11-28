@@ -1,7 +1,7 @@
 //! Non-blocking watch delivery sink with bounded live-event backpressure.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tokio::sync::mpsc::{self, error::TryRecvError};
 
@@ -20,14 +20,33 @@ pub struct WatchSink {
     tx: mpsc::UnboundedSender<(WatchMessage, bool)>,
     live_queued: Arc<AtomicUsize>,
     max_live_queued: usize,
+    failed: Arc<AtomicBool>,
 }
 
 impl WatchSink {
+    /// Returns `true` once this watch stream has been terminated with a [`WatchMessage::StreamError`].
+    #[must_use]
+    pub fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn fail(&self, reason: String) {
+        if !self.failed.swap(true, Ordering::AcqRel) {
+            let _ = self.tx.send((WatchMessage::StreamError { reason }, false));
+        }
+    }
+
     pub(crate) fn send_control(&self, msg: WatchMessage) -> bool {
+        if self.is_failed() {
+            return false;
+        }
         self.tx.send((msg, false)).is_ok()
     }
 
     pub(crate) fn send_live(&self, msg: WatchMessage) -> Result<(), SendLiveError> {
+        if self.is_failed() {
+            return Err(SendLiveError::Closed);
+        }
         if self.live_queued.load(Ordering::Acquire) >= self.max_live_queued {
             return Err(SendLiveError::SlowConsumer);
         }
@@ -72,7 +91,7 @@ impl WatchReceiver {
 }
 
 /// Creates a paired [`WatchSink`] and [`WatchReceiver`] bounding live-event backlog to
-/// `max_live_queued.max(1)` messages before evicting slow consumers with `Canceled`.
+/// `max_live_queued.max(1)` messages before evicting slow consumers with [`WatchMessage::StreamError`].
 #[must_use]
 pub fn watch_channel(max_live_queued: usize) -> (WatchSink, WatchReceiver) {
     let (tx, rx) = mpsc::unbounded_channel();
@@ -82,6 +101,7 @@ pub fn watch_channel(max_live_queued: usize) -> (WatchSink, WatchReceiver) {
             tx,
             live_queued: Arc::clone(&live_queued),
             max_live_queued: max_live_queued.max(1),
+            failed: Arc::new(AtomicBool::new(false)),
         },
         WatchReceiver { rx, live_queued },
     )

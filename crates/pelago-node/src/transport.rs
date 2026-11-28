@@ -24,6 +24,8 @@ pub(crate) const MAX_FRAME_LEN: usize = 64 << 20;
 const CHANNEL_CAP: usize = 1024;
 const RECONNECT_BACKOFF: Duration = Duration::from_millis(100);
 const SNAPSHOT_MAX_BACKOFF: Duration = Duration::from_secs(1);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const SNAPSHOT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Wire frame exchanged between pelago peer nodes over TCP (or TLS).
 #[derive(Clone, Debug)]
@@ -151,6 +153,14 @@ impl PeerLink {
 
     pub(crate) fn send_frame(&self, frame: PeerFrame, class: OutboundClass) {
         let encoded = frame.encode();
+        if encoded.len() > 4 + MAX_FRAME_LEN {
+            warn!(
+                "peer {} dropping oversized frame ({} bytes > MAX_FRAME_LEN)",
+                self.peer_id,
+                encoded.len() - 4
+            );
+            return;
+        }
         if matches!(frame, PeerFrame::SnapshotResponse { .. }) {
             self.snapshot.push(encoded);
         } else {
@@ -219,45 +229,34 @@ impl PeerMesh {
             let mut sd = accept_shutdown;
             loop {
                 tokio::select! {
-                    _ = sd.changed() => {
-                        if *sd.borrow() {
-                            break;
-                        }
-                    }
-                    accepted = listener.accept() => {
-                        match accepted {
-                            Ok((stream, _)) => {
-                                let _ = stream.set_nodelay(true);
-                                let tx = inbound_tx.clone();
-                                let conn_sd = sd.clone();
-                                let conn_fault = accept_fault.clone();
-                                let conn_tls = tls.clone();
-                                tokio::spawn(async move {
-                                    if let Some(tls_state) = conn_tls {
-                                        match tokio::time::timeout(
-                                            Duration::from_secs(5),
-                                            tls_state.acceptor.accept(stream),
-                                        )
-                                        .await
-                                        {
-                                            Ok(Ok(tls_stream)) => {
-                                                reader_loop(tls_stream, tx, conn_sd, conn_fault)
-                                                    .await;
-                                            }
-                                            Ok(Err(e)) => debug!("peer TLS accept error: {e}"),
-                                            Err(_) => debug!("peer TLS accept timed out"),
-                                        }
-                                    } else {
-                                        reader_loop(stream, tx, conn_sd, conn_fault).await;
+                    () = wait_shutdown(&mut sd) => break,
+                    accepted = listener.accept() => match accepted {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nodelay(true);
+                            let (tx, conn_sd, conn_fault, conn_tls) =
+                                (inbound_tx.clone(), sd.clone(), accept_fault.clone(), tls.clone());
+                            tokio::spawn(async move {
+                                if let Some(tls_state) = conn_tls {
+                                    match tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        tls_state.acceptor.accept(stream),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(s)) => reader_loop(s, tx, conn_sd, conn_fault).await,
+                                        Ok(Err(e)) => debug!("peer TLS accept error: {e}"),
+                                        Err(_) => debug!("peer TLS accept timed out"),
                                     }
-                                });
-                            }
-                            Err(e) => {
-                                debug!("peer accept error: {e}");
-                                tokio::time::sleep(Duration::from_millis(50)).await;
-                            }
+                                } else {
+                                    reader_loop(stream, tx, conn_sd, conn_fault).await;
+                                }
+                            });
                         }
-                    }
+                        Err(e) => {
+                            debug!("peer accept error: {e}");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    },
                 }
             }
         });
@@ -304,6 +303,31 @@ impl OutboundConn {
             Self::Tls(s) => s.flush().await,
         }
     }
+    async fn write_batch_timed(
+        &mut self,
+        frames: &[Bytes],
+        timeout: Duration,
+    ) -> std::io::Result<()> {
+        tokio::time::timeout(timeout, async {
+            for f in frames {
+                self.write_all(f).await?;
+            }
+            self.flush().await
+        })
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "peer write timeout"))?
+    }
+}
+
+async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|v| *v).await;
+}
+
+async fn sleep_or_shutdown(shutdown: &mut watch::Receiver<bool>, dur: Duration) -> bool {
+    tokio::select! {
+        () = wait_shutdown(shutdown) => true,
+        () = tokio::time::sleep(dur) => false,
+    }
 }
 
 async fn writer_loop(
@@ -316,12 +340,7 @@ async fn writer_loop(
     let mut conn: Option<OutboundConn> = None;
     loop {
         let first = tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    return;
-                }
-                continue;
-            }
+            _ = shutdown.wait_for(|v| *v) => return,
             msg = rx.recv() => match msg {
                 Some(m) => m,
                 None => return,
@@ -341,19 +360,22 @@ async fn writer_loop(
                 Ok(s) => conn = Some(s),
                 Err(e) => {
                     debug!("peer {peer_id} connect error: {e}");
-                    tokio::time::sleep(RECONNECT_BACKOFF).await;
+                    if sleep_or_shutdown(&mut shutdown, RECONNECT_BACKOFF).await {
+                        return;
+                    }
                     continue;
                 }
             }
         }
 
         if let Some(stream) = conn.as_mut() {
-            for frame in batch {
-                if let Err(e) = stream.write_all(&frame).await {
-                    debug!("peer {peer_id} write error: {e}");
-                    conn = None;
-                    break;
-                }
+            let res = tokio::select! {
+                _ = shutdown.wait_for(|v| *v) => return,
+                r = stream.write_batch_timed(&batch, WRITE_TIMEOUT) => r,
+            };
+            if let Err(e) = res {
+                debug!("peer {peer_id} write error: {e}");
+                conn = None;
             }
         }
     }
@@ -375,11 +397,7 @@ async fn snapshot_writer_loop(
         }
         let Some((seq, frame)) = slot.peek() else {
             tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        return;
-                    }
-                }
+                _ = shutdown.wait_for(|v| *v) => return,
                 () = slot.notify.notified() => {}
             }
             continue;
@@ -387,9 +405,8 @@ async fn snapshot_writer_loop(
 
         if fault.is_peer_blocked(peer_id) {
             conn = None;
-            tokio::select! {
-                _ = shutdown.changed() => if *shutdown.borrow() { return; },
-                () = tokio::time::sleep(backoff) => {}
+            if sleep_or_shutdown(&mut shutdown, backoff).await {
+                return;
             }
             backoff = (backoff * 2).min(SNAPSHOT_MAX_BACKOFF);
             continue;
@@ -403,9 +420,8 @@ async fn snapshot_writer_loop(
                 }
                 Err(e) => {
                     debug!("peer {peer_id} snapshot connect error: {e}");
-                    tokio::select! {
-                        _ = shutdown.changed() => if *shutdown.borrow() { return; },
-                        () = tokio::time::sleep(backoff) => {}
+                    if sleep_or_shutdown(&mut shutdown, backoff).await {
+                        return;
                     }
                     backoff = (backoff * 2).min(SNAPSHOT_MAX_BACKOFF);
                     continue;
@@ -414,11 +430,10 @@ async fn snapshot_writer_loop(
         }
 
         if let Some(stream) = conn.as_mut() {
-            let write_res = async {
-                stream.write_all(&frame).await?;
-                stream.flush().await
-            }
-            .await;
+            let write_res = tokio::select! {
+                _ = shutdown.wait_for(|v| *v) => return,
+                r = stream.write_batch_timed(std::slice::from_ref(&frame), SNAPSHOT_WRITE_TIMEOUT) => r,
+            };
             match write_res {
                 Ok(()) => {
                     slot.clear_if_seq(seq);
@@ -427,9 +442,8 @@ async fn snapshot_writer_loop(
                 Err(e) => {
                     debug!("peer {peer_id} snapshot write error: {e}");
                     conn = None;
-                    tokio::select! {
-                        _ = shutdown.changed() => if *shutdown.borrow() { return; },
-                        () = tokio::time::sleep(backoff) => {}
+                    if sleep_or_shutdown(&mut shutdown, backoff).await {
+                        return;
                     }
                     backoff = (backoff * 2).min(SNAPSHOT_MAX_BACKOFF);
                 }
@@ -447,12 +461,7 @@ async fn reader_loop<S: AsyncRead + Unpin>(
     let mut len_buf = [0u8; 4];
     loop {
         let read_res = tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    return;
-                }
-                continue;
-            }
+            _ = shutdown.wait_for(|v| *v) => return,
             r = stream.read_exact(&mut len_buf) => r,
         };
         if read_res.is_err() {
@@ -463,7 +472,11 @@ async fn reader_loop<S: AsyncRead + Unpin>(
             return;
         }
         let mut payload = vec![0u8; len];
-        if stream.read_exact(&mut payload).await.is_err() {
+        let body_ok = tokio::select! {
+            _ = shutdown.wait_for(|v| *v) => return,
+            r = stream.read_exact(&mut payload) => r.is_ok(),
+        };
+        if !body_ok {
             return;
         }
         let Some(frame) = PeerFrame::decode(Bytes::from(payload)) else {

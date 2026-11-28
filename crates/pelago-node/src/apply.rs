@@ -39,6 +39,9 @@ impl ReplicaRuntime {
                     ReadTask::HashKv { reply, .. } => {
                         let _ = reply.send(Err(err));
                     }
+                    ReadTask::Alarms { reply } => {
+                        let _ = reply.send(Err(err));
+                    }
                 }
             }
         }
@@ -132,6 +135,9 @@ impl ReplicaRuntime {
                             ReadTask::HashKv { reply, .. } => {
                                 let _ = reply.send(Err(err));
                             }
+                            ReadTask::Alarms { reply } => {
+                                let _ = reply.send(Err(err));
+                            }
                         }
                     }
                 }
@@ -187,6 +193,9 @@ impl ReplicaRuntime {
             }
             ReadTask::HashKv { revision, reply } => {
                 let _ = reply.send(self.store.hash_kv(revision).map_err(NodeError::Mvcc));
+            }
+            ReadTask::Alarms { reply } => {
+                let _ = reply.send(Ok((self.store.revision(), self.current_alarms())));
             }
         }
     }

@@ -8,7 +8,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use pelago_node::{ClusterNode, NodeConfig, PeerTlsConfig};
-use pelago_server::{PelagoServer, ServerTlsOptions, serve_health};
+use pelago_server::{PelagoServer, ServerTlsOptions, serve_health_incoming};
+use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 #[global_allocator]
@@ -254,19 +255,24 @@ async fn main() -> Result<()> {
         let _ = sd_tx.send(true);
     });
 
-    let health_task = if let Some(health_addr) = args.listen_health {
+    let (health_addr_bound, health_task) = if let Some(health_addr) = args.listen_health {
+        let listener = TcpListener::bind(health_addr)
+            .await
+            .with_context(|| format!("failed to bind health server on {health_addr}"))?;
+        let actual_addr = listener.local_addr().unwrap_or(health_addr);
         let mut h_sd = sd_rx.clone();
         let h_node = node.handle();
-        Some(tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let sig = async move {
                 let _ = h_sd.wait_for(|v| *v).await;
             };
-            if let Err(e) = serve_health(health_addr, h_node, sig).await {
-                eprintln!("pelagod: health server error on {health_addr}: {e}");
+            if let Err(e) = serve_health_incoming(listener, h_node, sig).await {
+                eprintln!("pelagod: health server error on {actual_addr}: {e}");
             }
-        }))
+        });
+        (Some(actual_addr), Some(task))
     } else {
-        None
+        (None, None)
     };
 
     eprintln!(
@@ -274,13 +280,27 @@ async fn main() -> Result<()> {
         args.id,
         args.listen_client,
         node.peer_addr(),
-        args.listen_health.map_or_else(String::new, |a| format!(" health={a}"))
+        health_addr_bound.map_or_else(String::new, |a| format!(" health={a}"))
     );
 
+    let mut grpc_sd = sd_rx.clone();
     let grpc_sig = async move {
-        let _ = sd_rx.wait_for(|v| *v).await;
+        let _ = grpc_sd.wait_for(|v| *v).await;
     };
-    server.serve(args.listen_client, grpc_sig).await.context("gRPC server error")?;
+    let mut serve_fut = std::pin::pin!(server.serve(args.listen_client, grpc_sig));
+    let serve_res = tokio::select! {
+        res = &mut serve_fut => res,
+        _ = sd_rx.wait_for(|v| *v) => {
+            match tokio::time::timeout(Duration::from_secs(5), &mut serve_fut).await {
+                Ok(res) => res,
+                Err(_) => {
+                    eprintln!("pelagod: gRPC graceful shutdown timed out after 5s; forcing close");
+                    Ok(())
+                }
+            }
+        }
+    };
+    serve_res.context("gRPC server error")?;
     if let Some(t) = health_task {
         let _ = t.await;
     }

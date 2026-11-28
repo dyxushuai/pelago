@@ -412,15 +412,12 @@ impl ReplicaRuntime {
                     fenced: self.fenced,
                 });
             }
-            Ev::Alarms { reply } => {
-                let mut alarms = self.store.alarms();
-                if self.fenced {
-                    let local = (wire_member_id(self.cfg.id), 2);
-                    if !alarms.contains(&local) {
-                        alarms.push(local);
-                    }
+            Ev::Alarms { linearizable, reply } => {
+                if self.fenced || !linearizable {
+                    let _ = reply.send(Ok((self.store.revision(), self.current_alarms())));
+                } else {
+                    self.start_read_barrier(ReadTask::Alarms { reply });
                 }
-                let _ = reply.send((self.store.revision(), alarms));
             }
             Ev::ExportSnapshot { reply } => {
                 if self.fenced {
@@ -455,6 +452,17 @@ impl ReplicaRuntime {
             }
             Ev::Shutdown => {}
         }
+    }
+
+    pub(crate) fn current_alarms(&self) -> Vec<(u64, u8)> {
+        let mut alarms = self.store.alarms();
+        if self.fenced {
+            let local = (wire_member_id(self.cfg.id), 2);
+            if !alarms.contains(&local) {
+                alarms.push(local);
+            }
+        }
+        alarms
     }
 
     pub(crate) fn build_member_list(&self) -> Vec<MemberInfo> {

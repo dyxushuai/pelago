@@ -186,3 +186,64 @@ async fn peer_mesh_mtls_delivers_frames_and_rejects_untrusted_peer() {
 
     let _ = sd_tx.send(true);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_slot_coalesces_latest_wins_and_recovers_from_partition() {
+    let target_addr = pick_free_port();
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let (in_tx, mut in_rx) = mpsc::channel(64);
+    let _mesh = PeerMesh::start(
+        1,
+        target_addr,
+        &HashMap::new(),
+        None,
+        in_tx,
+        sd_rx.clone(),
+        FaultState::default(),
+        &tokio::runtime::Handle::current(),
+    )
+    .expect("start target mesh");
+
+    let fault = FaultState::default();
+    fault.isolate_peer(1);
+    let link = PeerLink::spawn(
+        1,
+        target_addr,
+        None,
+        sd_rx,
+        fault.clone(),
+        &tokio::runtime::Handle::current(),
+    );
+
+    // Queue stale snapshot v1 while partitioned, then supersede with v2.
+    link.send_frame(
+        PeerFrame::SnapshotResponse { from: 0, data: Bytes::from_static(b"snap-v1-stale") },
+        OutboundClass::Bulk,
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    link.send_frame(
+        PeerFrame::SnapshotResponse { from: 0, data: Bytes::from_static(b"snap-v2-latest") },
+        OutboundClass::Bulk,
+    );
+
+    // Nothing arrives while partitioned.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(in_rx.try_recv().is_err());
+
+    // Heal partition -> only latest v2 snapshot is delivered.
+    fault.heal_peer(1);
+    let frame = tokio::time::timeout(Duration::from_secs(3), in_rx.recv())
+        .await
+        .expect("timed out waiting for healed snapshot")
+        .expect("inbound closed");
+    match frame {
+        PeerFrame::SnapshotResponse { from: 0, data } => {
+            assert_eq!(data.as_ref(), b"snap-v2-latest");
+        }
+        other => panic!("expected latest snapshot v2, got {other:?}"),
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(in_rx.try_recv().is_err(), "stale snapshot v1 must not be delivered");
+
+    let _ = sd_tx.send(true);
+}

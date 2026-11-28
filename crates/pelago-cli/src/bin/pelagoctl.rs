@@ -86,10 +86,14 @@ enum Cmd {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let use_tls = args.endpoint.starts_with("https://")
-        || args.cacert.is_some()
+    let tls_flags_set = args.cacert.is_some()
         || args.cert.is_some()
-        || args.key.is_some();
+        || args.key.is_some()
+        || args.tls_domain.is_some();
+    if tls_flags_set && args.endpoint.starts_with("http://") {
+        bail!("TLS flags require an https:// --endpoint URL");
+    }
+    let use_tls = args.endpoint.starts_with("https://") || tls_flags_set;
     let mut client = if use_tls {
         if args.cert.is_some() != args.key.is_some() {
             bail!("--cert and --key must both be specified for mTLS");

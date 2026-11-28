@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -20,10 +21,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -150,6 +153,70 @@ func generateTestPKI(t *testing.T) *testPKI {
 	}
 }
 
+// pausingWatchStream intercepts the first Watch stream's RecvMsg after Created so Go
+// client/v3's internal reader goroutine pauses long enough for pelagod to genuinely trigger
+// slow-consumer eviction (codes.Unavailable), then unblocks so reconnect/recovery is verified.
+type pausingWatchStream struct {
+	grpc.ClientStream
+	pauseAfterFirst bool
+	seenFirst       atomic.Bool
+	unblock         <-chan struct{}
+	unavailCount    *atomic.Int32
+}
+
+func (s *pausingWatchStream) RecvMsg(m any) error {
+	if s.pauseAfterFirst && s.seenFirst.Load() {
+		<-s.unblock
+	}
+	err := s.ClientStream.RecvMsg(m)
+	if err == nil {
+		s.seenFirst.Store(true)
+	} else if st, ok := status.FromError(err); ok && st.Code() == codes.Unavailable {
+		s.unavailCount.Add(1)
+	}
+	return err
+}
+
+func newPausingWatchClient(t *testing.T, ep string) (*clientv3.Client, chan struct{}, *atomic.Int32) {
+	t.Helper()
+	unblock := make(chan struct{})
+	var streamNum atomic.Int32
+	var unavailCount atomic.Int32
+	interceptor := func(
+		ctx context.Context,
+		desc *grpc.StreamDesc,
+		cc *grpc.ClientConn,
+		method string,
+		streamer grpc.Streamer,
+		opts ...grpc.CallOption,
+	) (grpc.ClientStream, error) {
+		cs, err := streamer(ctx, desc, cc, method, opts...)
+		if err != nil {
+			return nil, err
+		}
+		if strings.HasSuffix(method, "/Watch") {
+			n := streamNum.Add(1)
+			return &pausingWatchStream{
+				ClientStream:    cs,
+				pauseAfterFirst: n == 1,
+				unblock:         unblock,
+				unavailCount:    &unavailCount,
+			}, nil
+		}
+		return cs, nil
+	}
+	cli, err := clientv3.New(clientv3.Config{
+		Endpoints:   []string{ep},
+		DialTimeout: 3 * time.Second,
+		DialOptions: []grpc.DialOption{grpc.WithStreamInterceptor(interceptor)},
+	})
+	if err != nil {
+		t.Fatalf("clientv3.New with interceptor: %v", err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+	return cli, unblock, &unavailCount
+}
+
 // TestGoClientV3SlowConsumerWatchRecovery verifies that slow-consumer eviction never emits
 // Canceled{CompactRevision:0} (which Go client/v3 treats as a clean cancel with Err()==nil),
 // and instead terminates the stream with Unavailable so client/v3 transparently reconnects
@@ -247,12 +314,13 @@ func TestGoClientV3SlowConsumerWatchRecovery(t *testing.T) {
 		t.Fatalf("raw slow watch stream never received codes.Unavailable")
 	}
 
-	// Part 2: Official Go client/v3 Watch under concurrent burst with max_live_watch_queue=1.
-	// Even when the server evicts with Unavailable mid-burst, client/v3 transparently reconnects
-	// from its last processed revision and delivers all 200 keys with zero loss and Err()==nil.
+	// Part 2: Official Go client/v3 Watch forced into genuine slow-consumer eviction via a
+	// RecvMsg-pausing stream interceptor: pelagod MUST evict with codes.Unavailable and
+	// client/v3 MUST transparently reconnect and deliver all 200 keys gap-free with Err()==nil.
+	wCli, unblock, unavailCount := newPausingWatchClient(t, ep)
 	wctx, wcancel := context.WithCancel(ctx)
 	defer wcancel()
-	wch := cli.Watch(wctx, "/burst/", clientv3.WithPrefix(), clientv3.WithCreatedNotify())
+	wch := wCli.Watch(wctx, "/burst/", clientv3.WithPrefix(), clientv3.WithCreatedNotify())
 	if created := <-wch; !created.Created {
 		t.Fatalf("expected Created event, got %+v", created)
 	}
@@ -260,18 +328,25 @@ func TestGoClientV3SlowConsumerWatchRecovery(t *testing.T) {
 	const total = 200
 	var wg sync.WaitGroup
 	errCh := make(chan error, total)
-	for w := 0; w < 8; w++ {
+	for w := 0; w < 4; w++ {
 		wg.Add(1)
 		go func(worker int) {
 			defer wg.Done()
-			for i := worker; i < total; i += 8 {
-				if _, err := cli.Put(ctx, fmt.Sprintf("/burst/%04d", i), "val"); err != nil {
+			for i := worker; i < total; i += 4 {
+				if _, err := cli.Put(ctx, fmt.Sprintf("/burst/%04d", i), payload); err != nil {
 					errCh <- err
 					return
 				}
 			}
 		}(w)
 	}
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatalf("concurrent burst put failed: %v", e)
+	}
+	// Release paused RecvMsg on stream #1 -> client/v3 hits Unavailable and reconnects gap-free!
+	close(unblock)
 
 	seen := make(map[string]struct{}, total)
 	for len(seen) < total {
@@ -291,10 +366,52 @@ func TestGoClientV3SlowConsumerWatchRecovery(t *testing.T) {
 			t.Fatalf("timed out draining burst watcher (%d/%d events)", len(seen), total)
 		}
 	}
-	wg.Wait()
-	close(errCh)
-	for e := range errCh {
-		t.Fatalf("concurrent burst put failed: %v", e)
+	if unavailCount.Load() < 1 {
+		t.Fatalf("expected >=1 genuine codes.Unavailable slow-consumer eviction on client/v3 stream, got 0")
+	}
+
+	// Part 3: Forced slow-consumer eviction + Compaction while paused -> client/v3 MUST surface
+	// ErrCompacted (never clean cancel with Err()==nil).
+	cCli, unblockC, unavailC := newPausingWatchClient(t, ep)
+	cctx, ccancel := context.WithCancel(ctx)
+	defer ccancel()
+	cch := cCli.Watch(cctx, "/slowcompact/", clientv3.WithPrefix(), clientv3.WithCreatedNotify())
+	if created := <-cch; !created.Created {
+		t.Fatalf("expected Created event for compact case, got %+v", created)
+	}
+	var lastCompactRev int64
+	for i := 0; i < 200; i++ {
+		pr, err := cli.Put(ctx, fmt.Sprintf("/slowcompact/%04d", i), payload)
+		if err != nil {
+			t.Fatalf("put slowcompact %d: %v", i, err)
+		}
+		lastCompactRev = pr.Header.Revision
+	}
+	if _, err := cli.Compact(ctx, lastCompactRev); err != nil {
+		t.Fatalf("Compact(%d): %v", lastCompactRev, err)
+	}
+	close(unblockC)
+
+	sawCompacted := false
+	for !sawCompacted {
+		select {
+		case resp, ok := <-cch:
+			if !ok {
+				t.Fatalf("watch channel closed without surfacing ErrCompacted")
+			}
+			if resp.Canceled {
+				if resp.CompactRevision != lastCompactRev || !errors.Is(resp.Err(), rpctypes.ErrCompacted) {
+					t.Fatalf("expected ErrCompacted(%d) after slow-evict+compact, got compactRev=%d err=%v",
+						lastCompactRev, resp.CompactRevision, resp.Err())
+				}
+				sawCompacted = true
+			}
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for ErrCompacted after slow-evict+compact")
+		}
+	}
+	if unavailC.Load() < 1 {
+		t.Fatalf("expected >=1 codes.Unavailable eviction before ErrCompacted, got 0")
 	}
 }
 
@@ -487,6 +604,42 @@ func TestMTLSClusterSnapshotAlarmAndHealth(t *testing.T) {
 			if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), tc.want) {
 				t.Fatalf("GET %s on node %d: status=%d body=%q", tc.path, i, resp.StatusCode, body)
 			}
+		}
+	}
+
+	// 5. Standalone pelagoctl mTLS snapshot CLI test (when binary is built alongside pelagod).
+	ctlBin := os.Getenv("PELAGOCTL_BIN")
+	if ctlBin == "" {
+		cand := filepath.Join(filepath.Dir(bin), "pelagoctl")
+		if _, statErr := os.Stat(cand); statErr == nil {
+			ctlBin = cand
+		}
+	}
+	if ctlBin != "" {
+		snapOut := filepath.Join(rootDir, "cli-snapshot.bin")
+		out, err := exec.Command(
+			ctlBin,
+			"--endpoint", endpoints[0],
+			"--cacert", pki.caPath,
+			"--cert", pki.clientCert,
+			"--key", pki.clientKey,
+			"snapshot", snapOut,
+		).CombinedOutput()
+		if err != nil {
+			t.Fatalf("pelagoctl mTLS snapshot failed: %v\n%s", err, out)
+		}
+		raw, err := os.ReadFile(snapOut)
+		if err != nil || !bytes.HasPrefix(raw, []byte("PLGSNAP\x02")) || len(raw) <= 64*1024 {
+			t.Fatalf("pelagoctl snapshot output invalid: len=%d err=%v", len(raw), err)
+		}
+		// Misconfigured http:// + --cacert must fail cleanly.
+		if badOut, badErr := exec.Command(
+			ctlBin,
+			"--endpoint", "http://"+clientAddrs[0],
+			"--cacert", pki.caPath,
+			"status",
+		).CombinedOutput(); badErr == nil {
+			t.Fatalf("expected pelagoctl http:// + --cacert to fail, got ok: %s", badOut)
 		}
 	}
 }

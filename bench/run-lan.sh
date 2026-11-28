@@ -141,8 +141,10 @@ start_pelago() {
   done
   # Wait until all 3 nodes answer status and a quorum put succeeds.
   for _ in $(seq 60); do
-    if docker run --rm --network "$NET_NAME" "$PLG_IMAGE" \
-      pelagoctl --endpoint "http://${IP_PREFIX}.10:2379" put /bench/ready ok >/dev/null 2>&1; then
+    if docker run --rm --network "$NET_NAME" "$PLG_IMAGE" sh -c \
+      "pelagoctl --endpoint http://${IP_PREFIX}.10:2379 put /bench/ready ok >/dev/null 2>&1 \
+       && pelagoctl --endpoint http://${IP_PREFIX}.11:2379 status >/dev/null 2>&1 \
+       && pelagoctl --endpoint http://${IP_PREFIX}.12:2379 status >/dev/null 2>&1"; then
       return 0
     fi
     sleep 0.25
@@ -179,8 +181,10 @@ start_etcd() {
         --log-level error >/dev/null
   done
   for _ in $(seq 60); do
-    if docker run --rm --network "$NET_NAME" "$PLG_IMAGE" \
-      pelagoctl --endpoint "http://${IP_PREFIX}.10:2379" put /bench/ready ok >/dev/null 2>&1; then
+    if docker run --rm --network "$NET_NAME" "$PLG_IMAGE" sh -c \
+      "pelagoctl --endpoint http://${IP_PREFIX}.10:2379 put /bench/ready ok >/dev/null 2>&1 \
+       && pelagoctl --endpoint http://${IP_PREFIX}.11:2379 status >/dev/null 2>&1 \
+       && pelagoctl --endpoint http://${IP_PREFIX}.12:2379 status >/dev/null 2>&1"; then
       return 0
     fi
     sleep 0.25

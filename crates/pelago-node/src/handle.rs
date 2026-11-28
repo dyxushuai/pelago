@@ -150,13 +150,19 @@ impl NodeHandle {
 
     /// Returns current revision and active `(member_id, alarm_type)` alarms (including local fencing).
     ///
+    /// When `linearizable` is `true` and this replica is not fenced, routes through a `quepaxa`
+    /// read barrier so callers observe committed alarms even from non-leader replicas.
+    ///
     /// # Errors
     ///
-    /// Returns [`NodeError::Stopped`] if the node is shutting down.
-    pub async fn alarms(&self) -> Result<(i64, Vec<(u64, u8)>), NodeError> {
+    /// Returns [`NodeError`] on read-barrier failure or shutdown.
+    pub async fn alarms(&self, linearizable: bool) -> Result<(i64, Vec<(u64, u8)>), NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.events_tx.send(Ev::Alarms { reply }).await.map_err(|_| NodeError::Stopped)?;
-        rx.await.map_err(|_| NodeError::Stopped)
+        self.events_tx
+            .send(Ev::Alarms { linearizable, reply })
+            .await
+            .map_err(|_| NodeError::Stopped)?;
+        rx.await.map_err(|_| NodeError::Stopped)?
     }
 
     /// Exports an integrity-checked point-in-time MVCC snapshot and its store revision.

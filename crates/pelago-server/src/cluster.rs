@@ -111,7 +111,7 @@ impl Maintenance for MaintenanceService {
 
         match action {
             alarm_request::AlarmAction::Get => {
-                let (revision, all) = self.node.alarms().await.map_err(node_err)?;
+                let (revision, all) = self.node.alarms(true).await.map_err(node_err)?;
                 let alarms = all
                     .into_iter()
                     .filter(|&(m, a)| {
@@ -124,6 +124,11 @@ impl Maintenance for MaintenanceService {
             }
             alarm_request::AlarmAction::Activate => {
                 if alarm_code == 0 {
+                    if self.node.is_fenced() {
+                        return Err(Status::unavailable(
+                            "replica is fenced after a storage failure",
+                        ));
+                    }
                     let st = self.node.status().await.map_err(node_err)?;
                     return Ok(Response::new(AlarmResponse {
                         header: header(&self.node, st.revision),

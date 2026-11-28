@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "==> cargo build --bin pelagod"
-cargo build --bin pelagod
+echo "==> cargo build --bin pelagod --bin pelagoctl"
+cargo build --bin pelagod --bin pelagoctl
 
 TMP_TOOLS=""
 cleanup() {
@@ -43,6 +43,7 @@ echo "==> go test -v -race ./tests/etcd-compat/..."
 (
   cd "$ROOT_DIR/tests/etcd-compat"
   PELAGOD_BIN="$ROOT_DIR/target/debug/pelagod" \
+    PELAGOCTL_BIN="$ROOT_DIR/target/debug/pelagoctl" \
     PELAGO_ETCDCTL_BIN="$ETCDCTL_BIN" \
     go test -v -race -count=1 -timeout 120s ./...
 )

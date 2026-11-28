@@ -240,11 +240,21 @@ func TestClientV3MultiNodeProcessKillFailover(t *testing.T) {
 	// Kill node 0 (preferred leader!) with SIGKILL mid-flight.
 	cluster.killNode(0)
 
-	// Client must transparently fail over to surviving quorum (nodes 1 & 2) for writes, reads, AND Watch!
+	// Client must fail over to surviving quorum (nodes 1 & 2) for writes, reads, AND Watch.
+	// Note: client/v3 intentionally does not auto-retry non-repeatable Put RPCs that hit a
+	// transport EOF in the narrow race right after SIGKILL before gRPC marks the dead subconn
+	// TRANSIENT_FAILURE, so retry once on Unavailable.
 	for i := 0; i < 6; i++ {
-		pCtx, pCancel := context.WithTimeout(ctx, 5*time.Second)
-		_, err := cli.Put(pCtx, fmt.Sprintf("/failover/during/%02d", i), fmt.Sprintf("v-%d", i))
-		pCancel()
+		var err error
+		for attempt := 0; attempt < 3; attempt++ {
+			pCtx, pCancel := context.WithTimeout(ctx, 5*time.Second)
+			_, err = cli.Put(pCtx, fmt.Sprintf("/failover/during/%02d", i), fmt.Sprintf("v-%d", i))
+			pCancel()
+			if err == nil {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
 		if err != nil {
 			t.Fatalf("Put %d after node 0 kill failed: %v", i, err)
 		}

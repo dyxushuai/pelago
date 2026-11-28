@@ -204,6 +204,65 @@ fn slow_consumer_terminates_stream_with_error_not_zero_compact_cancel() {
 }
 
 #[test]
+fn evicted_stream_rejects_subsequent_creates_and_progress_without_zombie_reinsertion() {
+    let mut store = Store::new();
+    let mut hub = WatchHub::new();
+    let (sink, mut rx) = watch_channel(1);
+
+    let wid = hub.create(
+        &store,
+        S1,
+        WatchSpec {
+            watch_id: None,
+            range: KeyRange::all(),
+            start_revision: 0,
+            prev_kv: false,
+            progress_notify: false,
+            filters: Vec::new(),
+        },
+        sink.clone(),
+    );
+    assert_eq!(wid, 0);
+    assert!(matches!(rx.try_recv().unwrap(), WatchMessage::Created { watch_id: 0, .. }));
+
+    // Trigger slow-consumer eviction on S1.
+    for i in 0..2 {
+        let a = store
+            .apply(&Command::Put(PutReq {
+                key: Bytes::from(format!("z{i}")),
+                value: Bytes::from_static(b"v"),
+                ..Default::default()
+            }))
+            .unwrap();
+        hub.on_commit(a.revision, &a.events);
+    }
+    assert!(hub.is_empty());
+    assert!(sink.is_failed());
+
+    // Subsequent WatchCreate / WatchProgress on the evicted sink must be ignored (no zombie stream).
+    let zombie = hub.create(
+        &store,
+        S1,
+        WatchSpec {
+            watch_id: None,
+            range: KeyRange::all(),
+            start_revision: 0,
+            prev_kv: false,
+            progress_notify: false,
+            filters: Vec::new(),
+        },
+        sink.clone(),
+    );
+    assert_eq!(zombie, -1);
+    hub.send_stream_progress(S1, &sink, store.revision());
+    assert!(hub.is_empty());
+
+    assert!(matches!(rx.try_recv().unwrap(), WatchMessage::Events { revision: 2, .. }));
+    assert!(matches!(rx.try_recv().unwrap(), WatchMessage::StreamError { .. }));
+    assert!(rx.try_recv().is_err(), "evicted sink must emit no frames after StreamError");
+}
+
+#[test]
 fn snapshot_reconciles_uncompacted_replay_and_compacted_cancel() {
     let mut lagging_store = Store::new();
     let mut hub = WatchHub::new();

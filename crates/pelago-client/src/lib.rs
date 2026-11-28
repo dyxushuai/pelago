@@ -314,9 +314,16 @@ impl PelagoClient {
     pub async fn snapshot(&mut self) -> Result<Vec<u8>, ClientError> {
         let mut stream = self.maintenance.snapshot(SnapshotRequest {}).await?.into_inner();
         let mut out = Vec::new();
+        let mut last_remaining: Option<u64> = None;
         while let Some(chunk) = stream.next().await {
             let msg = chunk?;
+            last_remaining = Some(msg.remaining_bytes);
             out.extend_from_slice(&msg.blob);
+        }
+        if last_remaining != Some(0) {
+            return Err(ClientError::Grpc(tonic::Status::data_loss(
+                "snapshot stream ended before remaining_bytes reached 0",
+            )));
         }
         Ok(out)
     }

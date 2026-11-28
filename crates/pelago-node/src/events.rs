@@ -10,6 +10,9 @@ use crate::transport::PeerFrame;
 use crate::wal::NodeSnapshot;
 use crate::{LeaseTtlReply, MemberInfo, NodeError, StatusInfo};
 
+/// Result returned by [`Ev::Alarms`] and [`ReadTask::Alarms`].
+pub(crate) type AlarmsReply = Result<(i64, Vec<(u64, u8)>), NodeError>;
+
 /// Events fed into the single-owner replica loop.
 pub(crate) enum Ev {
     Peer(PeerFrame),
@@ -67,7 +70,8 @@ pub(crate) enum Ev {
         reply: oneshot::Sender<StatusInfo>,
     },
     Alarms {
-        reply: oneshot::Sender<(i64, Vec<(u64, u8)>)>,
+        linearizable: bool,
+        reply: oneshot::Sender<AlarmsReply>,
     },
     ExportSnapshot {
         reply: oneshot::Sender<Result<(i64, Bytes), NodeError>>,
@@ -106,6 +110,9 @@ pub(crate) enum ReadTask {
     HashKv {
         revision: i64,
         reply: oneshot::Sender<Result<HashKvResp, NodeError>>,
+    },
+    Alarms {
+        reply: oneshot::Sender<AlarmsReply>,
     },
 }
 

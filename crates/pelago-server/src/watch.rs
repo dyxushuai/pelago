@@ -81,12 +81,19 @@ impl Watch for WatchService {
                         let Some(msg) = msg else { break };
                         match msg {
                             WatchMessage::StreamError { reason } => {
-                                let _ = fwd_tx.send(Err(Status::unavailable(reason))).await;
+                                tokio::select! {
+                                    _ = fwd_sd.wait_for(|v| *v) => {}
+                                    _ = fwd_tx.send(Err(Status::unavailable(reason))) => {}
+                                }
                                 break;
                             }
                             other => {
                                 let resp = watch_msg_to_proto(&fwd_node, other);
-                                if fwd_tx.send(Ok(resp)).await.is_err() {
+                                let sent = tokio::select! {
+                                    _ = fwd_sd.wait_for(|v| *v) => false,
+                                    res = fwd_tx.send(Ok(resp)) => res.is_ok(),
+                                };
+                                if !sent {
                                     break;
                                 }
                             }
@@ -111,6 +118,9 @@ impl Watch for WatchService {
                     next = inbound.next() => next,
                 };
                 let Some(Ok(req)) = item else { break };
+                if hub_sink.is_failed() {
+                    break;
+                }
                 match req.request_union {
                     Some(watch_request::RequestUnion::CreateRequest(cr)) => {
                         let spec = parse_watch_create(cr);
