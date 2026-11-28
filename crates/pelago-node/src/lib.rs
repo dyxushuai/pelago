@@ -13,10 +13,14 @@ mod wal;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use pelago_mvcc::{Applied, Command, Error as MvccError, LeaseInfo, RangeReq, RangeResp};
+use pelago_mvcc::{
+    Applied, Command, Error as MvccError, HashKvResp, LeaseInfo, RangeReq, RangeResp,
+};
 use pelago_watch::{StreamId, WatchSink, WatchSpec};
 use quepaxa::{Config as QuepaxaConfig, NodeId, Replica, Timestamp};
 use thiserror::Error;
@@ -155,6 +159,7 @@ pub struct NodeHandle {
     events_tx: mpsc::Sender<Ev>,
     cluster_id: u64,
     member_id: u64,
+    fenced: Arc<AtomicBool>,
 }
 
 impl NodeHandle {
@@ -168,6 +173,12 @@ impl NodeHandle {
     #[must_use]
     pub fn member_id(&self) -> u64 {
         self.member_id
+    }
+
+    /// Returns whether this replica has fenced itself after a storage failure.
+    #[must_use]
+    pub fn is_fenced(&self) -> bool {
+        self.fenced.load(Ordering::Acquire)
     }
 
     /// Proposes a deterministic [`Command`] through consensus and awaits its applied result.
@@ -295,6 +306,22 @@ impl NodeHandle {
         rx.await.map_err(|_| NodeError::Stopped)?
     }
 
+    /// Computes a linearizable deterministic hash of MVCC key-value state at `revision`
+    /// (`revision <= 0` hashes through the current revision).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeError`] if the read barrier fails, `revision` is out of bounds,
+    /// the node is fenced, or shutting down.
+    pub async fn hash_kv(&self, revision: i64) -> Result<HashKvResp, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.events_tx
+            .send(Ev::HashKv { revision, reply })
+            .await
+            .map_err(|_| NodeError::Stopped)?;
+        rx.await.map_err(|_| NodeError::Stopped)?
+    }
+
     /// Triggers an immediate snapshot + log compaction (used by `Maintenance.Defragment`).
     ///
     /// # Errors
@@ -381,6 +408,8 @@ impl ClusterNode {
             progress_notify_interval: cfg.progress_notify_interval,
         };
 
+        let fenced = Arc::new(AtomicBool::new(false));
+
         let (runtime, writer_thread) = ReplicaRuntime::new(
             rt_cfg,
             replica,
@@ -389,6 +418,7 @@ impl ClusterNode {
             mesh.links,
             events_tx.clone(),
             fault.clone(),
+            Arc::clone(&fenced),
         )?;
 
         let loop_task = tokio_rt.spawn(runtime.run(events_rx, peer_rx, shutdown_rx));
@@ -397,6 +427,7 @@ impl ClusterNode {
             events_tx: events_tx.clone(),
             cluster_id: wire_cluster_id(cfg.cluster_id),
             member_id: wire_member_id(cfg.id),
+            fenced,
         };
 
         Ok(Self {

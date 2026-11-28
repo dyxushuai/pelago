@@ -6,6 +6,9 @@ use bytes::Bytes;
 
 use crate::types::Error;
 
+/// Maximum permitted lease TTL in seconds (matches upstream etcd v3 `lease.MaxLeaseTTL`).
+pub const MAX_LEASE_TTL: i64 = 9_000_000_000;
+
 /// Read-only view of an active lease.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeaseInfo {
@@ -61,6 +64,9 @@ impl LeaseTable {
     pub(crate) fn grant(&mut self, requested_id: i64, ttl_secs: i64) -> Result<(i64, u64), Error> {
         if ttl_secs <= 0 {
             return Err(Error::InvalidTtl(ttl_secs));
+        }
+        if ttl_secs > MAX_LEASE_TTL {
+            return Err(Error::LeaseTtlTooLarge(ttl_secs));
         }
         if requested_id < 0 {
             return Err(Error::InvalidLeaseId(requested_id));

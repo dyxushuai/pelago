@@ -336,23 +336,39 @@ async fn storage_failed_fencing_cancels_watches_reports_alarm_and_surviving_quor
         .unwrap();
     assert!(created.created);
 
-    // Inject WAL persistence failure on node 2 and trigger a proposal on node 2.
+    // Inject WAL persistence failure on node 2 and trigger a WAL write on node 2.
+    // The trigger write may either fail immediately or commit via surviving quorum {0, 1}
+    // before node 2's disk writer reports StorageFailed; either way, node 2 must fence.
     cluster.fault(2).fail_next_wal_persist();
-    let write_err = c2.put(b"/fence/trigger", b"boom", 0).await.unwrap_err();
+    let _ = c2.put(b"/fence/trigger", b"boom", 0).await;
+
+    // Existing Watch stream on node 2 must terminate with gRPC Unavailable so multi-endpoint
+    // clients (like Go client/v3) transparently fail over and resume on healthy members.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let watch_err = loop {
+        match tokio::time::timeout_at(deadline, wstream.next())
+            .await
+            .expect("watch stream error timed out on fenced node")
+            .expect("watch stream ended without error")
+        {
+            Ok(_) => continue,
+            Err(status) => break status,
+        }
+    };
+    assert_eq!(watch_err.code(), Code::Unavailable);
+    assert!(watch_err.message().contains("fenced"));
+    drop(wtx);
+
+    // Once fenced, subsequent writes and new Watch streams on node 2 must fail Unavailable.
+    let write_err = c2.put(b"/fence/rejected", b"no", 0).await.unwrap_err();
     let pelago_client::ClientError::Grpc(st) = write_err else {
         panic!("expected gRPC error on fenced write");
     };
     assert_eq!(st.code(), Code::Unavailable);
 
-    // Existing Watch on node 2 must be explicitly canceled due to fencing.
-    let cancel_msg = tokio::time::timeout(Duration::from_secs(3), wstream.next())
-        .await
-        .expect("watch cancel timed out on fenced node")
-        .unwrap()
-        .unwrap();
-    assert!(cancel_msg.canceled);
-    assert!(cancel_msg.cancel_reason.contains("fenced"));
-    drop(wtx);
+    let (_new_wtx, new_wrx) = mpsc::channel::<WatchRequest>(1);
+    let new_watch_err = c2.watch_mut().watch(ReceiverStream::new(new_wrx)).await.unwrap_err();
+    assert_eq!(new_watch_err.code(), Code::Unavailable);
 
     // Status and Alarm on node 2 report fencing clearly (leader == 0, CORRUPT alarm).
     let status2 = c2.status().await.unwrap();

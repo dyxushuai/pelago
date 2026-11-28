@@ -1,7 +1,7 @@
 //! Internal event and read-task types routed into the single-owner replica loop.
 
 use bytes::Bytes;
-use pelago_mvcc::{Applied, Command, LeaseInfo, RangeReq, RangeResp};
+use pelago_mvcc::{Applied, Command, HashKvResp, LeaseInfo, RangeReq, RangeResp};
 use pelago_watch::{StreamId, WatchSink, WatchSpec};
 use quepaxa::{DropReason, PersistId};
 use tokio::sync::oneshot;
@@ -70,6 +70,10 @@ pub(crate) enum Ev {
         linearizable: bool,
         reply: oneshot::Sender<Result<(i64, Vec<MemberInfo>), NodeError>>,
     },
+    HashKv {
+        revision: i64,
+        reply: oneshot::Sender<Result<HashKvResp, NodeError>>,
+    },
     TriggerSnapshot {
         reply: oneshot::Sender<Result<i64, NodeError>>,
     },
@@ -92,6 +96,10 @@ pub(crate) enum ReadTask {
     },
     Members {
         reply: oneshot::Sender<Result<(i64, Vec<MemberInfo>), NodeError>>,
+    },
+    HashKv {
+        revision: i64,
+        reply: oneshot::Sender<Result<HashKvResp, NodeError>>,
     },
 }
 

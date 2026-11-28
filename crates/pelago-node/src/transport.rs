@@ -146,6 +146,7 @@ impl PeerMesh {
         }
 
         let accept_shutdown = shutdown.clone();
+        let accept_fault = fault;
         rt.spawn(async move {
             let listener = match TcpListener::from_std(std_listener) {
                 Ok(l) => l,
@@ -168,7 +169,8 @@ impl PeerMesh {
                                 let _ = stream.set_nodelay(true);
                                 let tx = inbound_tx.clone();
                                 let conn_sd = sd.clone();
-                                tokio::spawn(reader_loop(stream, tx, conn_sd));
+                                let conn_fault = accept_fault.clone();
+                                tokio::spawn(reader_loop(stream, tx, conn_sd, conn_fault));
                             }
                             Err(e) => {
                                 debug!("peer accept error: {e}");
@@ -242,6 +244,7 @@ async fn reader_loop(
     mut stream: TcpStream,
     tx: mpsc::Sender<PeerFrame>,
     mut shutdown: watch::Receiver<bool>,
+    fault: FaultState,
 ) {
     let mut len_buf = [0u8; 4];
     loop {
@@ -264,6 +267,9 @@ async fn reader_loop(
         let mut payload = vec![0u8; len];
         if stream.read_exact(&mut payload).await.is_err() {
             return;
+        }
+        if fault.is_isolated() {
+            continue;
         }
         if let Some(frame) = PeerFrame::decode(Bytes::from(payload))
             && tx.send(frame).await.is_err()

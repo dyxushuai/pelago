@@ -74,6 +74,17 @@ pub struct RangeResp {
     pub count: i64,
 }
 
+/// Result of a deterministic `Maintenance.HashKV` computation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HashKvResp {
+    /// Current store revision when the hash was computed.
+    pub revision: i64,
+    /// Deterministic CRC32 hash of MVCC key-value state through the requested revision.
+    pub hash: u32,
+    /// Current compacted revision of the store.
+    pub compact_revision: i64,
+}
+
 /// Put mutation request.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PutReq {

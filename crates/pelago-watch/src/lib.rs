@@ -87,6 +87,12 @@ pub enum WatchMessage {
         /// Human-readable cancellation reason.
         reason: String,
     },
+    /// Fatal stream-level server error (e.g. replica fencing), instructing the gRPC layer
+    /// to terminate the Watch stream with `codes.Unavailable` so clients fail over cleanly.
+    StreamError {
+        /// Human-readable error message.
+        reason: String,
+    },
 }
 
 struct Watcher {
@@ -137,14 +143,16 @@ impl Watcher {
         }
         match store.events_since(from_rev, &self.range, self.prev_kv) {
             Ok(history) => {
-                for (rev, raw_events) in history {
+                for (_rev, raw_events) in history {
                     let filtered = self.filter_events(&raw_events);
                     if filtered.is_empty() {
                         continue;
                     }
+                    // Header.Revision must stay monotonic at `store.revision()` (matching upstream
+                    // etcd v3 `watchable_store.go`), while each event retains its `mod_revision`.
                     if !self.sink.send_control(WatchMessage::Events {
                         watch_id: self.id,
-                        revision: rev,
+                        revision: current_rev,
                         events: filtered,
                     }) {
                         return false;
@@ -169,6 +177,7 @@ impl Watcher {
 #[derive(Default)]
 struct StreamState {
     next_id: i64,
+    sink: Option<WatchSink>,
     watchers: BTreeMap<i64, Watcher>,
 }
 
@@ -250,7 +259,16 @@ impl WatchHub {
             return -1;
         }
 
+        if spec.watch_id.is_some_and(|id| id < 0) {
+            let _ = sink.send_control(WatchMessage::Rejected {
+                revision: current_rev,
+                reason: "etcdserver: invalid watch id".to_owned(),
+            });
+            return -1;
+        }
+
         let stream = self.streams.entry(stream_id).or_default();
+        stream.sink = Some(sink.clone());
         let watch_id = match stream.allocate_id(spec.watch_id) {
             Some(id) => id,
             None => {
@@ -326,21 +344,20 @@ impl WatchHub {
         self.streams.remove(&stream_id);
     }
 
-    /// Sends an immediate rejection frame to `sink` without mutating hub state.
-    pub fn reject_create(sink: &WatchSink, revision: i64, reason: impl Into<String>) {
-        let _ = sink.send_control(WatchMessage::Rejected { revision, reason: reason.into() });
+    /// Sends a stream-level error frame to `sink` without mutating hub state.
+    pub fn send_stream_error(sink: &WatchSink, reason: impl Into<String>) {
+        let _ = sink.send_control(WatchMessage::StreamError { reason: reason.into() });
     }
 
-    /// Cancels every active watcher across all streams with `reason` (e.g. replica fencing).
-    pub fn cancel_all(&mut self, current_rev: i64, reason: &str) {
+    /// Terminates every active watch stream with a stream-level error (e.g. replica fencing),
+    /// allowing gRPC clients like Go `client/v3` to reconnect and resume on healthy members.
+    pub fn fail_all_streams(&mut self, reason: &str) {
         for (_, stream) in std::mem::take(&mut self.streams) {
-            for (_, w) in stream.watchers {
-                let _ = w.sink.send_control(WatchMessage::Canceled {
-                    watch_id: w.id,
-                    revision: current_rev,
-                    compact_revision: 0,
-                    reason: reason.to_owned(),
-                });
+            if let Some(sink) = stream.sink {
+                let _ = sink.send_control(WatchMessage::StreamError { reason: reason.to_owned() });
+            } else if let Some((_, w)) = stream.watchers.into_iter().next() {
+                let _ =
+                    w.sink.send_control(WatchMessage::StreamError { reason: reason.to_owned() });
             }
         }
     }

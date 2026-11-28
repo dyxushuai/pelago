@@ -93,6 +93,11 @@ impl PelagoClient {
         &mut self.lease
     }
 
+    /// Mutable access to the raw `Maintenance` gRPC stub.
+    pub fn maintenance_mut(&mut self) -> &mut MaintenanceClient<Channel> {
+        &mut self.maintenance
+    }
+
     /// Puts a key-value pair (optionally attached to `lease_id`).
     ///
     /// # Errors

@@ -39,9 +39,10 @@ Safety (FR1–FR2) never reads a wall clock or timing parameter:
 - `Creating(start_rev)` -> if `start_rev` in `[compacted_rev, current_rev]` -> replays historical events -> `Live(next_rev = current_rev + 1)`
 - `Live` -> on commit at `rev >= next_rev` -> delivers filtered events, advances `next_rev = rev + 1`
 - `Live` -> on peer snapshot install -> replays `[next_rev, snap.rev]` if `next_rev >= snap.compacted_rev`, else `Canceled(snap.compacted_rev)`
-- `Live` -> on `Cancel`, slow-consumer eviction, channel closed, replica fencing (`StorageFailed`), or compaction overtaking `next_rev` -> `Canceled`
+- `Live` -> on `Cancel`, slow-consumer eviction, channel closed, or compaction overtaking `next_rev` -> `Canceled`
+- `Live` -> on replica fencing (`StorageFailed`) -> terminates the gRPC Watch stream with `codes.Unavailable` (`StreamError`) so multi-endpoint clients fail over to healthy replicas seamlessly
 
 ### Replica Health & Fencing Lifecycle (`pelago-node`)
-- `Healthy`: advertises strictly non-zero wire `member_id` (`id + 1`) and `leader_id`; serves linearizable reads/writes, watches, and `MemberList(linearizable=true)`.
-- `Healthy` -> on WAL persistence failure (`Input::StorageFailed`) -> `Fenced`: drops all in-flight writes/reads with `NodeError::Fenced` (`Unavailable`), cancels active watches, rejects new writes/reads/watches/defragment, reports `leader = 0` + error in `Maintenance.Status`, and raises `CORRUPT` in `Maintenance.Alarm`.
+- `Healthy`: advertises strictly non-zero wire `member_id` (`id + 1`) and `leader_id`; serves linearizable reads/writes, watches, `HashKV`, and `MemberList(linearizable=true)`.
+- `Healthy` -> on WAL persistence failure (`Input::StorageFailed`) -> `Fenced`: stops serving/installing peer traffic and snapshots, drops all in-flight writes/reads with `NodeError::Fenced` (`Unavailable`), terminates active Watch streams with `Unavailable`, rejects new writes/reads/watches/defragment/HashKV, reports `leader = 0` + error in `Maintenance.Status`, and raises `CORRUPT` in `Maintenance.Alarm`.
 - `Fenced` -> operator restart with healthy storage -> `Healthy` (recovers from WAL + snapshot and catches up from quorum).

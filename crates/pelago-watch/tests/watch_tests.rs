@@ -43,14 +43,16 @@ fn historical_catchup_joins_live_stream_without_gaps_or_duplicates() {
     let WatchMessage::Events { revision: r2, events: e2, .. } = rx.try_recv().unwrap() else {
         panic!("expected rev 2 events");
     };
-    assert_eq!(r2, 2);
+    assert_eq!(r2, 4, "Header.Revision must remain monotonic at store.revision() during replay");
+    assert_eq!(e2[0].kv.mod_revision, 2);
     assert_eq!(e2[0].kv.value.as_ref(), b"a");
     assert!(e2[0].prev_kv.is_none());
 
     let WatchMessage::Events { revision: r3, events: e3, .. } = rx.try_recv().unwrap() else {
         panic!("expected rev 3 events");
     };
-    assert_eq!(r3, 3);
+    assert_eq!(r3, 4, "Header.Revision must remain monotonic at store.revision() during replay");
+    assert_eq!(e3[0].kv.mod_revision, 3);
     assert_eq!(e3[0].kv.value.as_ref(), b"b");
     assert_eq!(e3[0].prev_kv.as_ref().unwrap().value.as_ref(), b"a");
 
@@ -216,14 +218,14 @@ fn snapshot_reconciles_uncompacted_replay_and_compacted_cancel() {
     lagging_store = peer_store.clone();
     hub.on_snapshot(&lagging_store);
 
-    let WatchMessage::Events { watch_id, revision, .. } = rx_a.try_recv().unwrap() else {
+    let WatchMessage::Events { watch_id, revision, events: ev2 } = rx_a.try_recv().unwrap() else {
         panic!("expected replayed rev 2");
     };
-    assert_eq!((watch_id, revision), (wid_a, 2));
-    let WatchMessage::Events { revision: r3, .. } = rx_a.try_recv().unwrap() else {
+    assert_eq!((watch_id, revision, ev2[0].kv.mod_revision), (wid_a, 3, 2));
+    let WatchMessage::Events { revision: r3, events: ev3, .. } = rx_a.try_recv().unwrap() else {
         panic!("expected replayed rev 3");
     };
-    assert_eq!(r3, 3);
+    assert_eq!((r3, ev3[0].kv.mod_revision), (3, 3));
     assert_eq!(hub.len(), 1);
 
     // Now install a compacted peer snapshot past watcher A's next_rev (4) -> must cancel!
@@ -372,9 +374,30 @@ fn per_stream_zero_indexed_auto_ids_and_cancel_all() {
     let _ = s1_rx.try_recv().unwrap();
     let _ = s2_rx.try_recv().unwrap();
 
-    hub.cancel_all(store.revision(), "replica fenced");
+    hub.fail_all_streams("replica fenced");
     assert!(hub.is_empty());
-    assert!(matches!(s1_rx.try_recv().unwrap(), WatchMessage::Canceled { .. }));
-    assert!(matches!(s1_rx.try_recv().unwrap(), WatchMessage::Canceled { .. }));
-    assert!(matches!(s2_rx.try_recv().unwrap(), WatchMessage::Canceled { .. }));
+    assert!(matches!(s1_rx.try_recv().unwrap(), WatchMessage::StreamError { .. }));
+    assert!(s1_rx.try_recv().is_err(), "each stream should receive exactly one StreamError");
+    assert!(matches!(s2_rx.try_recv().unwrap(), WatchMessage::StreamError { .. }));
+
+    // Negative explicit watch_id must be rejected with an invalid watch id reason.
+    let (neg_sink, mut neg_rx) = watch_channel(4);
+    let neg_id = hub.create(
+        &store,
+        S1,
+        WatchSpec {
+            watch_id: Some(-7),
+            range: KeyRange::single(b"a".as_slice()),
+            start_revision: 0,
+            prev_kv: false,
+            progress_notify: false,
+            filters: Vec::new(),
+        },
+        neg_sink,
+    );
+    assert_eq!(neg_id, -1);
+    let WatchMessage::Rejected { reason, .. } = neg_rx.try_recv().unwrap() else {
+        panic!("expected rejection for negative watch_id");
+    };
+    assert!(reason.contains("invalid watch id"), "got reason: {reason}");
 }

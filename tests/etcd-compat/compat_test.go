@@ -83,6 +83,26 @@ func TestClientV3ClusterStatusAndSync(t *testing.T) {
 	if len(alarms.Alarms) != 0 {
 		t.Fatalf("expected no alarms, got %+v", alarms.Alarms)
 	}
+
+	// Maintenance.HashKV must return identical non-zero hashes across all 3 replicas.
+	if _, err := cli.Put(ctx, "/hashkv/seed", "value"); err != nil {
+		t.Fatalf("Put /hashkv/seed: %v", err)
+	}
+	var refHash uint32
+	for idx, ep := range cluster.endpoints() {
+		h, err := cli.HashKV(ctx, ep, 0)
+		if err != nil {
+			t.Fatalf("HashKV(%s) failed: %v", ep, err)
+		}
+		if h.Hash == 0 {
+			t.Fatalf("HashKV(%s) returned zero hash", ep)
+		}
+		if idx == 0 {
+			refHash = h.Hash
+		} else if h.Hash != refHash {
+			t.Fatalf("HashKV mismatch on %s: got %d, want %d", ep, h.Hash, refHash)
+		}
+	}
 }
 
 func TestClientV3KVRangeTxnCompactAndTypedErrors(t *testing.T) {
@@ -223,10 +243,18 @@ func TestClientV3WatchMultiplexingProgressAndCompaction(t *testing.T) {
 	if !first.Created {
 		t.Fatalf("expected Created notification first, got %+v", first)
 	}
+	lastHdrRev := first.Header.Revision
+	if lastHdrRev < r2.Header.Revision {
+		t.Fatalf("Created Header.Revision %d < latest put rev %d", lastHdrRev, r2.Header.Revision)
+	}
 
 	var seenVals []string
 	for len(seenVals) < 2 {
 		resp := <-wch
+		if resp.Header.Revision < lastHdrRev {
+			t.Fatalf("Watch Header.Revision regressed from %d to %d during historical replay", lastHdrRev, resp.Header.Revision)
+		}
+		lastHdrRev = resp.Header.Revision
 		for _, ev := range resp.Events {
 			seenVals = append(seenVals, string(ev.Kv.Value))
 			if string(ev.Kv.Value) == "v2" && (ev.PrevKv == nil || string(ev.PrevKv.Value) != "v1") {
@@ -344,7 +372,12 @@ func TestClientV3LeaseKeepAliveRevokeAndExpiry(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	// 1. Grant TTL=2s, KeepAlive for 2.5s -> key MUST stay alive past initial TTL.
+	// 1. Oversized Lease TTL must return typed ErrLeaseTTLTooLarge (not crash the cluster!).
+	if _, err := c0.Grant(ctx, 9_000_000_001); !errors.Is(err, rpctypes.ErrLeaseTTLTooLarge) {
+		t.Fatalf("expected ErrLeaseTTLTooLarge, got %v", err)
+	}
+
+	// 2. Grant TTL=2s, KeepAlive for 2.5s -> key MUST stay alive past initial TTL.
 	grant, err := c0.Grant(ctx, 2)
 	if err != nil {
 		t.Fatalf("Grant: %v", err)

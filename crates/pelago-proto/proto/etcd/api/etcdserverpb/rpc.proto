@@ -39,6 +39,8 @@ service Maintenance {
   rpc Alarm(AlarmRequest) returns (AlarmResponse);
   rpc Status(StatusRequest) returns (StatusResponse);
   rpc Defragment(DefragmentRequest) returns (DefragmentResponse);
+  rpc Hash(HashRequest) returns (HashResponse);
+  rpc HashKV(HashKVRequest) returns (HashKVResponse);
 }
 
 message ResponseHeader {
@@ -375,4 +377,21 @@ message DefragmentRequest {}
 
 message DefragmentResponse {
   ResponseHeader header = 1;
+}
+
+message HashRequest {}
+
+message HashResponse {
+  ResponseHeader header = 1;
+  uint32 hash = 2;
+}
+
+message HashKVRequest {
+  int64 revision = 1;
+}
+
+message HashKVResponse {
+  ResponseHeader header = 1;
+  uint32 hash = 2;
+  int64 compact_revision = 3;
 }

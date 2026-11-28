@@ -6,10 +6,16 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
-use pelago_mvcc::{LeaseChange, LeaseInfo};
+use pelago_mvcc::{LeaseChange, LeaseInfo, MAX_LEASE_TTL};
 
 /// Minimum delay before re-proposing an expiration for the same `(lease_id, epoch)`.
 const RETRY_COOLDOWN: Duration = Duration::from_millis(500);
+
+fn deadline_for(now: Instant, ttl_secs: i64) -> Instant {
+    let clamped = ttl_secs.clamp(1, MAX_LEASE_TTL);
+    let secs = u64::try_from(clamped).unwrap_or(1);
+    now.checked_add(Duration::from_secs(secs)).unwrap_or(now)
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct LeaseSchedule {
@@ -25,9 +31,8 @@ impl LeaseSchedule {
         self.deadlines.clear();
         self.proposed.clear();
         for lease in leases {
-            let ttl = u64::try_from(lease.ttl_secs.max(1)).unwrap_or(1);
             self.deadlines
-                .insert(lease.id, (lease.epoch, now + Duration::from_secs(ttl), lease.ttl_secs));
+                .insert(lease.id, (lease.epoch, deadline_for(now, lease.ttl_secs), lease.ttl_secs));
         }
     }
 
@@ -35,8 +40,7 @@ impl LeaseSchedule {
     pub(crate) fn on_change(&mut self, change: LeaseChange, now: Instant) {
         match change {
             LeaseChange::Active { id, ttl_secs, epoch } => {
-                let ttl = u64::try_from(ttl_secs.max(1)).unwrap_or(1);
-                self.deadlines.insert(id, (epoch, now + Duration::from_secs(ttl), ttl_secs));
+                self.deadlines.insert(id, (epoch, deadline_for(now, ttl_secs), ttl_secs));
                 self.proposed.remove(&id);
             }
             LeaseChange::Removed { id } => {

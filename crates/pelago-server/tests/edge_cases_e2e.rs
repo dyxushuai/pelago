@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use pelago_client::PelagoClient;
 use pelago_node::{ClusterNode, NodeConfig};
-use pelago_proto::etcdserverpb::{PutRequest, WatchCreateRequest, WatchRequest, watch_request};
+use pelago_proto::etcdserverpb::{
+    HashKvRequest, LeaseGrantRequest, PutRequest, WatchCreateRequest, WatchRequest, watch_request,
+};
 use pelago_proto::mvccpb::event::EventType;
 use pelago_server::PelagoServer;
 use tokio::net::TcpListener;
@@ -267,4 +269,108 @@ async fn watch_large_historical_catchup_cross_stream_isolation_and_empty_key() {
     let _ = sd_tx.send(());
     let _ = grpc_task.await;
     node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lease_ttl_bounds_hash_kv_monotonic_replay_and_wal_corruption_refusal() {
+    let (node, sd_tx, grpc_task, dir, mut client) = start_single_node().await;
+
+    // 1. Oversized Lease TTL (i64::MAX / > 9_000_000_000) must return OutOfRange, never panic!
+    for bad_ttl in [9_000_000_001i64, i64::MAX] {
+        let err = client
+            .lease_mut()
+            .lease_grant(LeaseGrantRequest { ttl: bad_ttl, id: 0 })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::OutOfRange);
+        assert_eq!(err.message(), "etcdserver: too large lease TTL");
+    }
+
+    // 2. Monotonic Header.Revision during historical watch replay.
+    let p1 = client.put(b"/mono/a", b"v1", 0).await.unwrap();
+    let rev1 = p1.header.unwrap().revision;
+    let p2 = client.put(b"/mono/a", b"v2", 0).await.unwrap();
+    let rev2 = p2.header.unwrap().revision;
+    let p3 = client.put(b"/other/z", b"vz", 0).await.unwrap();
+    let rev3 = p3.header.unwrap().revision;
+    assert!(rev1 < rev2 && rev2 < rev3);
+
+    let (wtx, wrx) = mpsc::channel(8);
+    wtx.send(WatchRequest {
+        request_union: Some(watch_request::RequestUnion::CreateRequest(WatchCreateRequest {
+            key: b"/mono/".to_vec(),
+            range_end: pelago_client::prefix_end(b"/mono/"),
+            start_revision: rev1,
+            progress_notify: false,
+            filters: Vec::new(),
+            prev_kv: true,
+            watch_id: 0,
+            fragment: false,
+        })),
+    })
+    .await
+    .unwrap();
+    let mut stream = client.watch_mut().watch(ReceiverStream::new(wrx)).await.unwrap().into_inner();
+    let created = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let created_rev = created.header.unwrap().revision;
+    assert_eq!(created_rev, rev3);
+
+    let mut last_hdr_rev = created_rev;
+    let mut mod_revs = Vec::new();
+    while mod_revs.len() < 2 {
+        let msg = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let hdr_rev = msg.header.unwrap().revision;
+        assert!(
+            hdr_rev >= last_hdr_rev,
+            "Header.Revision regressed from {last_hdr_rev} to {hdr_rev} during replay"
+        );
+        last_hdr_rev = hdr_rev;
+        for ev in msg.events {
+            mod_revs.push(ev.kv.unwrap().mod_revision);
+        }
+    }
+    assert_eq!(mod_revs, vec![rev1, rev2]);
+    drop(wtx);
+
+    // 3. Maintenance.HashKV returns deterministic hash and enforces revision bounds.
+    let h_latest =
+        client.maintenance_mut().hash_kv(HashKvRequest { revision: 0 }).await.unwrap().into_inner();
+    let h_explicit = client
+        .maintenance_mut()
+        .hash_kv(HashKvRequest { revision: rev3 })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(h_latest.hash, h_explicit.hash);
+    assert_ne!(h_latest.hash, 0);
+    let h_future =
+        client.maintenance_mut().hash_kv(HashKvRequest { revision: rev3 + 10 }).await.unwrap_err();
+    assert_eq!(h_future.code(), Code::OutOfRange);
+
+    // 4. Mid-log WAL CRC corruption must cause restart to fail rather than silently truncate.
+    let _ = sd_tx.send(());
+    let _ = grpc_task.await;
+    node.shutdown().await;
+
+    let wal_path = dir.path().join("records.log");
+    let mut bytes = std::fs::read(&wal_path).expect("read WAL");
+    assert!(bytes.len() > 16, "WAL must have persisted records");
+    // Flip a bit in the first record's payload/header CRC (mid-log, not a zeroed torn tail).
+    bytes[5] ^= 0xff;
+    std::fs::write(&wal_path, &bytes).expect("write corrupted WAL");
+
+    let peer_addr = StdTcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let mut peers = HashMap::new();
+    peers.insert(0, peer_addr);
+    let cfg = NodeConfig::new([0x77; 16], 0, peer_addr, peers, dir.path().to_path_buf());
+    let restart = ClusterNode::start(cfg, tokio::runtime::Handle::current());
+    assert!(restart.is_err(), "corrupted WAL must refuse startup rather than silently truncating");
 }

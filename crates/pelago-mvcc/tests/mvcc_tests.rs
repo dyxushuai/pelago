@@ -3,8 +3,8 @@
 use bytes::Bytes;
 use pelago_mvcc::{
     Command, CompactReq, Compare, CompareOp, CompareTarget, DeleteRangeReq, Error, EventKind,
-    KeyRange, LeaseChange, PutReq, RangeReq, Reply, SnapshotError, SortOrder, SortTarget, Store,
-    TxnOp, TxnOpResp, TxnReq, decode_snapshot, encode_snapshot,
+    KeyRange, LeaseChange, MAX_LEASE_TTL, PutReq, RangeReq, Reply, SnapshotError, SortOrder,
+    SortTarget, Store, TxnOp, TxnOpResp, TxnReq, decode_snapshot, encode_snapshot,
 };
 use proptest::prelude::*;
 
@@ -593,4 +593,24 @@ fn lease_negative_id_double_compact_and_malformed_codecs_rejected() {
     let crc = crc32fast::hash(&snap[..len - 4]);
     snap[len - 4..].copy_from_slice(&crc.to_le_bytes());
     assert!(matches!(decode_snapshot(&snap), Err(SnapshotError::Corrupt(_))));
+
+    // Oversized Lease TTL must be rejected cleanly (preventing Instant overflow panics).
+    assert_eq!(
+        store.apply(&Command::LeaseGrant { id: 0, ttl_secs: MAX_LEASE_TTL + 1 }),
+        Err(Error::LeaseTtlTooLarge(MAX_LEASE_TTL + 1))
+    );
+    assert_eq!(
+        store.apply(&Command::LeaseGrant { id: 0, ttl_secs: i64::MAX }),
+        Err(Error::LeaseTtlTooLarge(i64::MAX))
+    );
+
+    // Deterministic HashKV: equal stores hash identically, compacted/future revs return errors.
+    let h_cur = store.hash_kv(0).unwrap();
+    assert_eq!(h_cur, store.hash_kv(store.revision()).unwrap());
+    assert_eq!(h_cur.compact_revision, 3);
+    assert_eq!(store.hash_kv(2), Err(Error::Compacted { compacted_rev: 3 }));
+    assert_eq!(
+        store.hash_kv(store.revision() + 1),
+        Err(Error::FutureRevision { current_rev: store.revision() })
+    );
 }

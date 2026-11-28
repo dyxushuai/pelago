@@ -229,16 +229,41 @@ func TestClientV3MultiNodeProcessKillFailover(t *testing.T) {
 		t.Fatalf("pre-kill Put: %v", err)
 	}
 
+	// Open a live Watch on the multi-endpoint client before killing node 0.
+	wCtx, wCancel := context.WithCancel(ctx)
+	defer wCancel()
+	wch := cli.Watch(wCtx, "/failover/during/", clientv3.WithPrefix(), clientv3.WithCreatedNotify())
+	if cr := <-wch; !cr.Created {
+		t.Fatalf("expected Watch Created before failover, got %+v", cr)
+	}
+
 	// Kill node 0 (preferred leader!) with SIGKILL mid-flight.
 	cluster.killNode(0)
 
-	// Client must transparently fail over to surviving quorum (nodes 1 & 2)!
+	// Client must transparently fail over to surviving quorum (nodes 1 & 2) for writes, reads, AND Watch!
 	for i := 0; i < 6; i++ {
-		wCtx, wCancel := context.WithTimeout(ctx, 5*time.Second)
-		_, err := cli.Put(wCtx, fmt.Sprintf("/failover/during/%02d", i), fmt.Sprintf("v-%d", i))
-		wCancel()
+		pCtx, pCancel := context.WithTimeout(ctx, 5*time.Second)
+		_, err := cli.Put(pCtx, fmt.Sprintf("/failover/during/%02d", i), fmt.Sprintf("v-%d", i))
+		pCancel()
 		if err != nil {
 			t.Fatalf("Put %d after node 0 kill failed: %v", i, err)
+		}
+	}
+
+	watched := 0
+	watchDeadline := time.After(10 * time.Second)
+	for watched < 6 {
+		select {
+		case resp, ok := <-wch:
+			if !ok {
+				t.Fatalf("multi-endpoint Watch closed prematurely after %d/6 events", watched)
+			}
+			if err := resp.Err(); err != nil {
+				t.Fatalf("multi-endpoint Watch returned unexpected error: %v", err)
+			}
+			watched += len(resp.Events)
+		case <-watchDeadline:
+			t.Fatalf("multi-endpoint Watch timed out with %d/6 events after failover", watched)
 		}
 	}
 
@@ -346,6 +371,29 @@ func TestEtcdctlCLICompat(t *testing.T) {
 	lockOut := run("lock", "/cli/mylock", "echo", "locked-ok")
 	if !strings.Contains(lockOut, "locked-ok") {
 		t.Fatalf("unexpected etcdctl lock output:\n%s", lockOut)
+	}
+
+	// endpoint hashkv across all 3 endpoints must succeed and agree on the MVCC hash.
+	hashOut := run("endpoint", "hashkv", "--write-out=simple")
+	lines := strings.Split(strings.TrimSpace(hashOut), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 endpoint hashkv lines, got:\n%s", hashOut)
+	}
+	var expectedHash string
+	for _, line := range lines {
+		parts := strings.Split(line, ",")
+		if len(parts) < 2 {
+			t.Fatalf("unexpected hashkv line: %q", line)
+		}
+		h := strings.TrimSpace(parts[1])
+		if h == "" || h == "0" {
+			t.Fatalf("invalid hashkv value in %q", line)
+		}
+		if expectedHash == "" {
+			expectedHash = h
+		} else if h != expectedHash {
+			t.Fatalf("endpoint hashkv mismatch across replicas:\n%s", hashOut)
+		}
 	}
 }
 

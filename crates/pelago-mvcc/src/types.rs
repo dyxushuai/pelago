@@ -180,6 +180,9 @@ pub enum Error {
     /// Lease TTL must be positive.
     #[error("lease TTL must be positive, got {0}")]
     InvalidTtl(i64),
+    /// Lease TTL exceeds `MAX_LEASE_TTL` (9_000_000_000s, matching upstream etcd v3).
+    #[error("too large lease TTL: {0}")]
+    LeaseTtlTooLarge(i64),
     /// Requested explicit lease ID must be non-negative.
     #[error("invalid lease ID: {0}")]
     InvalidLeaseId(i64),

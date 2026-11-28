@@ -36,6 +36,9 @@ impl ReplicaRuntime {
                     ReadTask::Members { reply } => {
                         let _ = reply.send(Err(err));
                     }
+                    ReadTask::HashKv { reply, .. } => {
+                        let _ = reply.send(Err(err));
+                    }
                 }
             }
         }
@@ -126,6 +129,9 @@ impl ReplicaRuntime {
                             ReadTask::Members { reply } => {
                                 let _ = reply.send(Err(err));
                             }
+                            ReadTask::HashKv { reply, .. } => {
+                                let _ = reply.send(Err(err));
+                            }
                         }
                     }
                 }
@@ -178,6 +184,9 @@ impl ReplicaRuntime {
             ReadTask::Members { reply } => {
                 let rev = self.store.revision();
                 let _ = reply.send(Ok((rev, self.build_member_list())));
+            }
+            ReadTask::HashKv { revision, reply } => {
+                let _ = reply.send(self.store.hash_kv(revision).map_err(NodeError::Mvcc));
             }
         }
     }

@@ -1,6 +1,8 @@
 //! Single-owner QuePaxa replica event loop, ordered MVCC/Watch applier, and WAL writer thread.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,6 +44,7 @@ pub(crate) struct ReplicaRuntime {
     pub(crate) last_snapshot: u64,
     pub(crate) snapshotting: bool,
     pub(crate) fenced: bool,
+    fenced_flag: Arc<AtomicBool>,
     pending_peer_snap: Option<u64>,
     own_snapshot: Option<(u64, Bytes)>,
     pub(crate) pending_writes: HashMap<ProposalId, oneshot::Sender<Result<Applied, NodeError>>>,
@@ -59,6 +62,7 @@ impl ReplicaRuntime {
         peers: HashMap<u32, PeerLink>,
         events_tx: mpsc::Sender<Ev>,
         fault: FaultState,
+        fenced_flag: Arc<AtomicBool>,
     ) -> Result<(Self, thread::JoinHandle<()>), NodeError> {
         let start = Instant::now();
         let loaded_snap = match snapshots.load().map_err(|e| NodeError::Storage(e.to_string()))? {
@@ -105,6 +109,7 @@ impl ReplicaRuntime {
             last_snapshot: applied,
             snapshotting: false,
             fenced: false,
+            fenced_flag,
             pending_peer_snap: None,
             own_snapshot,
             pending_writes: HashMap::new(),
@@ -237,11 +242,17 @@ impl ReplicaRuntime {
     fn handle_event(&mut self, ev: Ev) {
         match ev {
             Ev::Peer(PeerFrame::Consensus(bytes)) => {
+                if self.fenced {
+                    return;
+                }
                 let now = self.now_ts();
                 let _ = self.replica.handle(now, Input::Message(bytes));
                 self.drain_actions();
             }
             Ev::Peer(PeerFrame::SnapshotRequest { from }) => {
+                if self.fenced {
+                    return;
+                }
                 if let Some((_, ref data)) = self.own_snapshot
                     && let Some(link) = self.peers.get(&from)
                 {
@@ -251,27 +262,32 @@ impl ReplicaRuntime {
                     );
                 }
             }
-            Ev::Peer(PeerFrame::SnapshotResponse { data, .. }) => match decode_node_snapshot(&data)
-            {
-                Ok(snap) => {
-                    if snap.through + 1 > self.applied
-                        && self.pending_peer_snap.is_none_or(|t| snap.through > t)
-                    {
-                        self.pending_peer_snap = Some(snap.through);
-                        // Durably persist snapshot.bin BEFORE calling `Replica::install_snapshot`
-                        // so the checkpoint WAL truncation never outruns snapshot durability.
-                        let _ = self
-                            .disk_tx
-                            .send(DiskJob::SavePeerSnapshot { snap: Box::new(snap), bytes: data });
-                    }
+            Ev::Peer(PeerFrame::SnapshotResponse { data, .. }) => {
+                if self.fenced {
+                    return;
                 }
-                Err(e) => warn!("node {}: ignoring invalid peer snapshot: {e}", self.cfg.id),
-            },
+                match decode_node_snapshot(&data) {
+                    Ok(snap) => {
+                        if snap.through + 1 > self.applied
+                            && self.pending_peer_snap.is_none_or(|t| snap.through > t)
+                        {
+                            self.pending_peer_snap = Some(snap.through);
+                            // Durably persist snapshot.bin BEFORE calling `Replica::install_snapshot`
+                            // so the checkpoint WAL truncation never outruns snapshot durability.
+                            let _ = self.disk_tx.send(DiskJob::SavePeerSnapshot {
+                                snap: Box::new(snap),
+                                bytes: data,
+                            });
+                        }
+                    }
+                    Err(e) => warn!("node {}: ignoring invalid peer snapshot: {e}", self.cfg.id),
+                }
+            }
             Ev::PeerSnapshotDone { snap, bytes, saved } => {
                 if self.pending_peer_snap.is_some_and(|t| t <= snap.through) {
                     self.pending_peer_snap = None;
                 }
-                if !saved {
+                if !saved || self.fenced {
                     return;
                 }
                 if snap.through + 1 > self.applied {
@@ -306,8 +322,8 @@ impl ReplicaRuntime {
                     Input::Persisted(id)
                 } else {
                     self.fenced = true;
-                    self.watch_hub
-                        .cancel_all(self.store.revision(), "replica fenced after storage failure");
+                    self.fenced_flag.store(true, Ordering::Release);
+                    self.watch_hub.fail_all_streams("replica is fenced after a storage failure");
                     Input::StorageFailed(id)
                 };
                 let _ = self.replica.handle(now, input);
@@ -315,7 +331,7 @@ impl ReplicaRuntime {
             }
             Ev::LocalSnapshotDone { through, core, bytes, saved } => {
                 self.snapshotting = false;
-                if saved {
+                if saved && !self.fenced {
                     if self.own_snapshot.as_ref().is_none_or(|(t, _)| through > *t) {
                         self.own_snapshot = Some((through, bytes));
                     }
@@ -357,11 +373,7 @@ impl ReplicaRuntime {
             }
             Ev::WatchCreate { stream_id, spec, sink, reply } => {
                 if self.fenced {
-                    WatchHub::reject_create(
-                        &sink,
-                        self.store.revision(),
-                        "replica fenced after storage failure",
-                    );
+                    WatchHub::send_stream_error(&sink, "replica is fenced after a storage failure");
                     let _ = reply.send(-1);
                 } else {
                     let wid = self.watch_hub.create(&self.store, stream_id, spec, sink);
@@ -376,7 +388,9 @@ impl ReplicaRuntime {
                 self.watch_hub.drop_stream(stream_id);
             }
             Ev::WatchProgress { stream_id, sink } => {
-                if !self.fenced {
+                if self.fenced {
+                    WatchHub::send_stream_error(&sink, "replica is fenced after a storage failure");
+                } else {
                     self.watch_hub.send_stream_progress(stream_id, &sink, self.store.revision());
                 }
             }
@@ -404,6 +418,9 @@ impl ReplicaRuntime {
                 } else {
                     let _ = reply.send(Ok((self.store.revision(), self.build_member_list())));
                 }
+            }
+            Ev::HashKv { revision, reply } => {
+                self.start_read_barrier(ReadTask::HashKv { revision, reply });
             }
             Ev::TriggerSnapshot { reply } => {
                 if self.fenced {

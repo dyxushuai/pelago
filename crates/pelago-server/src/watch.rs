@@ -42,6 +42,9 @@ impl Watch for WatchService {
         &self,
         request: Request<Streaming<WatchRequest>>,
     ) -> Result<Response<Self::WatchStream>, Status> {
+        if self.node.is_fenced() {
+            return Err(Status::unavailable("replica is fenced after a storage failure"));
+        }
         let mut inbound = request.into_inner();
         let node = self.node.clone();
         let stream_id = StreamId(self.next_stream_id.fetch_add(1, Ordering::Relaxed));
@@ -65,9 +68,17 @@ impl Watch for WatchService {
                     }
                     msg = hub_rx.recv() => {
                         let Some(msg) = msg else { break };
-                        let resp = watch_msg_to_proto(&fwd_node, msg);
-                        if fwd_tx.send(Ok(resp)).await.is_err() {
-                            break;
+                        match msg {
+                            WatchMessage::StreamError { reason } => {
+                                let _ = fwd_tx.send(Err(Status::unavailable(reason))).await;
+                                break;
+                            }
+                            other => {
+                                let resp = watch_msg_to_proto(&fwd_node, other);
+                                if fwd_tx.send(Ok(resp)).await.is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -183,5 +194,6 @@ fn watch_msg_to_proto(node: &NodeHandle, msg: WatchMessage) -> WatchResponse {
             fragment: false,
             events: Vec::new(),
         },
+        WatchMessage::StreamError { .. } => unreachable!("handled before proto conversion"),
     }
 }

@@ -38,7 +38,7 @@ mod enabled {
             self.inner.blocked_peers.lock().expect("fault lock poisoned").remove(&peer_id);
         }
 
-        /// Drops all outbound peer frames to every peer (full network isolation).
+        /// Drops all outbound and inbound peer frames (full network isolation).
         pub fn isolate_all(&self) {
             self.inner.isolate_all.store(true, Ordering::SeqCst);
         }
@@ -51,6 +51,10 @@ mod enabled {
 
         pub(crate) fn take_wal_failure(&self) -> bool {
             self.inner.fail_wal.swap(false, Ordering::SeqCst)
+        }
+
+        pub(crate) fn is_isolated(&self) -> bool {
+            self.inner.isolate_all.load(Ordering::Acquire)
         }
 
         pub(crate) fn is_peer_blocked(&self, peer_id: u32) -> bool {
@@ -74,6 +78,11 @@ pub(crate) struct FaultState;
 impl FaultState {
     #[inline]
     pub(crate) fn take_wal_failure(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    pub(crate) fn is_isolated(&self) -> bool {
         false
     }
 

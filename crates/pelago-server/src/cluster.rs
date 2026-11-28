@@ -5,9 +5,10 @@ use pelago_proto::etcdserverpb::cluster_server::Cluster;
 use pelago_proto::etcdserverpb::maintenance_server::Maintenance;
 use pelago_proto::etcdserverpb::{
     AlarmMember, AlarmRequest, AlarmResponse, AlarmType, DefragmentRequest, DefragmentResponse,
-    Member, MemberAddRequest, MemberAddResponse, MemberListRequest, MemberListResponse,
-    MemberPromoteRequest, MemberPromoteResponse, MemberRemoveRequest, MemberRemoveResponse,
-    MemberUpdateRequest, MemberUpdateResponse, StatusRequest, StatusResponse,
+    HashKvRequest, HashKvResponse, HashRequest, HashResponse, Member, MemberAddRequest,
+    MemberAddResponse, MemberListRequest, MemberListResponse, MemberPromoteRequest,
+    MemberPromoteResponse, MemberRemoveRequest, MemberRemoveResponse, MemberUpdateRequest,
+    MemberUpdateResponse, StatusRequest, StatusResponse,
 };
 use tonic::{Request, Response, Status};
 
@@ -133,5 +134,23 @@ impl Maintenance for MaintenanceService {
     ) -> Result<Response<DefragmentResponse>, Status> {
         let rev = self.node.trigger_snapshot().await.map_err(node_err)?;
         Ok(Response::new(DefragmentResponse { header: header(&self.node, rev) }))
+    }
+
+    async fn hash(&self, _request: Request<HashRequest>) -> Result<Response<HashResponse>, Status> {
+        let res = self.node.hash_kv(0).await.map_err(node_err)?;
+        Ok(Response::new(HashResponse { header: header(&self.node, res.revision), hash: res.hash }))
+    }
+
+    async fn hash_kv(
+        &self,
+        request: Request<HashKvRequest>,
+    ) -> Result<Response<HashKvResponse>, Status> {
+        let rev = request.into_inner().revision;
+        let res = self.node.hash_kv(rev).await.map_err(node_err)?;
+        Ok(Response::new(HashKvResponse {
+            header: header(&self.node, res.revision),
+            hash: res.hash,
+            compact_revision: res.compact_revision,
+        }))
     }
 }
