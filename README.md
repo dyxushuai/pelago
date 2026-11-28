@@ -16,13 +16,17 @@ discovery / registry workloads.
 - `crates/pelago-server` — etcd v3 gRPC server built on `tonic`.
 - `crates/pelago-client` — Rust etcd v3 client plus distributed `Lock` and `Election` recipes.
 - `crates/pelago-cli` — `pelagod` daemon and `pelagoctl` CLI.
-- `tests/etcd-compat` — Unmodified Go `go.etcd.io/etcd/client/v3` (`KV`, `Watch`, `Lease`, `Cluster`, `Maintenance`, `concurrency`, `naming/endpoints`), Kubernetes `kube-apiserver`/Kine patterns, process-kill failover, and `etcdctl` CLI compatibility suite.
+- `tests/etcd-compat` — Unmodified Go `go.etcd.io/etcd/client/v3` (`KV`, `Watch`, `Lease`, `Cluster`, `Maintenance`, `concurrency`, `naming/endpoints`), Kubernetes `kube-apiserver`/Kine patterns, mTLS, slow-consumer Watch recovery, process-kill failover, and `etcdctl` CLI compatibility suite.
+- `tests/kube-apiserver` — Real upstream Kubernetes `v1.32.2` `kube-apiserver` integration suite against a live 3-node mTLS `pelagod` cluster (see `docs/kube-apiserver.md`).
+- `bench/` — Reproducible 3-node LAN benchmark harness comparing `pelagod` against `etcd v3.7.2` on host `ext4` `fsync` (see `docs/benchmarks.md`).
 
 ## Quick Start
 
 ```sh
 scripts/check.sh
 scripts/check-etcd-compat.sh
+scripts/check-kube-apiserver.sh
+bench/run-lan.sh --smoke
 
 # Single-node local server
 cargo run --bin pelagod -- \

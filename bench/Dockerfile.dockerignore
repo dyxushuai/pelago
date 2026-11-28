@@ -1,0 +1,5 @@
+.git
+target
+tests
+docs
+*.log
