@@ -8,7 +8,7 @@ use quepaxa::{Outbound, PersistId};
 use tokio::sync::mpsc;
 use tracing::{error, warn};
 
-use crate::events::Ev;
+use crate::events::DiskDone;
 use crate::fault::FaultState;
 use crate::transport::PeerLink;
 use crate::wal::{NodeSnapshot, SnapshotStore, Wal};
@@ -26,13 +26,13 @@ enum SnapJob {
 }
 
 /// Persists WAL batches with group commit, releases gated outbound messages strictly after
-/// `sync_all()`, and writes atomic snapshots on a dedicated OS thread.
+/// `sync_data()`, and writes atomic snapshots on a dedicated OS thread.
 pub(crate) fn run_disk_writer(
     mut wal: Wal,
     snapshots: SnapshotStore,
     rx: std_mpsc::Receiver<DiskJob>,
     peers: HashMap<u32, PeerLink>,
-    events_tx: mpsc::Sender<Ev>,
+    disk_done_tx: mpsc::UnboundedSender<DiskDone>,
     fault: FaultState,
 ) {
     while let Ok(first) = rx.recv() {
@@ -85,7 +85,7 @@ pub(crate) fn run_disk_writer(
             } else {
                 error!("WAL persistence failed at persist id {}", id.0);
             }
-            if events_tx.blocking_send(Ev::Persisted { id, ok }).is_err() || !ok {
+            if disk_done_tx.send(DiskDone::Persisted { id, ok }).is_err() || !ok {
                 return;
             }
         }
@@ -101,8 +101,8 @@ pub(crate) fn run_disk_writer(
                         }
                     };
                     // Always notify runtime so `snapshotting` is never permanently stuck.
-                    if events_tx
-                        .blocking_send(Ev::LocalSnapshotDone { through, core, bytes, saved })
+                    if disk_done_tx
+                        .send(DiskDone::LocalSnapshotDone { through, core, bytes, saved })
                         .is_err()
                     {
                         return;
@@ -120,7 +120,7 @@ pub(crate) fn run_disk_writer(
                         }
                     };
                     // Always notify runtime so `pending_peer_snap` is cleared on failure too.
-                    if events_tx.blocking_send(Ev::PeerSnapshotDone { snap, bytes, saved }).is_err()
+                    if disk_done_tx.send(DiskDone::PeerSnapshotDone { snap, bytes, saved }).is_err()
                     {
                         return;
                     }

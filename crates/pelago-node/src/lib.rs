@@ -287,6 +287,7 @@ impl ClusterNode {
         };
 
         let fenced = Arc::new(AtomicBool::new(false));
+        let (disk_done_tx, disk_done_rx) = mpsc::unbounded_channel();
 
         let (runtime, writer_thread) = ReplicaRuntime::new(
             rt_cfg,
@@ -294,12 +295,12 @@ impl ClusterNode {
             wal,
             snapshots,
             mesh.links,
-            events_tx.clone(),
+            disk_done_tx,
             fault.clone(),
             Arc::clone(&fenced),
         )?;
 
-        let loop_task = tokio_rt.spawn(runtime.run(events_rx, peer_rx, shutdown_rx));
+        let loop_task = tokio_rt.spawn(runtime.run(events_rx, peer_rx, disk_done_rx, shutdown_rx));
 
         let handle = NodeHandle {
             events_tx: events_tx.clone(),

@@ -13,24 +13,16 @@ use crate::{LeaseTtlReply, MemberInfo, NodeError, StatusInfo};
 /// Result returned by [`Ev::Alarms`] and [`ReadTask::Alarms`].
 pub(crate) type AlarmsReply = Result<(i64, Vec<(u64, u8)>), NodeError>;
 
+/// Completion events sent back from the dedicated disk writer thread.
+pub(crate) enum DiskDone {
+    Persisted { id: PersistId, ok: bool },
+    LocalSnapshotDone { through: u64, core: Bytes, bytes: Bytes, saved: bool },
+    PeerSnapshotDone { snap: Box<NodeSnapshot>, bytes: Bytes, saved: bool },
+}
+
 /// Events fed into the single-owner replica loop.
 pub(crate) enum Ev {
     Peer(PeerFrame),
-    Persisted {
-        id: PersistId,
-        ok: bool,
-    },
-    LocalSnapshotDone {
-        through: u64,
-        core: Bytes,
-        bytes: Bytes,
-        saved: bool,
-    },
-    PeerSnapshotDone {
-        snap: Box<NodeSnapshot>,
-        bytes: Bytes,
-        saved: bool,
-    },
     Propose {
         cmd: Command,
         reply: oneshot::Sender<Result<Applied, NodeError>>,

@@ -1,19 +1,125 @@
 //! Consensus action draining, deterministic MVCC/Watch apply, reads, and local snapshotting.
 
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use bytes::Bytes;
 use pelago_mvcc::Command;
-use quepaxa::{Action, OutboundClass};
+use quepaxa::{Action, Input, Outbound, OutboundClass, PersistId, Slot};
 use tracing::{debug, warn};
 
 use crate::disk_writer::DiskJob;
-use crate::events::{ReadTask, map_drop_reason, map_quepaxa_err, wire_member_id};
+use crate::events::{DiskDone, ReadTask, map_drop_reason, map_quepaxa_err, wire_member_id};
 use crate::runtime::ReplicaRuntime;
 use crate::transport::PeerFrame;
 use crate::wal::encode_node_snapshot;
 use crate::{LeaseTtlReply, MemberInfo, NodeError};
 
+pub(crate) struct PendingPersist {
+    pub(crate) id: PersistId,
+    pub(crate) records: Vec<Bytes>,
+    pub(crate) then: Vec<Outbound>,
+}
+
 impl ReplicaRuntime {
+    pub(crate) fn queue_persist(
+        &mut self,
+        id: PersistId,
+        records: Vec<Bytes>,
+        then: Vec<Outbound>,
+        replace: bool,
+    ) {
+        if replace {
+            self.flush_pending_disk();
+            let _ = self.disk_tx.send(DiskJob::Persist { id, records, then, replace: true });
+            return;
+        }
+        match &mut self.pending_disk {
+            Some(pending) => {
+                pending.id = id;
+                pending.records.extend(records);
+                pending.then.extend(then);
+            }
+            None => {
+                self.pending_disk = Some(PendingPersist { id, records, then });
+            }
+        }
+    }
+
+    pub(crate) fn flush_pending_disk(&mut self) {
+        if let Some(p) = self.pending_disk.take() {
+            let _ = self.disk_tx.send(DiskJob::Persist {
+                id: p.id,
+                records: p.records,
+                then: p.then,
+                replace: false,
+            });
+        }
+    }
+
+    pub(crate) fn handle_disk_done(&mut self, done: DiskDone) {
+        match done {
+            DiskDone::Persisted { id, ok } => {
+                let now = self.now_ts();
+                let input = if ok {
+                    Input::Persisted(id)
+                } else {
+                    self.fenced = true;
+                    self.fenced_flag.store(true, Ordering::Release);
+                    self.watch_hub.fail_all_streams("replica is fenced after a storage failure");
+                    Input::StorageFailed(id)
+                };
+                let _ = self.replica.handle(now, input);
+                self.drain_actions();
+            }
+            DiskDone::LocalSnapshotDone { through, core, bytes, saved } => {
+                self.snapshotting = false;
+                if saved && !self.fenced {
+                    if self.own_snapshot.as_ref().is_none_or(|(t, _)| through > *t) {
+                        self.own_snapshot = Some((through, bytes));
+                    }
+                    let now = self.now_ts();
+                    if let Err(e) = self.replica.compact(now, Slot(through), core) {
+                        warn!("node {}: replica.compact failed: {e}", self.cfg.id);
+                    }
+                    self.drain_actions();
+                }
+            }
+            DiskDone::PeerSnapshotDone { snap, bytes, saved } => {
+                if self.pending_peer_snap.is_some_and(|t| t <= snap.through) {
+                    self.pending_peer_snap = None;
+                }
+                if !saved || self.fenced {
+                    return;
+                }
+                if snap.through + 1 > self.applied {
+                    let now = self.now_ts();
+                    match self.replica.install_snapshot(now, Slot(snap.through), snap.core) {
+                        Ok(true) => {
+                            self.store = snap.store;
+                            self.watch_hub.on_snapshot(&self.store);
+                            self.lease_schedule.seed(&self.store.list_leases(), Instant::now());
+                            self.applied = snap.through + 1;
+                            self.last_snapshot = self.applied;
+                            if self.own_snapshot.as_ref().is_none_or(|(t, _)| snap.through > *t) {
+                                self.own_snapshot = Some((snap.through, bytes));
+                            }
+                            self.drain_actions();
+                        }
+                        Ok(false) => {
+                            debug!(
+                                "node {}: peer snapshot at slot {} went stale in transit",
+                                self.cfg.id, snap.through
+                            );
+                        }
+                        Err(e) => {
+                            warn!("node {}: install_snapshot failed: {e}", self.cfg.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
     pub(crate) fn start_read_barrier(&mut self, task: ReadTask) {
         let now = self.now_ts();
         match self.replica.read_barrier(now) {
@@ -61,7 +167,7 @@ impl ReplicaRuntime {
                     }
                 }
                 Action::Persist { id, records, then, replace } => {
-                    let _ = self.disk_tx.send(DiskJob::Persist { id, records, then, replace });
+                    self.queue_persist(id, records, then, replace);
                 }
                 Action::Commit { slot, entries } => {
                     if slot.0 < self.applied {
@@ -207,6 +313,7 @@ impl ReplicaRuntime {
         let bytes = encode_node_snapshot(through, &core, &self.store);
         self.last_snapshot = self.applied;
         self.snapshotting = true;
+        self.flush_pending_disk();
         let _ = self.disk_tx.send(DiskJob::SaveLocalSnapshot { through, core, bytes });
     }
 
