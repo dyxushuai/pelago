@@ -39,6 +39,9 @@ pub(crate) fn node_err(err: NodeError) -> Status {
             Status::not_found(format!("etcdserver: member not found: {id:#x}"))
         }
         NodeError::FailedPrecondition(m) => Status::failed_precondition(m),
+        NodeError::NoSpace => {
+            Status::resource_exhausted("etcdserver: mvcc: database space exceeded")
+        }
         NodeError::Storage(m) | NodeError::Consensus(m) => Status::internal(m),
     }
 }
@@ -62,6 +65,9 @@ pub(crate) fn mvcc_err(err: MvccError) -> Status {
         }
         MvccError::InvalidTtl(_) => Status::invalid_argument("etcdserver: invalid lease TTL"),
         MvccError::LeaseTtlTooLarge(_) => Status::out_of_range("etcdserver: too large lease TTL"),
+        MvccError::NoSpace => {
+            Status::resource_exhausted("etcdserver: mvcc: database space exceeded")
+        }
         MvccError::InvalidLeaseId(_) => Status::invalid_argument("etcdserver: invalid lease ID"),
         MvccError::TxnTooDeep => {
             Status::invalid_argument("etcdserver: too many operations in txn request")

@@ -238,6 +238,8 @@ pub struct MemberMeta {
     pub peer_urls: Vec<String>,
     /// Client gRPC URLs.
     pub client_urls: Vec<String>,
+    /// Whether this member is currently a non-voting learner/observer.
+    pub is_learner: bool,
 }
 
 /// Replicated state-machine command committed through consensus.
@@ -301,6 +303,13 @@ pub enum Command {
         /// Internal consensus node ID.
         id: u32,
     },
+    /// Deterministically allocate a monotonic member ID `>= min_id` and register its metadata.
+    MemberAdd {
+        /// Lower bound for the allocated ID (e.g., `max(current_voters) + 1`).
+        min_id: u32,
+        /// Member metadata (if `name` is empty, defaults to `node-{allocated_id}`).
+        meta: MemberMeta,
+    },
 }
 
 /// Reply produced by applying a [`Command`].
@@ -363,6 +372,15 @@ pub enum Reply {
         /// Current store revision.
         revision: i64,
     },
+    /// Reply to [`Command::MemberAdd`] carrying the deterministically allocated member ID.
+    MemberAdd {
+        /// Current store revision.
+        revision: i64,
+        /// Allocated internal consensus node ID.
+        id: u32,
+        /// Final stored metadata (with default name populated if omitted).
+        meta: MemberMeta,
+    },
 }
 
 /// Lease lifecycle notification emitted alongside [`Applied`] for the local expiry scheduler.
@@ -414,4 +432,63 @@ impl Command {
     pub fn decode(bytes: &[u8]) -> Result<Self, crate::Error> {
         crate::codec::decode_command(bytes)
     }
+
+    /// Returns `true` if this command can grow MVCC storage via a `Put` in any branch.
+    #[must_use]
+    pub fn is_quota_checked_write(&self) -> bool {
+        matches!(self, Self::Put(_)) || matches!(self, Self::Txn(r) if txn_has_put(r))
+    }
+
+    /// Returns `true` if this command unconditionally executes a `Put` regardless of MVCC state.
+    #[must_use]
+    pub fn always_puts(&self) -> bool {
+        matches!(self, Self::Put(_)) || matches!(self, Self::Txn(r) if txn_always_puts(r))
+    }
+
+    /// Approximate upper bound on additional MVCC storage bytes this command may add.
+    #[must_use]
+    pub fn estimated_write_bytes(&self) -> u64 {
+        match self {
+            Self::Put(p) => (p.key.len() + p.value.len() + 48) as u64,
+            Self::Txn(t) => estimate_txn_write_bytes(t),
+            _ => 0,
+        }
+    }
+}
+
+fn ops_put(ops: &[TxnOp], unconditional: bool) -> bool {
+    ops.iter().any(|op| match op {
+        TxnOp::Put(_) => true,
+        TxnOp::Txn(sub) => {
+            if unconditional {
+                txn_always_puts(sub)
+            } else {
+                txn_has_put(sub)
+            }
+        }
+        TxnOp::Range(_) | TxnOp::DeleteRange(_) => false,
+    })
+}
+
+fn txn_has_put(t: &TxnReq) -> bool {
+    ops_put(&t.success, false) || ops_put(&t.failure, false)
+}
+
+fn txn_always_puts(t: &TxnReq) -> bool {
+    if t.compare.is_empty() {
+        ops_put(&t.success, true)
+    } else {
+        ops_put(&t.success, true) && ops_put(&t.failure, true)
+    }
+}
+
+fn estimate_txn_write_bytes(t: &TxnReq) -> u64 {
+    let branch_bytes = |ops: &[TxnOp]| -> u64 {
+        ops.iter().fold(0u64, |acc, op| match op {
+            TxnOp::Put(p) => acc.saturating_add((p.key.len() + p.value.len() + 48) as u64),
+            TxnOp::Txn(sub) => acc.saturating_add(estimate_txn_write_bytes(sub)),
+            TxnOp::Range(_) | TxnOp::DeleteRange(_) => acc,
+        })
+    };
+    branch_bytes(&t.success).max(branch_bytes(&t.failure))
 }

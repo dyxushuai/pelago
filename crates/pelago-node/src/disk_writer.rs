@@ -1,34 +1,27 @@
-//! Dedicated WAL & snapshot writer thread upholding structural persist-before-send.
+//! Dedicated WAL writer thread upholding structural persist-before-send, isolated from
+//! background snapshot encoding and disk I/O.
 
 use std::sync::mpsc as std_mpsc;
 
 use bytes::Bytes;
 use quepaxa::{Outbound, PersistId};
 use tokio::sync::mpsc;
-use tracing::{error, warn};
+use tracing::error;
 
 use crate::events::DiskDone;
 use crate::fault::FaultState;
 use crate::peer_table::PeerTable;
-use crate::wal::{NodeSnapshot, SnapshotStore, Wal};
+use crate::wal::Wal;
 
 pub(crate) enum DiskJob {
     Persist { id: PersistId, records: Vec<Bytes>, then: Vec<Outbound>, replace: bool },
-    SaveLocalSnapshot { through: u64, core: Bytes, bytes: Bytes },
-    SavePeerSnapshot { snap: Box<NodeSnapshot>, bytes: Bytes },
     Stop,
 }
 
-enum SnapJob {
-    Local { through: u64, core: Bytes, bytes: Bytes },
-    Peer { snap: Box<NodeSnapshot>, bytes: Bytes },
-}
-
-/// Persists WAL batches with group commit, releases gated outbound messages strictly after
-/// `sync_data()`, and writes atomic snapshots on a dedicated OS thread.
+/// Persists WAL batches with group commit and releases gated outbound messages strictly after
+/// `sync_data()` on a dedicated OS thread without ever waiting on snapshot I/O.
 pub(crate) fn run_disk_writer(
     mut wal: Wal,
-    snapshots: SnapshotStore,
     rx: std_mpsc::Receiver<DiskJob>,
     peers: PeerTable,
     disk_done_tx: mpsc::UnboundedSender<DiskDone>,
@@ -46,7 +39,6 @@ pub(crate) fn run_disk_writer(
         let has_persist = batch.iter().any(|j| matches!(j, DiskJob::Persist { .. }));
         let mut ok = !(has_persist && fault.take_wal_failure());
         let mut stop = false;
-        let mut snap_jobs: Vec<SnapJob> = Vec::new();
 
         for job in batch {
             match job {
@@ -61,12 +53,6 @@ pub(crate) fn run_disk_writer(
                     }
                     then_msgs.extend(then);
                     last_persist = Some(id);
-                }
-                DiskJob::SaveLocalSnapshot { through, core, bytes } => {
-                    snap_jobs.push(SnapJob::Local { through, core, bytes });
-                }
-                DiskJob::SavePeerSnapshot { snap, bytes } => {
-                    snap_jobs.push(SnapJob::Peer { snap, bytes });
                 }
                 DiskJob::Stop => stop = true,
             }
@@ -84,44 +70,6 @@ pub(crate) fn run_disk_writer(
             }
             if disk_done_tx.send(DiskDone::Persisted { id, ok }).is_err() || !ok {
                 return;
-            }
-        }
-
-        for snap_job in snap_jobs {
-            match snap_job {
-                SnapJob::Local { through, core, bytes } => {
-                    let saved = match snapshots.save(through, &bytes) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            warn!("local snapshot save failed: {e}");
-                            false
-                        }
-                    };
-                    // Always notify runtime so `snapshotting` is never permanently stuck.
-                    if disk_done_tx
-                        .send(DiskDone::LocalSnapshotDone { through, core, bytes, saved })
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                SnapJob::Peer { snap, bytes } => {
-                    let saved = match snapshots.save(snap.through, &bytes) {
-                        Ok(_) => true,
-                        Err(e) => {
-                            error!(
-                                "peer snapshot save failed at slot {}; refusing to install: {e}",
-                                snap.through
-                            );
-                            false
-                        }
-                    };
-                    // Always notify runtime so `pending_peer_snap` is cleared on failure too.
-                    if disk_done_tx.send(DiskDone::PeerSnapshotDone { snap, bytes, saved }).is_err()
-                    {
-                        return;
-                    }
-                }
             }
         }
 

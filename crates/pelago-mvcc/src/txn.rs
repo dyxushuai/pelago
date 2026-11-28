@@ -139,6 +139,9 @@ impl Store {
                     }
                 }
                 TxnOp::Put(p) => {
+                    if self.has_nospace_alarm() {
+                        return Err(Error::NoSpace);
+                    }
                     let prev = self.kv_at(&p.key, base_rev);
                     if (p.ignore_value || p.ignore_lease) && prev.is_none() {
                         return Err(Error::KeyNotFound);

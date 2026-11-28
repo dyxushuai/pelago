@@ -539,8 +539,8 @@ func TestMTLSClusterSnapshotAlarmAndHealth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read snapshot stream: %v", err)
 	}
-	if !bytes.HasPrefix(snapBytes, []byte("PLGSNAP\x03")) {
-		t.Fatalf("snapshot missing PLGSNAP v3 header (len=%d)", len(snapBytes))
+	if !bytes.HasPrefix(snapBytes, []byte("PLGSNAP\x04")) {
+		t.Fatalf("snapshot missing PLGSNAP v4 header (len=%d)", len(snapBytes))
 	}
 	if len(snapBytes) <= 64*1024 {
 		t.Fatalf("expected multi-chunk snapshot > 64 KiB, got %d bytes", len(snapBytes))
@@ -629,7 +629,7 @@ func TestMTLSClusterSnapshotAlarmAndHealth(t *testing.T) {
 			t.Fatalf("pelagoctl mTLS snapshot failed: %v\n%s", err, out)
 		}
 		raw, err := os.ReadFile(snapOut)
-		if err != nil || !bytes.HasPrefix(raw, []byte("PLGSNAP\x03")) || len(raw) <= 64*1024 {
+		if err != nil || !bytes.HasPrefix(raw, []byte("PLGSNAP\x04")) || len(raw) <= 64*1024 {
 			t.Fatalf("pelagoctl snapshot output invalid: len=%d err=%v", len(raw), err)
 		}
 		// Misconfigured http:// + --cacert must fail cleanly.

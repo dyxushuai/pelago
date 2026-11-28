@@ -79,15 +79,17 @@ enum Cmd {
     Status,
     /// List cluster members.
     MemberList,
-    /// Add a voting member to the cluster.
+    /// Add a voting member or non-voting learner/observer to the cluster.
     MemberAdd {
         /// Peer transport URLs (comma-separated or repeated).
         #[arg(long = "peer-urls", value_delimiter = ',', required = true)]
         peer_urls: Vec<String>,
-        /// Add as a non-voting learner (rejected by QuePaxa).
+        /// Add as a non-voting learner/observer that catches up before promotion.
         #[arg(long)]
         learner: bool,
     },
+    /// Promote a caught-up learner/observer to a full voting member.
+    MemberPromote { id: String },
     /// Remove a member from the cluster by wire ID.
     MemberRemove { id: String },
     /// Update a member's peer transport URLs.
@@ -99,7 +101,7 @@ enum Cmd {
     },
     /// Save a point-in-time MVCC snapshot to a file.
     Snapshot { output: PathBuf },
-    /// Restore a saved snapshot (`PLGSNAP` v3) into an offline node's data directory.
+    /// Restore a saved snapshot (`PLGSNAP` v4) into an offline node's data directory.
     SnapshotRestore {
         input: PathBuf,
         #[arg(long)]
@@ -248,16 +250,24 @@ async fn main() -> Result<()> {
             let list = client.member_list().await?;
             for m in list.members {
                 println!(
-                    "id={} name={} peers={:?} clients={:?}",
-                    m.id, m.name, m.peer_ur_ls, m.client_ur_ls
+                    "id={} name={} learner={} peers={:?} clients={:?}",
+                    m.id, m.name, m.is_learner, m.peer_ur_ls, m.client_ur_ls
                 );
             }
         }
         Cmd::MemberAdd { peer_urls, learner } => {
             let resp = client.member_add(peer_urls, learner).await?;
             if let Some(m) = resp.member {
-                println!("added member id={} name={} peers={:?}", m.id, m.name, m.peer_ur_ls);
+                println!(
+                    "added member id={} name={} learner={} peers={:?}",
+                    m.id, m.name, m.is_learner, m.peer_ur_ls
+                );
             }
+        }
+        Cmd::MemberPromote { id } => {
+            let wire_id = parse_member_id(&id)?;
+            let resp = client.member_promote(wire_id).await?;
+            println!("promoted member {wire_id}; members={}", resp.members.len());
         }
         Cmd::MemberRemove { id } => {
             let wire_id = parse_member_id(&id)?;

@@ -1,6 +1,7 @@
 //! Core MVCC [`Store`] implementation: reads, mutations, compaction, leases, and event replay.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use bytes::Bytes;
 
@@ -8,7 +9,7 @@ use crate::command::{
     Applied, Command, CompactReq, DeleteRangeReq, DeleteRangeResp, LeaseChange, MemberMeta, PutReq,
     PutResp, Reply,
 };
-use crate::key_index::{KeyHistory, VersionEntry};
+use crate::key_index::KeyHistory;
 use crate::lease::{LeaseInfo, LeaseTable};
 use crate::types::{Error, EventKind, KeyRange, KeyValue, MvccEvent, Revision};
 
@@ -17,12 +18,15 @@ use crate::types::{Error, EventKind, KeyRange, KeyValue, MvccEvent, Revision};
 pub struct Store {
     pub(crate) revision: i64,
     pub(crate) compacted_rev: i64,
-    pub(crate) keys: BTreeMap<Bytes, KeyHistory>,
+    pub(crate) keys: BTreeMap<Bytes, Arc<KeyHistory>>,
     /// Keys touched at each main revision `>= compacted_rev`, for fast historical watch replay.
     pub(crate) rev_index: BTreeMap<i64, Vec<Bytes>>,
     pub(crate) leases: LeaseTable,
     pub(crate) alarms: BTreeSet<(u64, u8)>,
     pub(crate) member_meta: BTreeMap<u32, MemberMeta>,
+    pub(crate) next_member_id: u32,
+    pub(crate) pending_reconfigs: Vec<(u64, Vec<u32>)>,
+    pub(crate) approx_bytes: usize,
 }
 
 impl Default for Store {
@@ -43,6 +47,9 @@ impl Store {
             leases: LeaseTable::default(),
             alarms: BTreeSet::new(),
             member_meta: BTreeMap::new(),
+            next_member_id: 0,
+            pending_reconfigs: Vec::new(),
+            approx_bytes: 0,
         }
     }
 
@@ -58,20 +65,16 @@ impl Store {
         self.compacted_rev
     }
 
-    /// Approximate in-memory bytes used by live + historical key-value data.
+    /// Approximate in-memory bytes used by live + historical key-value data (O(1)).
     #[must_use]
     pub fn approx_size_bytes(&self) -> i64 {
-        let mut total: usize = 0;
-        for (k, h) in &self.keys {
-            total = total.saturating_add(k.len());
-            for (_, e) in h.entries() {
-                total = total.saturating_add(48);
-                if let VersionEntry::Put(kv) = e {
-                    total = total.saturating_add(kv.value.len());
-                }
-            }
-        }
-        i64::try_from(total).unwrap_or(i64::MAX)
+        i64::try_from(self.approx_bytes).unwrap_or(i64::MAX)
+    }
+
+    /// Returns `true` if any replicated `NOSPACE` alarm (alarm type `1`) is currently active.
+    #[must_use]
+    pub fn has_nospace_alarm(&self) -> bool {
+        self.alarms.iter().any(|&(_, alarm)| alarm == 1)
     }
 
     /// Applies one committed [`Command`] deterministically.
@@ -84,6 +87,9 @@ impl Store {
             Command::Put(req) => {
                 if req.key.is_empty() {
                     return Err(Error::EmptyKey);
+                }
+                if self.has_nospace_alarm() {
+                    return Err(Error::NoSpace);
                 }
                 let next_rev = self.revision + 1;
                 let (resp, ev) = self.put_at(req, next_rev, 0)?;
@@ -250,26 +256,9 @@ impl Store {
                     compacted_rev: None,
                 })
             }
-            Command::MemberMetaUpsert { id, meta } => {
-                self.member_meta.insert(*id, meta.clone());
-                Ok(Applied {
-                    revision: self.revision,
-                    reply: Reply::MemberMeta { revision: self.revision },
-                    events: Vec::new(),
-                    lease_change: None,
-                    compacted_rev: None,
-                })
-            }
-            Command::MemberMetaRemove { id } => {
-                self.member_meta.remove(id);
-                Ok(Applied {
-                    revision: self.revision,
-                    reply: Reply::MemberMeta { revision: self.revision },
-                    events: Vec::new(),
-                    lease_change: None,
-                    compacted_rev: None,
-                })
-            }
+            Command::MemberMetaUpsert { id, meta } => Ok(self.apply_member_upsert(*id, meta)),
+            Command::MemberMetaRemove { id } => Ok(self.apply_member_remove(*id)),
+            Command::MemberAdd { min_id, meta } => Ok(self.apply_member_add(*min_id, meta)),
         }
     }
 
@@ -355,7 +344,7 @@ impl Store {
         main_rev: i64,
         sub_rev: i64,
     ) -> Result<(PutResp, MvccEvent), Error> {
-        let prev = self.keys.get(&req.key).and_then(KeyHistory::latest).cloned();
+        let prev = self.keys.get(&req.key).and_then(|h| h.latest()).cloned();
         if (req.ignore_value || req.ignore_lease) && prev.is_none() {
             return Err(Error::KeyNotFound);
         }
@@ -393,10 +382,13 @@ impl Store {
             value: target_value,
             lease: target_lease,
         };
-        self.keys
-            .entry(req.key.clone())
-            .or_default()
+        let is_new_key = !self.keys.contains_key(&req.key);
+        let added_bytes = (if is_new_key { req.key.len() } else { 0 })
+            .saturating_add(48)
+            .saturating_add(kv.value.len());
+        Arc::make_mut(self.keys.entry(req.key.clone()).or_default())
             .push_put(Revision::new(main_rev, sub_rev), kv.clone());
+        self.approx_bytes = self.approx_bytes.saturating_add(added_bytes);
         self.rev_index.entry(main_rev).or_default().push(req.key.clone());
 
         let event = MvccEvent { kind: EventKind::Put, kv, prev_kv: prev.clone() };
@@ -420,7 +412,8 @@ impl Store {
         for prev in &to_delete {
             self.leases.detach(prev.lease, &prev.key);
             if let Some(hist) = self.keys.get_mut(&prev.key) {
-                hist.push_delete(Revision::new(main_rev, *sub_rev));
+                Arc::make_mut(hist).push_delete(Revision::new(main_rev, *sub_rev));
+                self.approx_bytes = self.approx_bytes.saturating_add(48);
             }
             *sub_rev += 1;
             self.rev_index.entry(main_rev).or_default().push(prev.key.clone());
@@ -456,7 +449,8 @@ impl Store {
         for (idx, prev) in live.into_iter().enumerate() {
             let sub = i64::try_from(idx).unwrap_or(i64::MAX);
             if let Some(hist) = self.keys.get_mut(&prev.key) {
-                hist.push_delete(Revision::new(next_rev, sub));
+                Arc::make_mut(hist).push_delete(Revision::new(next_rev, sub));
+                self.approx_bytes = self.approx_bytes.saturating_add(48);
             }
             self.rev_index.entry(next_rev).or_default().push(prev.key.clone());
             events.push(MvccEvent {
@@ -485,7 +479,21 @@ impl Store {
         }
         self.compacted_rev = rev;
         self.rev_index = self.rev_index.split_off(&rev);
-        self.keys.retain(|_, hist| !hist.compact(rev));
+        let mut reclaimed = 0usize;
+        self.keys.retain(|k, hist| {
+            if !hist.needs_compact(rev) {
+                return true;
+            }
+            let before = hist.entries_approx_bytes();
+            let empty = Arc::make_mut(hist).compact(rev);
+            let after = hist.entries_approx_bytes();
+            reclaimed = reclaimed.saturating_add(before.saturating_sub(after));
+            if empty {
+                reclaimed = reclaimed.saturating_add(k.len());
+            }
+            !empty
+        });
+        self.approx_bytes = self.approx_bytes.saturating_sub(reclaimed);
         Ok(())
     }
 }

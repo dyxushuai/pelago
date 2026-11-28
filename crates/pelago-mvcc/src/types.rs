@@ -183,6 +183,9 @@ pub enum Error {
     /// Lease TTL exceeds `MAX_LEASE_TTL` (9_000_000_000s, matching upstream etcd v3).
     #[error("too large lease TTL: {0}")]
     LeaseTtlTooLarge(i64),
+    /// Backend storage space quota is exhausted (`NOSPACE` alarm active).
+    #[error("mvcc: database space exceeded")]
+    NoSpace,
     /// Requested explicit lease ID must be non-negative.
     #[error("invalid lease ID: {0}")]
     InvalidLeaseId(i64),

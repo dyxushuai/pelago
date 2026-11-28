@@ -9,6 +9,7 @@ mod codec;
 mod command;
 mod key_index;
 mod lease;
+mod membership;
 mod range;
 mod snapshot;
 mod store;
@@ -21,6 +22,9 @@ pub use command::{
     Reply, SortOrder, SortTarget, TxnOp, TxnOpResp, TxnReq, TxnResp,
 };
 pub use lease::{LeaseInfo, MAX_LEASE_TTL};
-pub use snapshot::{SNAPSHOT_MAGIC, SnapshotError, decode_snapshot, encode_snapshot};
+pub use snapshot::{
+    SNAPSHOT_MAGIC, SnapshotError, StoreSnapshot, decode_snapshot, encode_snapshot,
+    encode_snapshot_view,
+};
 pub use store::Store;
 pub use types::{Error, EventKind, KeyRange, KeyValue, MvccEvent, Revision};

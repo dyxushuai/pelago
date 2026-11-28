@@ -17,9 +17,10 @@ use pelago_proto::etcdserverpb::{
     CompactionRequest, DeleteRangeRequest, DeleteRangeResponse, LeaseGrantRequest,
     LeaseGrantResponse, LeaseLeasesRequest, LeaseLeasesResponse, LeaseRevokeRequest,
     LeaseTimeToLiveRequest, LeaseTimeToLiveResponse, MemberAddRequest, MemberAddResponse,
-    MemberListRequest, MemberListResponse, MemberRemoveRequest, MemberRemoveResponse,
-    MemberUpdateRequest, MemberUpdateResponse, PutRequest, PutResponse, RangeRequest,
-    RangeResponse, SnapshotRequest, StatusRequest, StatusResponse,
+    MemberListRequest, MemberListResponse, MemberPromoteRequest, MemberPromoteResponse,
+    MemberRemoveRequest, MemberRemoveResponse, MemberUpdateRequest, MemberUpdateResponse,
+    PutRequest, PutResponse, RangeRequest, RangeResponse, SnapshotRequest, StatusRequest,
+    StatusResponse,
 };
 use pelago_proto::mvccpb::KeyValue;
 use thiserror::Error;
@@ -362,6 +363,16 @@ impl PelagoClient {
     ) -> Result<MemberAddResponse, ClientError> {
         let resp =
             self.cluster.member_add(MemberAddRequest { peer_ur_ls: peer_urls, is_learner }).await?;
+        Ok(resp.into_inner())
+    }
+
+    /// Promotes a caught-up non-voting learner/observer to a full voting member.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Grpc`] on server error.
+    pub async fn member_promote(&mut self, id: u64) -> Result<MemberPromoteResponse, ClientError> {
+        let resp = self.cluster.member_promote(MemberPromoteRequest { id }).await?;
         Ok(resp.into_inner())
     }
 
