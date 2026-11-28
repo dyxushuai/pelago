@@ -39,6 +39,9 @@ pub(crate) fn node_err(err: NodeError) -> Status {
             Status::not_found(format!("etcdserver: member not found: {id:#x}"))
         }
         NodeError::FailedPrecondition(m) => Status::failed_precondition(m),
+        NodeError::NoSpace => {
+            Status::resource_exhausted("etcdserver: mvcc: database space exceeded")
+        }
         NodeError::Storage(m) | NodeError::Consensus(m) => Status::internal(m),
     }
 }

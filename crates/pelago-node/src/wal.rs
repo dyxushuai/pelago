@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use pelago_mvcc::{Store, decode_snapshot, encode_snapshot};
+use pelago_mvcc::{Store, StoreSnapshot, decode_snapshot, encode_snapshot_view};
 
 const NODE_SNAP_MAGIC: &[u8; 8] = b"PLGNSNP1";
 const HEADER_LEN: usize = 12;
@@ -23,9 +23,21 @@ pub(crate) struct NodeSnapshot {
     pub(crate) store: Store,
 }
 
+/// Peeks the `through` slot from a raw node snapshot header without decoding or hashing it.
+pub(crate) fn peek_node_snapshot_through(raw: &[u8]) -> Option<u64> {
+    if raw.len() < 16 || &raw[..8] != NODE_SNAP_MAGIC {
+        return None;
+    }
+    Some(u64::from_le_bytes(raw[8..16].try_into().ok()?))
+}
+
 /// Encodes `(through, core, store_snap)` into a single CRC32-verified node snapshot blob.
-pub(crate) fn encode_node_snapshot(through: u64, core: &Bytes, store: &Store) -> Bytes {
-    let store_bytes = encode_snapshot(store);
+pub(crate) fn encode_node_snapshot_view(
+    through: u64,
+    core: &Bytes,
+    snapshot: &StoreSnapshot,
+) -> Bytes {
+    let store_bytes = encode_snapshot_view(snapshot);
     let mut buf = BytesMut::with_capacity(8 + 8 + 4 + core.len() + 4 + store_bytes.len() + 4);
     buf.put_slice(NODE_SNAP_MAGIC);
     buf.put_u64_le(through);
@@ -175,7 +187,7 @@ impl SnapshotStore {
     }
 }
 
-/// Validates a `Maintenance.Snapshot` (`PLGSNAP` v3) blob and atomically writes it as the
+/// Validates a `Maintenance.Snapshot` (`PLGSNAP` v4) blob and atomically writes it as the
 /// initial `bootstrap.snap` seed in `data_dir`, returning the restored MVCC revision.
 ///
 /// # Errors

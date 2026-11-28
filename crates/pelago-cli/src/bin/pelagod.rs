@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use pelago_node::{ClusterNode, NodeConfig, PeerTlsConfig};
+use pelago_node::{
+    AutoCompaction, ClusterNode, DEFAULT_QUOTA_BACKEND_BYTES, NodeConfig, PeerTlsConfig,
+};
 use pelago_server::{PelagoServer, ServerTlsOptions, serve_health_incoming};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -133,6 +135,18 @@ struct Args {
     /// Initial voting member IDs (comma-separated) for a joining node outside the initial quorum.
     #[arg(long)]
     initial_members: Option<String>,
+
+    /// Backend storage quota in bytes (`0` disables automatic `NOSPACE` alarm enforcement).
+    #[arg(long, default_value_t = DEFAULT_QUOTA_BACKEND_BYTES)]
+    quota_backend_bytes: u64,
+
+    /// Automatic MVCC compaction mode (`periodic` or `revision`).
+    #[arg(long, default_value = "periodic")]
+    auto_compaction_mode: String,
+
+    /// Automatic MVCC compaction retention (`0` disables; e.g. `1h`, `30m`, `5s` or revision count).
+    #[arg(long, default_value = "0")]
+    auto_compaction_retention: String,
 }
 
 fn parse_on_off(spec: &str) -> std::result::Result<bool, String> {
@@ -158,6 +172,55 @@ fn parse_placement_periods(spec: &str) -> Result<(u64, u64)> {
     let sustain = s_ms.trim().parse::<u64>().context("invalid sustain_ms")?;
     let hold = h_ms.trim().parse::<u64>().context("invalid hold_ms")?;
     Ok((sustain, hold))
+}
+
+fn parse_auto_compaction(mode: &str, retention: &str) -> Result<Option<AutoCompaction>> {
+    let raw = retention.trim();
+    if raw.is_empty() || raw == "0" {
+        return Ok(None);
+    }
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "periodic" => {
+            let dur = parse_go_like_duration(raw)?;
+            if dur.is_zero() {
+                Ok(None)
+            } else {
+                Ok(Some(AutoCompaction::Periodic { retention: dur }))
+            }
+        }
+        "revision" => {
+            let keep: i64 = raw.parse().with_context(|| {
+                format!("invalid --auto-compaction-retention '{raw}' for revision mode")
+            })?;
+            if keep <= 0 {
+                Ok(None)
+            } else {
+                Ok(Some(AutoCompaction::Revision { keep_revisions: keep }))
+            }
+        }
+        other => {
+            bail!("invalid --auto-compaction-mode '{other}'; expected 'periodic' or 'revision'")
+        }
+    }
+}
+
+fn parse_go_like_duration(raw: &str) -> Result<Duration> {
+    if let Ok(hours) = raw.parse::<u64>() {
+        return Ok(Duration::from_secs(hours.saturating_mul(3600)));
+    }
+    let (num_s, mult_ms): (&str, u64) = if let Some(s) = raw.strip_suffix("ms") {
+        (s, 1)
+    } else if let Some(s) = raw.strip_suffix('s') {
+        (s, 1_000)
+    } else if let Some(s) = raw.strip_suffix('m') {
+        (s, 60_000)
+    } else if let Some(s) = raw.strip_suffix('h') {
+        (s, 3_600_000)
+    } else {
+        bail!("invalid duration '{raw}'; expected integer hours or suffix ms/s/m/h");
+    };
+    let n: u64 = num_s.parse().with_context(|| format!("invalid duration '{raw}'"))?;
+    Ok(Duration::from_millis(n.saturating_mul(mult_ms)))
 }
 
 fn parse_peers(
@@ -314,6 +377,9 @@ async fn main() -> Result<()> {
     cfg.placement = args.placement;
     cfg.placement_periods_ms =
         args.placement_periods.as_deref().map(parse_placement_periods).transpose()?;
+    cfg.quota_backend_bytes = args.quota_backend_bytes;
+    cfg.auto_compaction =
+        parse_auto_compaction(&args.auto_compaction_mode, &args.auto_compaction_retention)?;
 
     let node = ClusterNode::start(cfg, tokio::runtime::Handle::current())
         .context("failed to start pelago consensus node")?;

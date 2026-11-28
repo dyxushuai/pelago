@@ -16,20 +16,25 @@ pub(crate) type AlarmsReply = Result<(i64, Vec<(u64, u8)>), NodeError>;
 /// Result returned by [`Ev::MemberAdd`].
 pub(crate) type MemberAddReply = Result<(i64, MemberInfo, Vec<MemberInfo>), NodeError>;
 
-/// Result returned by [`Ev::Members`], [`Ev::MemberRemove`], and [`Ev::MemberUpdate`].
+/// Result returned by [`Ev::Members`], [`Ev::MemberRemove`], [`Ev::MemberUpdate`], and
+/// [`Ev::MemberPromote`].
 pub(crate) type MembersReply = Result<(i64, Vec<MemberInfo>), NodeError>;
 
 /// Pending consensus proposal waiting for commit notification.
 pub(crate) enum PendingWrite {
     Command(oneshot::Sender<Result<Applied, NodeError>>),
+    MemberAddLearner(oneshot::Sender<MemberAddReply>),
+    MemberRemoveLearner(oneshot::Sender<MembersReply>),
     MemberUpdate(oneshot::Sender<MembersReply>),
+    InternalAlarm,
+    AutoCompact,
 }
 
-/// Completion events sent back from the dedicated disk writer thread.
+/// Completion events sent back from the WAL and snapshot worker threads.
 pub(crate) enum DiskDone {
     Persisted { id: PersistId, ok: bool },
-    LocalSnapshotDone { through: u64, core: Bytes, bytes: Bytes, saved: bool },
-    PeerSnapshotDone { snap: Box<NodeSnapshot>, bytes: Bytes, saved: bool },
+    LocalSnapshotDone { through: u64, core: Bytes, saved: bool },
+    PeerSnapshotDone { through: u64, snap: Option<Box<NodeSnapshot>>, saved: bool },
 }
 
 /// Events fed into the single-owner replica loop.
@@ -88,7 +93,12 @@ pub(crate) enum Ev {
         name: String,
         peer_urls: Vec<String>,
         client_urls: Vec<String>,
+        is_learner: bool,
         reply: oneshot::Sender<MemberAddReply>,
+    },
+    MemberPromote {
+        wire_id: u64,
+        reply: oneshot::Sender<MembersReply>,
     },
     MemberRemove {
         wire_id: u64,

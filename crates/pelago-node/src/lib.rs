@@ -2,14 +2,17 @@
 //! TCP/TLS peer mesh, and deterministic lease expiration.
 
 mod apply;
+mod auto_compactor;
 mod disk_writer;
 mod events;
 mod fault;
 mod handle;
 mod lease_schedule;
 mod membership;
+mod peer_frame;
 mod peer_table;
 mod runtime;
+mod snapshot_worker;
 mod tls;
 mod transport;
 mod wal;
@@ -27,6 +30,7 @@ use quepaxa::{Config as QuepaxaConfig, NodeId, Replica, Timestamp};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 
+pub use crate::auto_compactor::AutoCompaction;
 use crate::events::Ev;
 pub use crate::events::{wire_cluster_id, wire_member_id};
 #[cfg(feature = "test-util")]
@@ -80,7 +84,14 @@ pub struct NodeConfig {
     pub placement_periods_ms: Option<(u64, u64)>,
     /// Optional initial voting member IDs (for joining a cluster outside its initial quorum).
     pub initial_members: Option<Vec<u32>>,
+    /// Backend storage quota in bytes (`0` disables automatic `NOSPACE` enforcement).
+    pub quota_backend_bytes: u64,
+    /// Optional automatic periodic or revision-based MVCC compaction policy.
+    pub auto_compaction: Option<AutoCompaction>,
 }
+
+/// Default backend quota in bytes (2 GiB, matching upstream etcd v3).
+pub const DEFAULT_QUOTA_BACKEND_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 impl NodeConfig {
     /// Creates a minimal configuration with sensible defaults.
@@ -111,6 +122,8 @@ impl NodeConfig {
             placement: None,
             placement_periods_ms: None,
             initial_members: None,
+            quota_backend_bytes: DEFAULT_QUOTA_BACKEND_BYTES,
+            auto_compaction: None,
         }
     }
 }
@@ -134,6 +147,8 @@ pub struct StatusInfo {
     pub db_size_bytes: i64,
     /// Whether this replica fenced itself after a storage failure.
     pub fenced: bool,
+    /// Whether this node is currently a non-voting learner/observer.
+    pub is_learner: bool,
 }
 
 /// Member descriptor returned by `Cluster.MemberList`.
@@ -147,6 +162,8 @@ pub struct MemberInfo {
     pub peer_urls: Vec<String>,
     /// Client gRPC URLs.
     pub client_urls: Vec<String>,
+    /// Whether this member is a non-voting learner/observer.
+    pub is_learner: bool,
 }
 
 /// Result of a linearizable `LeaseTimeToLive` lookup.
@@ -196,9 +213,12 @@ pub enum NodeError {
     /// Operation rejected due to current cluster state.
     #[error("failed precondition: {0}")]
     FailedPrecondition(String),
+    /// Backend storage quota exceeded or `NOSPACE` alarm is active.
+    #[error("etcdserver: mvcc: database space exceeded")]
+    NoSpace,
 }
 
-/// Running QuePaxa consensus node owning its replica task, peer mesh, and disk writer thread.
+/// Running QuePaxa consensus node owning its replica task, peer mesh, WAL writer, and snapshot worker.
 pub struct ClusterNode {
     handle: NodeHandle,
     peer_addr: SocketAddr,
@@ -209,6 +229,7 @@ pub struct ClusterNode {
     events_tx: mpsc::Sender<Ev>,
     loop_task: Option<tokio::task::JoinHandle<()>>,
     writer_thread: Option<thread::JoinHandle<()>>,
+    snap_thread: Option<thread::JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for ClusterNode {
@@ -317,12 +338,14 @@ impl ClusterNode {
             client_urls: cfg.client_urls,
             snapshot_every: cfg.snapshot_every,
             progress_notify_interval: cfg.progress_notify_interval,
+            quota_backend_bytes: cfg.quota_backend_bytes,
+            auto_compaction: cfg.auto_compaction,
         };
 
         let fenced = Arc::new(AtomicBool::new(false));
         let (disk_done_tx, disk_done_rx) = mpsc::unbounded_channel();
 
-        let (runtime, writer_thread) = ReplicaRuntime::new(
+        let (runtime, writer_thread, snap_thread) = ReplicaRuntime::new(
             rt_cfg,
             replica,
             wal,
@@ -352,6 +375,7 @@ impl ClusterNode {
             events_tx,
             loop_task: Some(loop_task),
             writer_thread: Some(writer_thread),
+            snap_thread: Some(snap_thread),
         })
     }
 
@@ -374,7 +398,7 @@ impl ClusterNode {
         self.peer_addr
     }
 
-    /// Gracefully shuts down the consensus loop, peer mesh, and disk writer thread.
+    /// Gracefully shuts down the consensus loop, peer mesh, WAL writer, and snapshot worker.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
         self.peers.shutdown_all();
@@ -383,6 +407,9 @@ impl ClusterNode {
             let _ = task.await;
         }
         if let Some(t) = self.writer_thread.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.snap_thread.take() {
             let _ = t.join();
         }
     }

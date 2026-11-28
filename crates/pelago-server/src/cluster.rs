@@ -39,7 +39,7 @@ fn to_proto_member(m: MemberInfo) -> Member {
         name: m.name,
         peer_ur_ls: m.peer_urls,
         client_ur_ls: m.client_urls,
-        is_learner: false,
+        is_learner: m.is_learner,
     }
 }
 
@@ -50,14 +50,14 @@ impl Cluster for ClusterService {
         request: Request<MemberAddRequest>,
     ) -> Result<Response<MemberAddResponse>, Status> {
         let req = request.into_inner();
-        if req.is_learner {
-            return Err(Status::unimplemented("learners are not used in QuePaxa clusters"));
-        }
         if req.peer_ur_ls.is_empty() {
             return Err(Status::invalid_argument("etcdserver: member peerURLs cannot be empty"));
         }
-        let (revision, added, list) =
-            self.node.member_add("", req.peer_ur_ls, Vec::new()).await.map_err(node_err)?;
+        let (revision, added, list) = self
+            .node
+            .member_add("", req.peer_ur_ls, Vec::new(), req.is_learner)
+            .await
+            .map_err(node_err)?;
         Ok(Response::new(MemberAddResponse {
             header: header(&self.node, revision),
             member: Some(to_proto_member(added)),
@@ -111,9 +111,17 @@ impl Cluster for ClusterService {
 
     async fn member_promote(
         &self,
-        _request: Request<MemberPromoteRequest>,
+        request: Request<MemberPromoteRequest>,
     ) -> Result<Response<MemberPromoteResponse>, Status> {
-        Err(Status::unimplemented("learners are not used in QuePaxa clusters"))
+        let id = request.into_inner().id;
+        if id == 0 {
+            return Err(Status::invalid_argument("etcdserver: member ID cannot be 0"));
+        }
+        let (revision, list) = self.node.member_promote(id).await.map_err(node_err)?;
+        Ok(Response::new(MemberPromoteResponse {
+            header: header(&self.node, revision),
+            members: list.into_iter().map(to_proto_member).collect(),
+        }))
     }
 }
 
@@ -226,7 +234,7 @@ impl Maintenance for MaintenanceService {
             errors,
             raft_applied_index: st.applied_index,
             db_size_in_use: st.db_size_bytes,
-            is_learner: false,
+            is_learner: st.is_learner,
         }))
     }
 

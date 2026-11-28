@@ -457,6 +457,7 @@ fn member_meta_commands_codec_and_snapshot_roundtrip() {
             name: "node-3".to_owned(),
             peer_urls: vec!["tcp://127.0.0.1:2383".to_owned()],
             client_urls: vec!["http://127.0.0.1:2373".to_owned()],
+            is_learner: true,
         },
     };
     let wire = upsert.encode();
@@ -464,14 +465,48 @@ fn member_meta_commands_codec_and_snapshot_roundtrip() {
     let applied = store.apply(&upsert).unwrap();
     assert_eq!(applied.revision, 1);
     assert_eq!(store.member_meta().len(), 1);
+    assert!(store.member_meta()[&3].is_learner);
 
+    let add = Command::MemberAdd {
+        min_id: 3,
+        meta: MemberMeta {
+            name: String::new(),
+            peer_urls: vec!["tcp://127.0.0.1:2384".to_owned()],
+            client_urls: Vec::new(),
+            is_learner: true,
+        },
+    };
+    assert_eq!(Command::decode(&add.encode()).unwrap(), add);
+    let added = store.apply(&add).unwrap();
+    let Reply::MemberAdd { id, meta, .. } = added.reply else { panic!("expected MemberAdd") };
+    assert_eq!(id, 4);
+    assert_eq!(meta.name, "node-4");
+    assert_eq!(store.next_member_id(), 5);
+
+    store.schedule_reconfig(100, vec![0, 1, 2, 4]);
     let snap = encode_snapshot(&store);
     let restored = decode_snapshot(&snap).unwrap();
     assert_eq!(restored, store);
+
+    let mut promoted = restored;
+    let removed = promoted.activate_reconfigs_through(100);
+    assert!(removed.is_empty());
+    assert!(!promoted.member_meta()[&4].is_learner);
+    // Unpromoted learner 3 stays a learner.
+    assert!(promoted.member_meta()[&3].is_learner);
+
+    // Removing voter 4 via reconfiguration deterministically removes its metadata and never reuses ID 4.
+    promoted.schedule_reconfig(200, vec![0, 1, 2]);
+    let removed2 = promoted.activate_reconfigs_through(200);
+    assert_eq!(removed2, vec![4]);
+    assert!(!promoted.member_meta().contains_key(&4));
+    let add2 = promoted.apply(&add).unwrap();
+    let Reply::MemberAdd { id: id2, .. } = add2.reply else { panic!("expected MemberAdd") };
+    assert_eq!(id2, 5);
 
     let remove = Command::MemberMetaRemove { id: 3 };
     let wire_rm = remove.encode();
     assert_eq!(Command::decode(&wire_rm).unwrap(), remove);
     store.apply(&remove).unwrap();
-    assert!(store.member_meta().is_empty());
+    assert!(!store.member_meta().contains_key(&3));
 }

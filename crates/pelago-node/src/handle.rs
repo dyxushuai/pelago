@@ -192,7 +192,7 @@ impl NodeHandle {
         rx.await.map_err(|_| NodeError::Stopped)?
     }
 
-    /// Adds a voting member to the cluster dynamically.
+    /// Adds a voting member or non-voting learner/observer to the cluster dynamically.
     ///
     /// # Errors
     ///
@@ -203,10 +203,26 @@ impl NodeHandle {
         name: impl Into<String>,
         peer_urls: Vec<String>,
         client_urls: Vec<String>,
+        is_learner: bool,
     ) -> Result<(i64, MemberInfo, Vec<MemberInfo>), NodeError> {
         let (reply, rx) = oneshot::channel();
         self.events_tx
-            .send(Ev::MemberAdd { name: name.into(), peer_urls, client_urls, reply })
+            .send(Ev::MemberAdd { name: name.into(), peer_urls, client_urls, is_learner, reply })
+            .await
+            .map_err(|_| NodeError::Stopped)?;
+        rx.await.map_err(|_| NodeError::Stopped)?
+    }
+
+    /// Promotes a caught-up non-voting learner/observer to a full voting member.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeError`] if the member does not exist, is already a voter, has not yet caught
+    /// up with the cluster log, or consensus rejects the reconfiguration.
+    pub async fn member_promote(&self, wire_id: u64) -> Result<(i64, Vec<MemberInfo>), NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.events_tx
+            .send(Ev::MemberPromote { wire_id, reply })
             .await
             .map_err(|_| NodeError::Stopped)?;
         rx.await.map_err(|_| NodeError::Stopped)?

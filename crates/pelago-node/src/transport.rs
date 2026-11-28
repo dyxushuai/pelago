@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use quepaxa::{Outbound, OutboundClass};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -16,6 +16,7 @@ use tokio_rustls::client::TlsStream as ClientTlsStream;
 use tracing::{debug, warn};
 
 use crate::fault::FaultState;
+pub(crate) use crate::peer_frame::PeerFrame;
 use crate::tls::PeerTlsState;
 
 /// Maximum framed peer message size (64 MiB).
@@ -26,53 +27,6 @@ const RECONNECT_BACKOFF: Duration = Duration::from_millis(100);
 const SNAPSHOT_MAX_BACKOFF: Duration = Duration::from_secs(1);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SNAPSHOT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Wire frame exchanged between pelago peer nodes over TCP (or TLS).
-#[derive(Clone, Debug)]
-pub(crate) enum PeerFrame {
-    /// QuePaxa consensus protocol message.
-    Consensus(Bytes),
-    /// Request the peer's latest node snapshot (`from` is the requester's node ID).
-    SnapshotRequest { from: u32 },
-    /// Response carrying an encoded node snapshot (`from` is the sender's node ID).
-    SnapshotResponse { from: u32, data: Bytes },
-}
-
-impl PeerFrame {
-    fn encode(&self) -> Bytes {
-        let (tag, from, payload): (u8, Option<u32>, &[u8]) = match self {
-            Self::Consensus(b) => (1, None, b),
-            Self::SnapshotRequest { from } => (2, Some(*from), &[]),
-            Self::SnapshotResponse { from, data } => (3, Some(*from), data),
-        };
-        let extra = if from.is_some() { 4 } else { 0 };
-        let body_len = 1 + extra + payload.len();
-        let mut buf = BytesMut::with_capacity(4 + body_len);
-        buf.put_u32_le(u32::try_from(body_len).expect("frame exceeds u32::MAX"));
-        buf.put_u8(tag);
-        if let Some(id) = from {
-            buf.put_u32_le(id);
-        }
-        buf.put_slice(payload);
-        buf.freeze()
-    }
-
-    fn decode(raw: Bytes) -> Option<Self> {
-        let (&tag, rest) = raw.split_first()?;
-        match tag {
-            1 => Some(Self::Consensus(raw.slice(1..))),
-            2 if rest.len() == 4 => {
-                let from = u32::from_le_bytes(rest.try_into().ok()?);
-                Some(Self::SnapshotRequest { from })
-            }
-            3 if rest.len() >= 4 => {
-                let from = u32::from_le_bytes(rest[..4].try_into().ok()?);
-                Some(Self::SnapshotResponse { from, data: raw.slice(5..) })
-            }
-            _ => None,
-        }
-    }
-}
 
 /// Latest-wins pending snapshot buffer so large snapshots are never dropped by burst traffic
 /// and never queue unbounded copies in memory.

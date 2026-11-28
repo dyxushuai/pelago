@@ -25,6 +25,29 @@ impl KeyHistory {
         &self.entries
     }
 
+    pub(crate) fn entries_approx_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for (_, e) in &self.entries {
+            total = total.saturating_add(48);
+            if let VersionEntry::Put(kv) = e {
+                total = total.saturating_add(kv.value.len());
+            }
+        }
+        total
+    }
+
+    pub(crate) fn needs_compact(&self, compact_rev: i64) -> bool {
+        let split = self.entries.partition_point(|(r, _)| r.main < compact_rev);
+        if split == 0 {
+            return self.entries.is_empty();
+        }
+        let keep_from = match &self.entries[split - 1].1 {
+            VersionEntry::Put(_) => split - 1,
+            VersionEntry::Delete { .. } => split,
+        };
+        keep_from > 0 || self.entries.is_empty()
+    }
+
     /// Returns the live [`KeyValue`] at the latest revision, if any.
     pub(crate) fn latest(&self) -> Option<&KeyValue> {
         match self.entries.last()? {

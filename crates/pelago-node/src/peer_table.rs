@@ -1,6 +1,6 @@
 //! Peer URL parsing and shared dynamic [`PeerTable`] for live peer writer management.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, RwLock};
 
@@ -151,6 +151,16 @@ impl PeerTable {
         let mut guard = self.inner.peers.write().expect("peer table lock poisoned");
         if let Some(old) = guard.remove(&id) {
             let _ = old.shutdown_tx.send(true);
+        }
+    }
+
+    pub(crate) fn retain_ids(&self, keep: &HashSet<u32>) {
+        let mut guard = self.inner.peers.write().expect("peer table lock poisoned");
+        let drop_ids: Vec<u32> = guard.keys().copied().filter(|id| !keep.contains(id)).collect();
+        for id in drop_ids {
+            if let Some(old) = guard.remove(&id) {
+                let _ = old.shutdown_tx.send(true);
+            }
         }
     }
 

@@ -65,10 +65,19 @@ pub(crate) fn encode_command(cmd: &Command) -> Bytes {
             put_str(&mut buf, &meta.name);
             put_str_vec(&mut buf, &meta.peer_urls);
             put_str_vec(&mut buf, &meta.client_urls);
+            put_bool(&mut buf, meta.is_learner);
         }
         Command::MemberMetaRemove { id } => {
             buf.put_u8(12);
             buf.put_u32_le(*id);
+        }
+        Command::MemberAdd { min_id, meta } => {
+            buf.put_u8(13);
+            buf.put_u32_le(*min_id);
+            put_str(&mut buf, &meta.name);
+            put_str_vec(&mut buf, &meta.peer_urls);
+            put_str_vec(&mut buf, &meta.client_urls);
+            put_bool(&mut buf, meta.is_learner);
         }
     }
     buf.freeze()
@@ -94,9 +103,23 @@ pub(crate) fn decode_command(input: &[u8]) -> Result<Command, Error> {
         10 => Command::AlarmDeactivate { member_id: r.u64()?, alarm: r.u8()? },
         11 => Command::MemberMetaUpsert {
             id: r.u32()?,
-            meta: MemberMeta { name: r.str()?, peer_urls: r.str_vec()?, client_urls: r.str_vec()? },
+            meta: MemberMeta {
+                name: r.str()?,
+                peer_urls: r.str_vec()?,
+                client_urls: r.str_vec()?,
+                is_learner: r.bool()?,
+            },
         },
         12 => Command::MemberMetaRemove { id: r.u32()? },
+        13 => Command::MemberAdd {
+            min_id: r.u32()?,
+            meta: MemberMeta {
+                name: r.str()?,
+                peer_urls: r.str_vec()?,
+                client_urls: r.str_vec()?,
+                is_learner: r.bool()?,
+            },
+        },
         _ => return Err(Error::InvalidCommand("unknown command tag")),
     };
     if !r.is_empty() {

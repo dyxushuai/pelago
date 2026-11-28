@@ -1,6 +1,7 @@
 //! Binary snapshot codec for [`Store`] with magic header and CRC32 integrity verification.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use thiserror::Error;
@@ -11,8 +12,41 @@ use crate::lease::{LeaseRecord, LeaseTable};
 use crate::store::Store;
 use crate::types::{KeyValue, Revision};
 
-/// Snapshot format magic prefix and version byte (`PLGSNAP` + version `3`).
-pub const SNAPSHOT_MAGIC: &[u8; 8] = b"PLGSNAP\x03";
+/// Snapshot format magic prefix and version byte (`PLGSNAP` + version `4`).
+pub const SNAPSHOT_MAGIC: &[u8; 8] = b"PLGSNAP\x04";
+
+/// Lightweight, `Send`-able point-in-time view of [`Store`] for off-thread snapshot encoding.
+#[derive(Clone, Debug)]
+pub struct StoreSnapshot {
+    pub(crate) revision: i64,
+    pub(crate) compacted_rev: i64,
+    pub(crate) keys: BTreeMap<Bytes, Arc<KeyHistory>>,
+    pub(crate) leases: LeaseTable,
+    pub(crate) alarms: BTreeSet<(u64, u8)>,
+    pub(crate) member_meta: BTreeMap<u32, MemberMeta>,
+    pub(crate) next_member_id: u32,
+    pub(crate) pending_reconfigs: Vec<(u64, Vec<u32>)>,
+}
+
+impl Store {
+    /// Captures a lightweight point-in-time view of this store for off-thread snapshot encoding.
+    ///
+    /// Shares per-key history buffers via `Arc` (zero value-byte copying) and omits the
+    /// transient `rev_index`, which is reconstructed during snapshot decode.
+    #[must_use]
+    pub fn snapshot_view(&self) -> StoreSnapshot {
+        StoreSnapshot {
+            revision: self.revision,
+            compacted_rev: self.compacted_rev,
+            keys: self.keys.clone(),
+            leases: self.leases.clone(),
+            alarms: self.alarms.clone(),
+            member_meta: self.member_meta.clone(),
+            next_member_id: self.next_member_id,
+            pending_reconfigs: self.pending_reconfigs.clone(),
+        }
+    }
+}
 
 /// Errors decoding a binary MVCC snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -28,17 +62,23 @@ pub enum SnapshotError {
     Corrupt(&'static str),
 }
 
-/// Encodes the full MVCC store (history, compaction point, and leases) with a CRC32 trailer.
+/// Encodes the full MVCC store (history, compaction point, leases, and membership) with a CRC32 trailer.
 #[must_use]
 pub fn encode_snapshot(store: &Store) -> Bytes {
+    encode_snapshot_view(&store.snapshot_view())
+}
+
+/// Encodes a [`StoreSnapshot`] captured by [`Store::snapshot_view`] with a CRC32 trailer.
+#[must_use]
+pub fn encode_snapshot_view(snap: &StoreSnapshot) -> Bytes {
     let mut buf = BytesMut::with_capacity(256);
     buf.put_slice(SNAPSHOT_MAGIC);
-    buf.put_i64_le(store.revision);
-    buf.put_i64_le(store.compacted_rev);
+    buf.put_i64_le(snap.revision);
+    buf.put_i64_le(snap.compacted_rev);
 
     // Leases
-    buf.put_i64_le(store.leases.next_id());
-    let raw_leases = store.leases.raw_leases();
+    buf.put_i64_le(snap.leases.next_id());
+    let raw_leases = snap.leases.raw_leases();
     buf.put_u32_le(u32::try_from(raw_leases.len()).expect("too many leases"));
     for rec in raw_leases.values() {
         buf.put_i64_le(rec.id);
@@ -51,8 +91,8 @@ pub fn encode_snapshot(store: &Store) -> Bytes {
     }
 
     // Keys + MVCC histories
-    buf.put_u32_le(u32::try_from(store.keys.len()).expect("too many keys"));
-    for (key, hist) in &store.keys {
+    buf.put_u32_le(u32::try_from(snap.keys.len()).expect("too many keys"));
+    for (key, hist) in &snap.keys {
         put_bytes(&mut buf, key);
         let entries = hist.entries();
         buf.put_u32_le(u32::try_from(entries.len()).expect("too many history entries"));
@@ -77,21 +117,33 @@ pub fn encode_snapshot(store: &Store) -> Bytes {
     }
 
     // Alarms
-    buf.put_u32_le(u32::try_from(store.alarms.len()).expect("too many alarms"));
-    for &(member_id, alarm) in &store.alarms {
+    buf.put_u32_le(u32::try_from(snap.alarms.len()).expect("too many alarms"));
+    for &(member_id, alarm) in &snap.alarms {
         buf.put_u64_le(member_id);
         buf.put_u8(alarm);
     }
 
-    // Replicated member metadata
+    // Replicated member metadata, monotonic ID allocator, and pending reconfig activations
+    buf.put_u32_le(snap.next_member_id);
     buf.put_u32_le(
-        u32::try_from(store.member_meta.len()).expect("too many member metadata entries"),
+        u32::try_from(snap.member_meta.len()).expect("too many member metadata entries"),
     );
-    for (&id, meta) in &store.member_meta {
+    for (&id, meta) in &snap.member_meta {
         buf.put_u32_le(id);
         put_str(&mut buf, &meta.name);
         put_str_vec(&mut buf, &meta.peer_urls);
         put_str_vec(&mut buf, &meta.client_urls);
+        buf.put_u8(u8::from(meta.is_learner));
+    }
+    buf.put_u32_le(
+        u32::try_from(snap.pending_reconfigs.len()).expect("too many pending reconfigs"),
+    );
+    for (from, voters) in &snap.pending_reconfigs {
+        buf.put_u64_le(*from);
+        buf.put_u32_le(u32::try_from(voters.len()).expect("too many voters"));
+        for &id in voters {
+            buf.put_u32_le(id);
+        }
     }
 
     let crc = crc32fast::hash(&buf);
@@ -142,6 +194,7 @@ pub fn decode_snapshot(input: &[u8]) -> Result<Store, SnapshotError> {
     let key_count = r.u32()? as usize;
     let mut keys = BTreeMap::new();
     let mut rev_entries: BTreeMap<Revision, Bytes> = BTreeMap::new();
+    let mut approx_bytes = 0usize;
     for _ in 0..key_count {
         let key = r.bytes()?;
         let entry_count = r.u32()? as usize;
@@ -180,7 +233,10 @@ pub fn decode_snapshot(input: &[u8]) -> Result<Store, SnapshotError> {
             }
             entries.push((rev, entry));
         }
-        keys.insert(key, KeyHistory::from_entries(entries));
+        let hist = KeyHistory::from_entries(entries);
+        approx_bytes =
+            approx_bytes.saturating_add(key.len()).saturating_add(hist.entries_approx_bytes());
+        keys.insert(key, Arc::new(hist));
     }
     let alarm_count = r.u32()? as usize;
     let mut alarms = BTreeSet::new();
@@ -188,6 +244,7 @@ pub fn decode_snapshot(input: &[u8]) -> Result<Store, SnapshotError> {
         alarms.insert((r.u64()?, r.u8()?));
     }
 
+    let next_member_id = r.u32()?;
     let meta_count = r.u32()? as usize;
     let mut member_meta = BTreeMap::new();
     for _ in 0..meta_count {
@@ -195,7 +252,24 @@ pub fn decode_snapshot(input: &[u8]) -> Result<Store, SnapshotError> {
         let name = r.str()?;
         let peer_urls = r.str_vec()?;
         let client_urls = r.str_vec()?;
-        member_meta.insert(id, MemberMeta { name, peer_urls, client_urls });
+        let is_learner = match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(SnapshotError::Corrupt("invalid is_learner bool")),
+        };
+        member_meta.insert(id, MemberMeta { name, peer_urls, client_urls, is_learner });
+    }
+
+    let pending_count = r.u32()? as usize;
+    let mut pending_reconfigs = Vec::with_capacity(pending_count.min(16));
+    for _ in 0..pending_count {
+        let from = r.u64()?;
+        let voter_count = r.u32()? as usize;
+        let mut voters = Vec::with_capacity(voter_count.min(64));
+        for _ in 0..voter_count {
+            voters.push(r.u32()?);
+        }
+        pending_reconfigs.push((from, voters));
     }
 
     if !r.is_empty() {
@@ -216,6 +290,9 @@ pub fn decode_snapshot(input: &[u8]) -> Result<Store, SnapshotError> {
         leases: LeaseTable::from_raw(next_id, raw_leases),
         alarms,
         member_meta,
+        next_member_id,
+        pending_reconfigs,
+        approx_bytes,
     })
 }
 
