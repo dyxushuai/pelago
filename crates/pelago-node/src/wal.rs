@@ -77,6 +77,11 @@ pub(crate) struct Wal {
 }
 
 impl Wal {
+    /// Directory path of this WAL.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Opens or creates the data directory and loads all valid WAL records, truncating any
     /// genuine torn tail.
     pub(crate) fn open(dir: &Path) -> io::Result<(Self, Vec<Bytes>)> {
@@ -89,7 +94,7 @@ impl Wal {
         Ok((Self { dir: dir.to_path_buf(), file }, records))
     }
 
-    /// Appends `records` and fsyncs the WAL.
+    /// Appends `records` and flushes data blocks (`sync_data`) to the WAL.
     pub(crate) fn append(&mut self, records: &[Bytes]) -> io::Result<()> {
         if records.is_empty() {
             return Ok(());
@@ -99,7 +104,7 @@ impl Wal {
             encode_frame(rec, &mut buf);
         }
         self.file.write_all(&buf)?;
-        self.file.sync_all()
+        self.file.sync_data()
     }
 
     /// Atomically replaces `records.log` with `records` (used after `quepaxa` compaction).
@@ -167,6 +172,62 @@ impl SnapshotStore {
     pub(crate) fn mark_loaded(&self, through: u64) {
         let mut guard = self.newest.lock().expect("snapshot lock poisoned");
         *guard = Some(guard.map_or(through, |n| n.max(through)));
+    }
+}
+
+/// Validates a `Maintenance.Snapshot` (`PLGSNAP` v2) blob and atomically writes it as the
+/// initial `bootstrap.snap` seed in `data_dir`, returning the restored MVCC revision.
+///
+/// # Errors
+///
+/// Returns an error if `snap_bytes` fails CRC/invariant validation, existing state in
+/// `data_dir` would be overwritten without `force`, or filesystem I/O fails.
+pub fn restore_bootstrap_snapshot(
+    snap_bytes: &[u8],
+    data_dir: &Path,
+    force: bool,
+) -> Result<i64, String> {
+    let store = decode_snapshot(snap_bytes).map_err(|e| format!("invalid snapshot: {e}"))?;
+    let rev = store.revision();
+    fs::create_dir_all(data_dir).map_err(|e| format!("create data dir: {e}"))?;
+
+    let wal_path = data_dir.join("records.log");
+    let snap_path = data_dir.join("snapshot.bin");
+    let boot_path = data_dir.join("bootstrap.snap");
+    if !force && (wal_path.exists() || snap_path.exists() || boot_path.exists()) {
+        return Err(format!(
+            "data directory {} already contains pelago state (pass --force to overwrite)",
+            data_dir.display()
+        ));
+    }
+    if force {
+        for p in [&wal_path, &snap_path] {
+            if let Err(e) = fs::remove_file(p)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(format!("remove {}: {e}", p.display()));
+            }
+        }
+    }
+
+    let tmp = data_dir.join("bootstrap.tmp");
+    let mut f = File::create(&tmp).map_err(|e| format!("create bootstrap tmp: {e}"))?;
+    f.write_all(snap_bytes).map_err(|e| format!("write bootstrap tmp: {e}"))?;
+    f.sync_all().map_err(|e| format!("fsync bootstrap tmp: {e}"))?;
+    drop(f);
+    fs::rename(&tmp, &boot_path).map_err(|e| format!("rename bootstrap.snap: {e}"))?;
+    sync_dir(data_dir).map_err(|e| format!("fsync data dir: {e}"))?;
+    Ok(rev)
+}
+
+pub(crate) fn load_bootstrap_store(dir: &Path) -> Result<Option<Store>, String> {
+    let path = dir.join("bootstrap.snap");
+    match fs::read(&path) {
+        Ok(raw) => {
+            decode_snapshot(&raw).map(Some).map_err(|e| format!("corrupt bootstrap.snap: {e}"))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("read bootstrap.snap: {e}")),
     }
 }
 

@@ -110,7 +110,10 @@ impl PelagoServer {
         &self,
         shutdown: tokio_watch::Receiver<bool>,
     ) -> Result<tonic::transport::server::Router, tonic::transport::Error> {
-        let mut builder = Server::builder();
+        let mut builder = Server::builder()
+            .tcp_nodelay(true)
+            .initial_connection_window_size(Some(64 * 1024 * 1024))
+            .initial_stream_window_size(Some(8 * 1024 * 1024));
         if let Some(tls) = &self.tls {
             builder = builder.tls_config(tls.to_tonic_config())?;
         }

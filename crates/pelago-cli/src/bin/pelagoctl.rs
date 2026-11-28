@@ -81,11 +81,27 @@ enum Cmd {
     MemberList,
     /// Save a point-in-time MVCC snapshot to a file.
     Snapshot { output: PathBuf },
+    /// Restore a saved snapshot (`PLGSNAP` v2) into an offline node's data directory.
+    SnapshotRestore {
+        input: PathBuf,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if let Cmd::SnapshotRestore { input, data_dir, force } = args.cmd {
+        let bytes =
+            std::fs::read(&input).with_context(|| format!("read snapshot {}", input.display()))?;
+        let rev = pelago_node::restore_bootstrap_snapshot(&bytes, &data_dir, force)
+            .map_err(anyhow::Error::msg)?;
+        println!("restored {} bytes to {} (revision={rev})", bytes.len(), data_dir.display());
+        return Ok(());
+    }
     let tls_flags_set = args.cacert.is_some()
         || args.cert.is_some()
         || args.key.is_some()
@@ -225,6 +241,7 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("write snapshot to {}", output.display()))?;
             println!("saved {} bytes to {}", bytes.len(), output.display());
         }
+        Cmd::SnapshotRestore { .. } => unreachable!("handled offline above"),
     }
     Ok(())
 }

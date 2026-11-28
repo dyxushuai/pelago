@@ -20,29 +20,36 @@ import (
 )
 
 type result struct {
-	System      string  `json:"system"`
-	Scenario    string  `json:"scenario"`
-	Mode        string  `json:"mode"`
-	Op          string  `json:"op"`
-	OfferedRate int     `json:"offered_rate"`
-	DurationSec float64 `json:"duration_s"`
-	Completed   int64   `json:"completed"`
-	Errors      int64   `json:"errors"`
-	Unanswered  int64   `json:"unanswered"`
-	Throughput  float64 `json:"throughput_ops"`
-	MeanUs      float64 `json:"mean_us"`
-	P50Us       int64   `json:"p50_us"`
-	P95Us       int64   `json:"p95_us"`
-	P99Us       int64   `json:"p99_us"`
-	P999Us      int64   `json:"p999_us"`
-	MaxUs       int64   `json:"max_us"`
+	System       string  `json:"system"`
+	Scenario     string  `json:"scenario"`
+	Mode         string  `json:"mode"`
+	Op           string  `json:"op"`
+	Region       string  `json:"region,omitempty"`
+	Repeat       int     `json:"repeat"`
+	OfferedRate  int     `json:"offered_rate"`
+	DurationSec  float64 `json:"duration_s"`
+	Completed    int64   `json:"completed"`
+	Errors       int64   `json:"errors"`
+	Unanswered   int64   `json:"unanswered"`
+	Throughput   float64 `json:"throughput_ops"`
+	MeanUs       float64 `json:"mean_us"`
+	P50Us        int64   `json:"p50_us"`
+	P95Us        int64   `json:"p95_us"`
+	P99Us        int64   `json:"p99_us"`
+	P999Us       int64   `json:"p999_us"`
+	MaxUs        int64   `json:"max_us"`
+	LongestGapMs int64   `json:"longest_gap_ms"`
+	DegradedMs   int64   `json:"degraded_ms"`
 }
 
 func dialPool(endpoints []string, conns int) ([]*grpc.ClientConn, []pb.KVClient, error) {
-	cc := make([]*grpc.ClientConn, conns)
-	kv := make([]pb.KVClient, conns)
+	if conns < len(endpoints) {
+		conns = len(endpoints)
+	}
+	cc := make([]*grpc.ClientConn, 0, conns)
+	kvs := make([]pb.KVClient, 0, conns)
 	for i := 0; i < conns; i++ {
-		ep := strings.TrimPrefix(strings.TrimPrefix(endpoints[i%len(endpoints)], "http://"), "https://")
+		ep := endpoints[i%len(endpoints)]
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		conn, err := grpc.DialContext(
 			ctx,
@@ -52,32 +59,34 @@ func dialPool(endpoints []string, conns int) ([]*grpc.ClientConn, []pb.KVClient,
 		)
 		cancel()
 		if err != nil {
-			for j := 0; j < i; j++ {
-				_ = cc[j].Close()
+			for _, existing := range cc {
+				_ = existing.Close()
 			}
 			return nil, nil, fmt.Errorf("dial %s: %w", ep, err)
 		}
-		cc[i] = conn
-		kv[i] = pb.NewKVClient(conn)
+		cc = append(cc, conn)
+		kvs = append(kvs, pb.NewKVClient(conn))
 	}
-	return cc, kv, nil
+	return cc, kvs, nil
 }
 
-func doOp(ctx context.Context, cli pb.KVClient, op string, key, val []byte) error {
+func doOp(ctx context.Context, kv pb.KVClient, op string, key, val []byte) error {
 	switch op {
 	case "put":
-		_, err := cli.Put(ctx, &pb.PutRequest{Key: key, Value: val})
+		_, err := kv.Put(ctx, &pb.PutRequest{Key: key, Value: val})
 		return err
 	case "range":
-		_, err := cli.Range(ctx, &pb.RangeRequest{Key: key})
+		_, err := kv.Range(ctx, &pb.RangeRequest{Key: key})
 		return err
 	case "txn-put":
-		_, err := cli.Txn(ctx, &pb.TxnRequest{
+		_, err := kv.Txn(ctx, &pb.TxnRequest{
 			Compare: []*pb.Compare{{
-				Result:      pb.Compare_GREATER,
-				Target:      pb.Compare_MOD,
-				Key:         key,
-				TargetUnion: &pb.Compare_ModRevision{ModRevision: -1},
+				Target: pb.Compare_MOD,
+				Result: pb.Compare_GREATER,
+				Key:    key,
+				TargetUnion: &pb.Compare_ModRevision{
+					ModRevision: -1,
+				},
 			}},
 			Success: []*pb.RequestOp{{
 				Request: &pb.RequestOp_RequestPut{
@@ -87,35 +96,32 @@ func doOp(ctx context.Context, cli pb.KVClient, op string, key, val []byte) erro
 		})
 		return err
 	default:
-		return fmt.Errorf("unknown op %q", op)
+		return fmt.Errorf("unsupported op %q", op)
 	}
 }
 
 func preloadKeys(kvs []pb.KVClient, keySpace int, val []byte) error {
+	sem := make(chan struct{}, 64)
 	var wg sync.WaitGroup
-	errCh := make(chan error, 16)
-	workers := 16
-	for w := 0; w < workers; w++ {
+	errCh := make(chan error, 1)
+	for i := 0; i < keySpace; i++ {
+		sem <- struct{}{}
 		wg.Add(1)
-		go func(id int) {
+		cli := kvs[i%len(kvs)]
+		k := []byte(fmt.Sprintf("/bench/k/%06d", i))
+		go func(c pb.KVClient, key []byte) {
 			defer wg.Done()
-			cli := kvs[id%len(kvs)]
-			for k := id; k < keySpace; k += workers {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_, err := cli.Put(ctx, &pb.PutRequest{
-					Key:   []byte(fmt.Sprintf("/bench/k/%06d", k)),
-					Value: val,
-				})
-				cancel()
-				if err != nil {
-					select {
-					case errCh <- err:
-					default:
-					}
-					return
+			defer func() { <-sem }()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, err := c.Put(ctx, &pb.PutRequest{Key: key, Value: val})
+			cancel()
+			if err != nil {
+				select {
+				case errCh <- err:
+				default:
 				}
 			}
-		}(w)
+		}(cli, k)
 	}
 	wg.Wait()
 	select {
@@ -140,9 +146,54 @@ func percentile(sorted []int64, p float64) int64 {
 	return sorted[idx]
 }
 
+func faultImpact(compOffsetMs []int64, faultFromMs, totalMs int64, offeredPerSec int) (int64, int64) {
+	if faultFromMs < 0 || totalMs <= faultFromMs {
+		return 0, 0
+	}
+	after := make([]int64, 0, len(compOffsetMs))
+	for _, ms := range compOffsetMs {
+		if ms >= faultFromMs && ms <= totalMs {
+			after = append(after, ms)
+		}
+	}
+	sort.Slice(after, func(i, j int) bool { return after[i] < after[j] })
+
+	longestGap := int64(0)
+	prev := faultFromMs
+	for _, ms := range after {
+		if gap := ms - prev; gap > longestGap {
+			longestGap = gap
+		}
+		prev = ms
+	}
+	if tail := totalMs - prev; tail > longestGap {
+		longestGap = tail
+	}
+
+	stepMs := int64(250)
+	steps := int((totalMs - faultFromMs + stepMs - 1) / stepMs)
+	buckets := make([]int, steps)
+	for _, ms := range after {
+		idx := int((ms - faultFromMs) / stepMs)
+		if idx >= 0 && idx < steps {
+			buckets[idx]++
+		}
+	}
+	threshold := float64(offeredPerSec) * 0.25 * 0.80
+	var degradedMs int64
+	for _, c := range buckets {
+		if float64(c) < threshold {
+			degradedMs += stepMs
+		}
+	}
+	return longestGap, degradedMs
+}
+
 func main() {
 	system := flag.String("system", "pelago", "system label")
 	scenario := flag.String("scenario", "steady", "scenario label")
+	region := flag.String("region", "", "optional region label")
+	repeat := flag.Int("repeat", 1, "repeat number")
 	endpointsFlag := flag.String("endpoints", "127.0.0.1:2379", "comma-separated host:port endpoints")
 	mode := flag.String("mode", "steady", "steady or open")
 	op := flag.String("op", "put", "put, range, txn-put, or mixed")
@@ -156,6 +207,9 @@ func main() {
 	warmup := flag.Duration("warmup", 2*time.Second, "warmup duration")
 	duration := flag.Duration("duration", 10*time.Second, "measurement duration")
 	reqTimeout := flag.Duration("req-timeout", 5*time.Second, "per-request timeout")
+	startAtMs := flag.Int64("start-at-ms", 0, "optional unix epoch ms to start run")
+	faultAt := flag.Duration("fault-at", -1*time.Second, "offset from measure start where fault hits")
+	seed := flag.Int64("seed", 42, "RNG seed")
 	flag.Parse()
 
 	endpoints := strings.Split(*endpointsFlag, ",")
@@ -186,25 +240,32 @@ func main() {
 		}
 	}
 
+	if *startAtMs > 0 {
+		if d := time.Until(time.UnixMilli(*startAtMs)); d > 0 {
+			time.Sleep(d)
+		}
+	}
+
 	var (
-		latMu      sync.Mutex
-		latencies  = make([]int64, 0, 200000)
-		completed  atomic.Int64
-		errCount   atomic.Int64
-		unanswered atomic.Int64
+		latMu        sync.Mutex
+		latencies    = make([]int64, 0, 200000)
+		compOffsets  = make([]int64, 0, 200000)
+		completed    atomic.Int64
+		errCount     atomic.Int64
+		unanswered   atomic.Int64
+		elapsed      time.Duration
+		measureStart time.Time
 	)
 
-	var elapsed time.Duration
-
 	if *mode == "steady" {
-		measureStart := time.Now().Add(*warmup)
+		measureStart = time.Now().Add(*warmup)
 		stopAt := measureStart.Add(*duration)
 		var wg sync.WaitGroup
 		for w := 0; w < *clients; w++ {
 			wg.Add(1)
 			go func(id int) {
 				defer wg.Done()
-				rng := rand.New(rand.NewSource(int64(id + 1)))
+				rng := rand.New(rand.NewSource(*seed + int64(id+1)))
 				cli := kvs[id%len(kvs)]
 				localLats := make([]int64, 0, 4096)
 				for {
@@ -243,17 +304,16 @@ func main() {
 		wg.Wait()
 		elapsed = *duration
 	} else {
-		// Open-loop paced arrival scheduler measuring from scheduled dispatch timestamp.
 		totalDur := *warmup + *duration
 		totalReqs := int(float64(*rate) * totalDur.Seconds())
 		intervalNs := 1e9 / float64(*rate)
 		sem := make(chan struct{}, *maxInFlight)
 		start := time.Now()
-		measureStart := start.Add(*warmup)
+		measureStart = start.Add(*warmup)
 		stopAt := measureStart.Add(*duration)
 
 		var wg sync.WaitGroup
-		rng := rand.New(rand.NewSource(42))
+		rng := rand.New(rand.NewSource(*seed))
 		for i := 0; i < totalReqs; i++ {
 			sched := start.Add(time.Duration(float64(i) * intervalNs))
 			if d := time.Until(sched); d > 0 {
@@ -287,14 +347,19 @@ func main() {
 				ctx, cancel := context.WithTimeout(context.Background(), *reqTimeout)
 				err := doOp(ctx, c, opName, key, val)
 				cancel()
-				latUs := time.Since(scheduled).Microseconds()
+				done := time.Now()
+				latUs := done.Sub(scheduled).Microseconds()
 				if record {
 					if err != nil {
 						errCount.Add(1)
 					} else {
 						completed.Add(1)
+						offMs := done.Sub(measureStart).Milliseconds()
 						latMu.Lock()
 						latencies = append(latencies, latUs)
+						if *faultAt >= 0 {
+							compOffsets = append(compOffsets, offMs)
+						}
 						latMu.Unlock()
 					}
 				}
@@ -318,23 +383,32 @@ func main() {
 		maxUs = latencies[len(latencies)-1]
 	}
 
+	longestGapMs, degradedMs := int64(0), int64(0)
+	if *mode != "steady" && *faultAt >= 0 {
+		longestGapMs, degradedMs = faultImpact(compOffsets, faultAt.Milliseconds(), duration.Milliseconds(), *rate)
+	}
+
 	res := result{
-		System:      *system,
-		Scenario:    *scenario,
-		Mode:        *mode,
-		Op:          *op,
-		OfferedRate: *rate,
-		DurationSec: elapsed.Seconds(),
-		Completed:   completed.Load(),
-		Errors:      errCount.Load(),
-		Unanswered:  unanswered.Load(),
-		Throughput:  float64(completed.Load()) / elapsed.Seconds(),
-		MeanUs:      math.Round(meanUs*10) / 10,
-		P50Us:       percentile(latencies, 50),
-		P95Us:       percentile(latencies, 95),
-		P99Us:       percentile(latencies, 99),
-		P999Us:      percentile(latencies, 99.9),
-		MaxUs:       maxUs,
+		System:       *system,
+		Scenario:     *scenario,
+		Mode:         *mode,
+		Op:           *op,
+		Region:       *region,
+		Repeat:       *repeat,
+		OfferedRate:  *rate,
+		DurationSec:  elapsed.Seconds(),
+		Completed:    completed.Load(),
+		Errors:       errCount.Load(),
+		Unanswered:   unanswered.Load(),
+		Throughput:   float64(completed.Load()) / elapsed.Seconds(),
+		MeanUs:       math.Round(meanUs*10) / 10,
+		P50Us:        percentile(latencies, 50),
+		P95Us:        percentile(latencies, 95),
+		P99Us:        percentile(latencies, 99),
+		P999Us:       percentile(latencies, 99.9),
+		MaxUs:        maxUs,
+		LongestGapMs: longestGapMs,
+		DegradedMs:   degradedMs,
 	}
 	if *mode == "steady" {
 		res.OfferedRate = 0

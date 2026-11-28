@@ -7,11 +7,11 @@ use quepaxa::{Action, OutboundClass};
 use tracing::{debug, warn};
 
 use crate::disk_writer::DiskJob;
-use crate::events::{ReadTask, map_drop_reason, map_quepaxa_err};
+use crate::events::{ReadTask, map_drop_reason, map_quepaxa_err, wire_member_id};
 use crate::runtime::ReplicaRuntime;
 use crate::transport::PeerFrame;
 use crate::wal::encode_node_snapshot;
-use crate::{LeaseTtlReply, NodeError};
+use crate::{LeaseTtlReply, MemberInfo, NodeError};
 
 impl ReplicaRuntime {
     pub(crate) fn start_read_barrier(&mut self, task: ReadTask) {
@@ -208,5 +208,29 @@ impl ReplicaRuntime {
         self.last_snapshot = self.applied;
         self.snapshotting = true;
         let _ = self.disk_tx.send(DiskJob::SaveLocalSnapshot { through, core, bytes });
+    }
+
+    pub(crate) fn current_alarms(&self) -> Vec<(u64, u8)> {
+        let mut alarms = self.store.alarms();
+        if self.fenced {
+            let local = (wire_member_id(self.cfg.id), 2);
+            if !alarms.contains(&local) {
+                alarms.push(local);
+            }
+        }
+        alarms
+    }
+
+    pub(crate) fn build_member_list(&self) -> Vec<MemberInfo> {
+        self.replica
+            .members()
+            .into_iter()
+            .map(|m| MemberInfo {
+                id: wire_member_id(m.id.0),
+                name: format!("node-{}", m.id.0),
+                peer_urls: self.cfg.peer_urls.get(&m.id.0).cloned().into_iter().collect(),
+                client_urls: self.cfg.client_urls.get(&m.id.0).cloned().into_iter().collect(),
+            })
+            .collect()
     }
 }

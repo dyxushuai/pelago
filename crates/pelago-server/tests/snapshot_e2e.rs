@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use pelago_client::PelagoClient;
-use pelago_node::{ClusterNode, NodeConfig};
+use pelago_node::{ClusterNode, NodeConfig, restore_bootstrap_snapshot};
 use pelago_server::PelagoServer;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -251,4 +251,57 @@ async fn multi_commit_catchup_snapshot_is_restartable() {
     assert_eq!(c1_re.get_prefix(b"/burst/").await.unwrap().kvs.len(), 8);
 
     cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restore_bootstrap_snapshot_seeds_fresh_cluster_and_survives_writes() {
+    let cluster = SnapshotCluster::start(3, 1000).await;
+    let mut c0 = cluster.client(0).await;
+
+    let lease = c0.lease_grant(60).await.unwrap().id;
+    c0.put(b"/restore/alpha", b"v1", 0).await.unwrap();
+    c0.put(b"/restore/leased", b"v2", lease).await.unwrap();
+    let snap_bytes = c0.snapshot().await.unwrap();
+    let saved_rev = c0.get(b"/restore/alpha").await.unwrap().header.unwrap().revision;
+    cluster.shutdown().await;
+
+    let mut fresh_dirs = HashMap::new();
+    let mut peer_addrs = HashMap::new();
+    for id in 0..3u32 {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rev = restore_bootstrap_snapshot(&snap_bytes, dir.path(), false).unwrap();
+        assert_eq!(rev, saved_rev);
+        // Existing bootstrap.snap must not be overwritten unless force=true.
+        assert!(restore_bootstrap_snapshot(&snap_bytes, dir.path(), false).is_err());
+        assert_eq!(restore_bootstrap_snapshot(&snap_bytes, dir.path(), true).unwrap(), saved_rev);
+        fresh_dirs.insert(id, dir);
+        peer_addrs.insert(id, pick_free_port());
+    }
+
+    let mut restored = SnapshotCluster {
+        cluster_id: [0x44; 16],
+        peer_addrs,
+        dirs: fresh_dirs,
+        members: vec![None, None, None],
+        snapshot_every: 1000,
+    };
+    for id in 0..3 {
+        restored.start_member(id).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let mut rc1 = restored.client(1).await;
+    let g1 = rc1.get(b"/restore/alpha").await.unwrap();
+    assert_eq!(g1.kvs[0].value, b"v1");
+    assert_eq!(rc1.get(b"/restore/leased").await.unwrap().kvs[0].value, b"v2");
+
+    // Writes on top of bootstrap.snap persist to WAL and survive node restart before compaction.
+    rc1.put(b"/restore/beta", b"v3", 0).await.unwrap();
+    restored.stop_member(2).await;
+    restored.start_member(2).await;
+    let mut rc2 = restored.client(2).await;
+    assert_eq!(rc2.get(b"/restore/alpha").await.unwrap().kvs[0].value, b"v1");
+    assert_eq!(rc2.get(b"/restore/beta").await.unwrap().kvs[0].value, b"v3");
+
+    restored.shutdown().await;
 }

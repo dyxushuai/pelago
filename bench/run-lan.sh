@@ -1,131 +1,99 @@
 #!/usr/bin/env bash
 # Reproducible 3-node LAN benchmark comparing pelagod vs etcd v3.7.2 on host ext4 fsync.
 #
-# Isolation guarantees:
-# - Acquires the shared host heavy lock via quepaxa/scripts/heavy (/run/user/1000/quepaxa-heavy.lock).
-# - Uses isolated container names (plg-n0..2, plg-gen) and subnet 172.31.251.0/24 (plg-bench).
-# - Writes raw data & results outside git under ~/.local/share/pelago-eval/.
-#
 # Usage:
-#   bench/run-lan.sh [--smoke]
+#   bench/run-lan.sh [--smoke] [scenario...]
+#     scenarios: steady mixed load faults (default: all four)
 # Environment overrides:
-#   SYSTEMS="pelago etcd"  DURATION="10s"  WARMUP="2s"  CONNS=16  CLIENTS=64
-#   VAL_SIZE=256  KEY_SPACE=1024  SNAPSHOT_EVERY=100000
-#   LOAD_RATES="2000 5000 10000 20000"  MIXED_RATES="5000 15000 30000"
+#   SYSTEMS="pelago etcd etcd-tuned"   REPEATS=3 (smoke: 1)   INTERLEAVE=1
+#   DURATION_S=10   WARMUP_S=2   FAULT_DURATION_S=30   FAULT_S=6   HEAL_S=18
+#   CONNS=16   CLIENTS=64   VAL_SIZE=256   KEY_SPACE=1024   SNAPSHOT_EVERY=100000
+#   LOAD_RATES="2000 5000 10000 20000 40000"   MIXED_RATES="5000 15000 30000"
+#   FAULT_RATE=5000   FAR_MS=50
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 QUEPAXA_DIR="${QUEPAXA_DIR:-$(cd "$ROOT/../quepaxa" && pwd)}"
-HEAVY_LOCK_SCRIPT="$QUEPAXA_DIR/scripts/heavy"
-
-if [[ "${PLG_HEAVY_LOCKED:-0}" != "1" ]]; then
-  if [[ ! -x "$HEAVY_LOCK_SCRIPT" ]]; then
-    echo "ERROR: heavy lock script not found at $HEAVY_LOCK_SCRIPT" >&2
-    exit 1
-  fi
-  export PLG_HEAVY_LOCKED=1
-  exec "$HEAVY_LOCK_SCRIPT" "$0" "$@"
-fi
+# shellcheck source=bench/lib.sh
+source "$HERE/lib.sh"
 
 SMOKE=0
+SCENARIOS=()
 for arg in "$@"; do
   case "$arg" in
     --smoke) SMOKE=1 ;;
+    steady | mixed | load | faults) SCENARIOS+=("$arg") ;;
     *) echo "unknown arg: $arg" >&2; exit 2 ;;
   esac
 done
+[[ ${#SCENARIOS[@]} -gt 0 ]] || SCENARIOS=(steady mixed load faults)
 
-PLG_IMAGE="plg-bench:local"
-ETCD_IMAGE="gcr.io/etcd-development/etcd:v3.7.2@sha256:7c6c239825d00e3f6328a69caafd54be92063acf0c2ce78b8394699f52b75dc3"
-NET_NAME="plg-bench"
-SUBNET="172.31.251.0/24"
-IP_PREFIX="172.31.251"
+ensure_heavy_lock "$QUEPAXA_DIR" "$0" "$@"
+
 NODE_CPUS=("0-2" "3-5" "6-8")
 GEN_CPUS="${GEN_CPUS:-9-12}"
+PROBE_CPUS="${PROBE_CPUS:-$GEN_CPUS}"
 
 EVAL_ROOT="${PELAGO_EVAL_DIR:-$HOME/.local/share/pelago-eval}"
 DATA_DIR="$EVAL_ROOT/data"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT_DIR="${OUT_DIR:-$EVAL_ROOT/lan-$STAMP}"
 
-read -r -a SYSTEMS <<< "${SYSTEMS:-pelago etcd}"
+read -r -a SYSTEMS <<< "${SYSTEMS:-pelago etcd etcd-tuned}"
+REPEATS="${REPEATS:-$([[ "$SMOKE" == "1" ]] && echo 1 || echo 3)}"
+INTERLEAVE="${INTERLEAVE:-1}"
 CONNS="${CONNS:-16}"
 CLIENTS="${CLIENTS:-64}"
 VAL_SIZE="${VAL_SIZE:-256}"
 KEY_SPACE="${KEY_SPACE:-1024}"
 SNAPSHOT_EVERY="${SNAPSHOT_EVERY:-100000}"
+FAULT_RATE="${FAULT_RATE:-5000}"
+FAR_MS="${FAR_MS:-50}"
 
 if [[ "$SMOKE" == "1" ]]; then
-  DURATION="${DURATION:-4s}"
-  WARMUP="${WARMUP:-1s}"
+  DURATION_S="${DURATION_S:-4}"
+  WARMUP_S="${WARMUP_S:-1}"
+  FAULT_DURATION_S="${FAULT_DURATION_S:-12}"
+  FAULT_S="${FAULT_S:-3}"
+  HEAL_S="${HEAL_S:-7}"
   read -r -a LOAD_RATES <<< "${LOAD_RATES:-2000 5000}"
   read -r -a MIXED_RATES <<< "${MIXED_RATES:-5000 15000}"
 else
-  DURATION="${DURATION:-10s}"
-  WARMUP="${WARMUP:-2s}"
+  DURATION_S="${DURATION_S:-10}"
+  WARMUP_S="${WARMUP_S:-2}"
+  FAULT_DURATION_S="${FAULT_DURATION_S:-30}"
+  FAULT_S="${FAULT_S:-6}"
+  HEAL_S="${HEAL_S:-18}"
   read -r -a LOAD_RATES <<< "${LOAD_RATES:-2000 5000 10000 20000 40000}"
   read -r -a MIXED_RATES <<< "${MIXED_RATES:-5000 15000 30000}"
 fi
 
-mkdir -p "$DATA_DIR" "$OUT_DIR"
-
-FS_TYPE="$(df -T "$DATA_DIR" | awk 'NR==2 {print $2}')"
-if [[ "$FS_TYPE" == "tmpfs" ]]; then
-  echo "ERROR: $DATA_DIR is on tmpfs; host ext4 disk is required for fair fsync benchmarking" >&2
-  exit 1
-fi
-
-stop_cluster() {
-  docker rm -f plg-n0 plg-n1 plg-n2 plg-gen >/dev/null 2>&1 || true
-}
+FS_TYPE="$(check_host_disk "$DATA_DIR")"
+mkdir -p "$OUT_DIR"
 
 cleanup() {
-  stop_cluster
+  cleanup_all_bench_containers
   docker network rm "$NET_NAME" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
 echo "==> Building $PLG_IMAGE (using quepaxa at $QUEPAXA_DIR)"
-docker build --build-context "quepaxa=$QUEPAXA_DIR" -f "$HERE/Dockerfile" -t "$PLG_IMAGE" "$ROOT"
+docker build --build-context "quepaxa=$QUEPAXA_DIR" -f "$HERE/Dockerfile" -t "$PLG_IMAGE" "$ROOT" >/dev/null
+ensure_network
 
-docker network rm "$NET_NAME" >/dev/null 2>&1 || true
-docker network create --subnet "$SUBNET" "$NET_NAME" >/dev/null
-
-wipe_data() {
-  docker run --rm -v "$DATA_DIR:/d" "$PLG_IMAGE" sh -c 'rm -rf /d/n0 /d/n1 /d/n2 && mkdir -p /d/n0 /d/n1 /d/n2'
-}
-
-describe_host() {
-  local fsync_us
-  fsync_us="$(docker run --rm -v "$DATA_DIR:/d" "$PLG_IMAGE" sh -c \
-    'start=$(date +%s%N); for i in $(seq 200); do dd if=/dev/zero of=/d/fsync bs=512 count=1 oflag=append conv=notrunc,fsync 2>/dev/null; done; rm -f /d/fsync; echo $(( ($(date +%s%N) - start) / 200000 ))')"
-  {
-    echo "date: $(date -u +%FT%TZ)"
-    echo "pelago_commit: $(git -C "$ROOT" rev-parse HEAD)$(git -C "$ROOT" diff --quiet HEAD || echo ' (dirty)')"
-    echo "kernel: $(uname -sr)"
-    echo "cpu: $(nproc) x $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)"
-    echo "load: $(cut -d' ' -f1-3 /proc/loadavg)"
-    echo "docker: $(docker version --format '{{.Server.Version}}')"
-    echo "plg_image: $(docker image inspect --format '{{.Id}}' "$PLG_IMAGE")"
-    echo "etcd_image: $ETCD_IMAGE"
-    echo "data_dir: $DATA_DIR ($FS_TYPE)"
-    echo "fsync_512b_us: $fsync_us (mean of 200)"
-    echo "node_cpus: ${NODE_CPUS[*]} | gen_cpus: $GEN_CPUS"
-    echo "conns: $CONNS | clients: $CLIENTS | val_size: $VAL_SIZE | key_space: $KEY_SPACE | warmup: $WARMUP | duration: $DURATION | snapshot_every: $SNAPSHOT_EVERY"
-  } | tee "$OUT_DIR/env.txt"
-}
+EXTRA_ENV="node_cpus: ${NODE_CPUS[*]} | gen_cpus: $GEN_CPUS | repeats: $REPEATS | interleave: $INTERLEAVE | conns: $CONNS | clients: $CLIENTS | val_size: $VAL_SIZE | warmup: ${WARMUP_S}s | duration: ${DURATION_S}s | fault_dur: ${FAULT_DURATION_S}s | snapshot_every: $SNAPSHOT_EVERY"
+describe_host "$ROOT" "$DATA_DIR" "$FS_TYPE" "$OUT_DIR/env.txt" "$EXTRA_ENV"
 
 start_pelago() {
-  stop_cluster
-  wipe_data
+  cleanup_all_bench_containers
+  wipe_node_dirs "$DATA_DIR" 3
   local peers="0=${IP_PREFIX}.10:2380,1=${IP_PREFIX}.11:2380,2=${IP_PREFIX}.12:2380"
   local curls="0=http://${IP_PREFIX}.10:2379,1=http://${IP_PREFIX}.11:2379,2=http://${IP_PREFIX}.12:2379"
   for i in 0 1 2; do
-    local ip="${IP_PREFIX}.$((10 + i))"
     docker run -d --rm \
       --name "plg-n$i" \
-      --network "$NET_NAME" --ip "$ip" \
+      --network "$NET_NAME" --ip "$(replica_ip "$i")" \
       --cpuset-cpus "${NODE_CPUS[$i]}" \
       -v "$DATA_DIR/n$i:/data" \
       "$PLG_IMAGE" \
@@ -136,30 +104,21 @@ start_pelago() {
         --listen-peer "0.0.0.0:2380" \
         --peers "$peers" \
         --client-urls "$curls" \
-        --data-dir "/data" \
+        --data-dir /data \
+        --leader-order "0,1,2" \
         --snapshot-every "$SNAPSHOT_EVERY" >/dev/null
   done
-  # Wait until all 3 nodes answer status and a quorum put succeeds.
-  for _ in $(seq 60); do
-    if docker run --rm --network "$NET_NAME" "$PLG_IMAGE" sh -c \
-      "pelagoctl --endpoint http://${IP_PREFIX}.10:2379 put /bench/ready ok >/dev/null 2>&1 \
-       && pelagoctl --endpoint http://${IP_PREFIX}.11:2379 status >/dev/null 2>&1 \
-       && pelagoctl --endpoint http://${IP_PREFIX}.12:2379 status >/dev/null 2>&1"; then
-      return 0
-    fi
-    sleep 0.25
-  done
-  echo "ERROR: pelago cluster failed to become ready" >&2
-  docker logs plg-n0 >&2 || true
-  exit 1
+  pelago_wait_ready 3
 }
 
 start_etcd() {
-  stop_cluster
-  wipe_data
+  local hb="$1" elec="$2"
+  cleanup_all_bench_containers
+  wipe_node_dirs "$DATA_DIR" 3
   local ic="n0=http://${IP_PREFIX}.10:2380,n1=http://${IP_PREFIX}.11:2380,n2=http://${IP_PREFIX}.12:2380"
   for i in 0 1 2; do
-    local ip="${IP_PREFIX}.$((10 + i))"
+    local ip
+    ip="$(replica_ip "$i")"
     docker run -d --rm \
       --name "plg-n$i" \
       --network "$NET_NAME" --ip "$ip" \
@@ -167,84 +126,146 @@ start_etcd() {
       -v "$DATA_DIR/n$i:/data" \
       "$ETCD_IMAGE" \
       /usr/local/bin/etcd \
-        --name "n$i" \
-        --data-dir /data \
+        --name "n$i" --data-dir /data \
         --listen-client-urls "http://0.0.0.0:2379" \
         --advertise-client-urls "http://${ip}:2379" \
         --listen-peer-urls "http://0.0.0.0:2380" \
         --initial-advertise-peer-urls "http://${ip}:2380" \
-        --initial-cluster "$ic" \
-        --initial-cluster-token "plg-etcd-bench" \
-        --initial-cluster-state new \
+        --initial-cluster "$ic" --initial-cluster-token "plg-etcd-bench" --initial-cluster-state new \
         --quota-backend-bytes 4294967296 \
-        --snapshot-count "$SNAPSHOT_EVERY" \
-        --log-level error >/dev/null
+        --heartbeat-interval "$hb" --election-timeout "$elec" \
+        --snapshot-count "$SNAPSHOT_EVERY" --log-level error >/dev/null
   done
-  for _ in $(seq 60); do
-    if docker run --rm --network "$NET_NAME" "$PLG_IMAGE" sh -c \
-      "pelagoctl --endpoint http://${IP_PREFIX}.10:2379 put /bench/ready ok >/dev/null 2>&1 \
-       && pelagoctl --endpoint http://${IP_PREFIX}.11:2379 status >/dev/null 2>&1 \
-       && pelagoctl --endpoint http://${IP_PREFIX}.12:2379 status >/dev/null 2>&1"; then
-      return 0
-    fi
-    sleep 0.25
-  done
-  echo "ERROR: etcd cluster failed to become ready" >&2
-  docker logs plg-n0 >&2 || true
-  exit 1
+  etcd_wait_ready 3
 }
 
-ENDPOINTS="${IP_PREFIX}.10:2379,${IP_PREFIX}.11:2379,${IP_PREFIX}.12:2379"
+start_sys() {
+  case "$1" in
+    pelago) start_pelago ;;
+    etcd) start_etcd 100 1000 ;;
+    etcd-tuned) start_etcd 10 100 ;;
+    *) echo "unknown system: $1" >&2; exit 2 ;;
+  esac
+}
+
 RESULTS_FILE="$OUT_DIR/results.jsonl"
 : > "$RESULTS_FILE"
 
-run_loadgen() {
-  docker run --rm \
-    --name plg-gen \
-    --network "$NET_NAME" \
-    --cpuset-cpus "$GEN_CPUS" \
-    "$PLG_IMAGE" \
+run_point() {
+  local sys="$1" rep="$2" dur_s="$3" eps="$4" fault_s="$5" inject_kind="${6:-}"
+  start_sys "$sys"
+  local leader_idx=0
+  if [[ "$sys" != "pelago" ]]; then
+    leader_idx="$(etcd_leader_idx 3)"
+  fi
+
+  local targets="$eps"
+  if [[ -n "$inject_kind" ]]; then
+    ensure_sidecar "$leader_idx"
+    # Clients talk only to the two healthy followers to isolate cluster failover latency.
+    local eps_list=() j
+    for j in 0 1 2; do
+      [[ "$j" != "$leader_idx" ]] && eps_list+=("$(replica_ip "$j"):2379")
+    done
+    targets="$(IFS=,; echo "${eps_list[*]}")"
+  fi
+
+  local t0_ms
+  t0_ms=$(($(date +%s%3N) + 3000))
+  local probe_start_ms=$((t0_ms + WARMUP_S * 1000))
+  local probe_file="$OUT_DIR/disk-${sys}-r${rep}.txt"
+  probe_disk_window "$DATA_DIR" "$PROBE_CPUS" "$probe_start_ms" "$dur_s" "$probe_file" &
+  local probe_pid=$!
+
+  shift 6
+  local extra_fault_flag=()
+  [[ -n "$fault_s" ]] && extra_fault_flag=(--fault-at "${fault_s}s")
+
+  local line_file="$OUT_DIR/last-${sys}-r${rep}.json"
+  docker run --rm --name plg-gen --network "$NET_NAME" --cpuset-cpus "$GEN_CPUS" "$PLG_IMAGE" \
     plg-bench \
-      --endpoints "$ENDPOINTS" \
-      --conns "$CONNS" \
-      --val-size "$VAL_SIZE" \
-      --key-space "$KEY_SPACE" \
-      --warmup "$WARMUP" \
-      --duration "$DURATION" \
-      "$@" | tee -a "$RESULTS_FILE"
+      --system "$sys" --repeat "$rep" --endpoints "$targets" \
+      --conns "$CONNS" --val-size "$VAL_SIZE" --key-space "$KEY_SPACE" \
+      --warmup "${WARMUP_S}s" --duration "${dur_s}s" --start-at-ms "$t0_ms" \
+      "${extra_fault_flag[@]}" "$@" > "$line_file" &
+  local gen_pid=$!
+
+  if [[ -n "$inject_kind" ]]; then
+    sleep_until_ms $((probe_start_ms + fault_s * 1000))
+    case "$inject_kind" in
+      crash) docker kill "plg-n$leader_idx" >/dev/null ;;
+      partition) start_sidecar "$leader_idx" "iptables -A INPUT -s ${IP_PREFIX}.0/24 -j DROP && iptables -A OUTPUT -d ${IP_PREFIX}.0/24 -j DROP" ;;
+      far-leader) start_sidecar "$leader_idx" "tc qdisc add dev eth0 root netem delay ${FAR_MS}ms" ;;
+    esac
+    sleep_until_ms $((probe_start_ms + HEAL_S * 1000))
+    case "$inject_kind" in
+      partition) start_sidecar "$leader_idx" "iptables -F" || true ;;
+      far-leader) start_sidecar "$leader_idx" "tc qdisc del dev eth0 root" || true ;;
+    esac
+  fi
+
+  wait "$gen_pid"
+  wait "$probe_pid" || true
+
+  local line disk_json
+  line="$(cat "$line_file")"
+  disk_json="$(disk_probe_summary "$probe_file")"
+  python3 -c 'import json,sys; a=json.loads(sys.argv[1]); b=json.loads(sys.argv[2]); a.update(b); print(json.dumps(a))' "$line" "$disk_json" | tee -a "$RESULTS_FILE"
 }
 
-describe_host
+has_scenario() {
+  local want="$1" s
+  for s in "${SCENARIOS[@]}"; do [[ "$s" == "$want" ]] && return 0; done
+  return 1
+}
 
-for sys in "${SYSTEMS[@]}"; do
-  echo ""
-  echo "==================== SYSTEM: $sys ===================="
-
-  # 1. Steady closed-loop: put, range, txn-put (fresh cluster for each scenario to avoid state carryover)
-  for op in put range txn-put; do
-    echo "--> [$sys] steady $op (conns=$CONNS clients=$CLIENTS)"
-    if [[ "$sys" == "pelago" ]]; then start_pelago; else start_etcd; fi
-    run_loadgen --system "$sys" --scenario "steady-$op" --mode steady --op "$op" --clients "$CLIENTS"
-  done
-
-  # 2. Open-loop mixed (80% linearizable range / 20% put)
-  for r in "${MIXED_RATES[@]}"; do
-    echo "--> [$sys] open mixed 80/20 @ ${r} ops/s"
-    if [[ "$sys" == "pelago" ]]; then start_pelago; else start_etcd; fi
-    run_loadgen --system "$sys" --scenario "mixed-80r20w" --mode open --op mixed --read-ratio 0.8 --rate "$r"
-  done
-
-  # 3. Open-loop put load curve
-  for r in "${LOAD_RATES[@]}"; do
-    echo "--> [$sys] open put @ ${r} ops/s"
-    if [[ "$sys" == "pelago" ]]; then start_pelago; else start_etcd; fi
-    run_loadgen --system "$sys" --scenario "load-put" --mode open --op put --rate "$r"
-  done
-
-  stop_cluster
+non_fault_systems=()
+for s in "${SYSTEMS[@]}"; do
+  [[ "$s" == "etcd-tuned" ]] && continue
+  non_fault_systems+=("$s")
 done
 
-echo ""
-echo "==> Rendering summary to $OUT_DIR/summary.md"
+eps_all="${IP_PREFIX}.10:2379,${IP_PREFIX}.11:2379,${IP_PREFIX}.12:2379"
+
+for rep in $(seq 1 "$REPEATS"); do
+  if has_scenario steady; then
+    for op in put range txn-put; do
+      for sys in "${non_fault_systems[@]}"; do
+        echo "--> [rep $rep/$REPEATS][$sys] steady $op"
+        run_point "$sys" "$rep" "$DURATION_S" "$eps_all" "" "" --scenario "steady-$op" --mode steady --op "$op" --clients "$CLIENTS"
+      done
+    done
+  fi
+
+  if has_scenario mixed; then
+    for r in "${MIXED_RATES[@]}"; do
+      for sys in "${non_fault_systems[@]}"; do
+        echo "--> [rep $rep/$REPEATS][$sys] mixed 80r/20w @ ${r}/s"
+        run_point "$sys" "$rep" "$DURATION_S" "$eps_all" "" "" --scenario "mixed-80r20w" --mode open --op mixed --read-ratio 0.8 --rate "$r"
+      done
+    done
+  fi
+
+  if has_scenario load; then
+    for r in "${LOAD_RATES[@]}"; do
+      for sys in "${non_fault_systems[@]}"; do
+        echo "--> [rep $rep/$REPEATS][$sys] load put @ ${r}/s"
+        run_point "$sys" "$rep" "$DURATION_S" "$eps_all" "" "" --scenario "load-put" --mode open --op put --rate "$r"
+      done
+    done
+  fi
+
+  if has_scenario faults; then
+    for fcase in crash partition far-leader; do
+      for sys in "${SYSTEMS[@]}"; do
+        echo "--> [rep $rep/$REPEATS][$sys] fault $fcase @ ${FAULT_RATE}/s"
+        run_point "$sys" "$rep" "$FAULT_DURATION_S" "$eps_all" "$FAULT_S" "$fcase" \
+          --scenario "fault-$fcase" --mode open --op put --rate "$FAULT_RATE" --req-timeout 8s
+      done
+    done
+  fi
+done
+
 "$HERE/summarize.sh" "$OUT_DIR" | tee "$OUT_DIR/summary.md"
-echo "Done. Raw outputs: $OUT_DIR"
+echo ""
+echo "Results saved to $OUT_DIR"

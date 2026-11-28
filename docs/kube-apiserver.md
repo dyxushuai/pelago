@@ -1,11 +1,15 @@
-# Kubernetes `kube-apiserver` Validation
+# Kubernetes & Ecosystem Validation
 
-`pelago` is validated directly against an unmodified upstream **Kubernetes `v1.32.2` `kube-apiserver`** binary (`registry.k8s.io/kube-apiserver:v1.32.2`) backed by a live **3-node mTLS `pelagod` cluster** (client mTLS + peer mTLS + HTTP `/health`, `/livez`, `/readyz`).
+`pelago` is validated directly against unmodified upstream public ecosystem binaries:
+
+1. **Kubernetes `v1.32.2` `kube-apiserver`** (`registry.k8s.io/kube-apiserver:v1.32.2`) backed by a live **3-node mTLS `pelagod` cluster** (`./scripts/check-kube-apiserver.sh`).
+2. **CoreDNS `v1.12.0` `etcd` plugin** (`coredns/coredns:1.12.0`) backed by a live **3-node `pelagod` cluster** (`./scripts/check-coredns.sh`), verifying `A` / `SRV` / `TXT` SkyDNS lookups, live key deletion propagation, and continued resolution across a `SIGKILL` node failure.
 
 ## Reproducing
 
 ```sh
 ./scripts/check-kube-apiserver.sh
+./scripts/check-coredns.sh
 ```
 
 The harness (`tests/kube-apiserver/kube_apiserver_test.go`) generates a fresh ECDSA CA, mTLS certificates for `pelagod` (server + peer + client), API server TLS/client certificates, and an RSA ServiceAccount signing keypair, launches 3 `pelagod` nodes with mTLS enabled on both client gRPC and peer TCP links, boots `registry.k8s.io/kube-apiserver:v1.32.2` against all 3 `https://` endpoints, and runs real Kubernetes API operations over HTTPS.
@@ -30,5 +34,5 @@ The harness (`tests/kube-apiserver/kube_apiserver_test.go`) generates a fresh EC
 - **etcd `Auth` service**: Not implemented; production Kubernetes deployments rely on mTLS client certificates for etcd authentication, which is supported.
 - **`Maintenance.MoveLeader`**: Not implemented (QuePaxa has leaderless / adaptive-leader consensus without Raft leader transfer).
 - **Watch `fragment` splitting**: Large single-revision watch responses are sent unfragmented (up to `MAX_ENCODING_MSG_BYTES = 64 MiB`).
-- **Snapshot format**: `Maintenance.Snapshot` streams `pelago`'s native CRC32-verified `PLGSNAP` v2 binary format rather than etcd's `bbolt` database file; `etcdutl snapshot restore` cannot inspect `PLGSNAP` files directly, and a dedicated `pelagoctl snapshot restore` offline bootstrap command is still planned.
+- **Snapshot format**: `Maintenance.Snapshot` streams `pelago`'s native CRC32-verified `PLGSNAP` v2 binary format rather than etcd's `bbolt` database file; `etcdutl snapshot restore` cannot inspect `PLGSNAP` files directly, and offline cluster seeding uses `pelagoctl snapshot-restore <file> --data-dir <dir> [--force]`.
 - **Full upstream `k8s.io/apiserver/pkg/storage/etcd3` Go test suite**: Not yet wired into CI (the real `kube-apiserver` binary exercises `etcd3` storage end-to-end, while running the full upstream Go unit test package remains a follow-up).

@@ -35,6 +35,7 @@ use crate::runtime::{ReplicaRuntime, RuntimeConfig};
 pub use crate::tls::PeerTlsConfig;
 use crate::tls::PeerTlsState;
 use crate::transport::PeerMesh;
+pub use crate::wal::restore_bootstrap_snapshot;
 use crate::wal::{SnapshotStore, Wal};
 
 /// Configuration for starting one [`ClusterNode`].
@@ -58,6 +59,22 @@ pub struct NodeConfig {
     pub progress_notify_interval: Duration,
     /// Optional TLS / mTLS configuration for peer TCP links (plaintext when `None`).
     pub peer_tls: Option<PeerTlsConfig>,
+    /// Optional preferred leader order (every member ID once).
+    pub leader_order: Option<Vec<u32>>,
+    /// Optional `quepaxa::Config::retransmit_interval` in milliseconds.
+    pub retransmit_ms: Option<u64>,
+    /// Optional `quepaxa::Config::hedge_min` in milliseconds.
+    pub hedge_min_ms: Option<u64>,
+    /// Optional `quepaxa::Config::hedge_max` in milliseconds.
+    pub hedge_max_ms: Option<u64>,
+    /// Optional `quepaxa::Config::max_in_flight_slots`.
+    pub max_in_flight_slots: Option<u32>,
+    /// Optional `quepaxa::Config::tune_in_flight_slots`.
+    pub tune_in_flight_slots: Option<bool>,
+    /// Optional `quepaxa::Config::placement`.
+    pub placement: Option<bool>,
+    /// Optional `(sustain_ms, hold_ms)` for `quepaxa::Config::placement_sustain`/`placement_hold`.
+    pub placement_periods_ms: Option<(u64, u64)>,
 }
 
 impl NodeConfig {
@@ -80,6 +97,14 @@ impl NodeConfig {
             snapshot_every: 2_000,
             progress_notify_interval: Duration::from_secs(10),
             peer_tls: None,
+            leader_order: None,
+            retransmit_ms: None,
+            hedge_min_ms: None,
+            hedge_max_ms: None,
+            max_in_flight_slots: None,
+            tune_in_flight_slots: None,
+            placement: None,
+            placement_periods_ms: None,
         }
     }
 }
@@ -201,7 +226,33 @@ impl ClusterNode {
         }
         members.sort_unstable();
 
-        let qcfg = QuepaxaConfig::new(cfg.cluster_id, NodeId(cfg.id), members, seed);
+        const MILLI_NS: u64 = 1_000_000;
+        let mut qcfg = QuepaxaConfig::new(cfg.cluster_id, NodeId(cfg.id), members, seed);
+        if let Some(order) = cfg.leader_order {
+            qcfg.leader_order = order.into_iter().map(NodeId).collect();
+        }
+        if let Some(ms) = cfg.retransmit_ms {
+            qcfg.retransmit_interval = ms.saturating_mul(MILLI_NS);
+        }
+        if let Some(ms) = cfg.hedge_min_ms {
+            qcfg.hedge_min = ms.saturating_mul(MILLI_NS);
+        }
+        if let Some(ms) = cfg.hedge_max_ms {
+            qcfg.hedge_max = ms.saturating_mul(MILLI_NS);
+        }
+        if let Some(slots) = cfg.max_in_flight_slots {
+            qcfg.max_in_flight_slots = slots;
+        }
+        if let Some(tune) = cfg.tune_in_flight_slots {
+            qcfg.tune_in_flight_slots = tune;
+        }
+        if let Some(placement) = cfg.placement {
+            qcfg.placement = placement;
+        }
+        if let Some((sustain_ms, hold_ms)) = cfg.placement_periods_ms {
+            qcfg.placement_sustain = sustain_ms.saturating_mul(MILLI_NS);
+            qcfg.placement_hold = hold_ms.saturating_mul(MILLI_NS);
+        }
         let replica = Replica::new(qcfg, records, Timestamp(0))
             .map_err(|e| NodeError::Consensus(e.to_string()))?;
 

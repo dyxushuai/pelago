@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use pelago_client::{ClientTlsOptions, PelagoClient};
 use pelago_mvcc::{RangeReq, decode_snapshot};
-use pelago_node::{ClusterNode, FaultController, NodeConfig, PeerTlsConfig, wire_member_id};
+use pelago_node::{
+    ClusterNode, FaultController, NodeConfig, NodeError, PeerTlsConfig, wire_member_id,
+};
 use pelago_proto::etcdserverpb::{
     AlarmRequest, AlarmType, SnapshotRequest, WatchCreateRequest, WatchRequest, alarm_request,
     watch_request,
@@ -115,66 +117,85 @@ async fn start_cluster(
     max_live_watch_queue: usize,
 ) -> (Vec<MiniNode>, Vec<TempDir>) {
     let cluster_id = [0xA5; 16];
-    let mut peer_addrs = HashMap::new();
-    let mut dirs = Vec::new();
-    for id in 0..size {
-        peer_addrs.insert(id, pick_free_port());
-        dirs.push(tempfile::tempdir().unwrap());
-    }
-
-    let mut nodes = Vec::new();
-    for id in 0..size {
-        let grpc_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client_addr = grpc_ln.local_addr().unwrap();
-        let health_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let health_addr = health_ln.local_addr().unwrap();
-
-        let mut cfg = NodeConfig::new(
-            cluster_id,
-            id,
-            peer_addrs[&id],
-            peer_addrs.clone(),
-            dirs[id as usize].path().to_path_buf(),
-        );
-        cfg.snapshot_every = snapshot_every;
-        cfg.peer_tls = peer_tls.clone();
-
-        let node = ClusterNode::start(cfg, tokio::runtime::Handle::current()).unwrap();
-        let mut server =
-            PelagoServer::new(node.handle()).with_max_live_watch_queue(max_live_watch_queue);
-        if let Some(tls) = client_tls.clone() {
-            server = server.with_tls(tls);
+    for attempt in 0..5 {
+        let mut peer_addrs = HashMap::new();
+        let mut dirs = Vec::new();
+        for id in 0..size {
+            peer_addrs.insert(id, pick_free_port());
+            dirs.push(tempfile::tempdir().unwrap());
         }
-        let (sd_tx, sd_rx) = oneshot::channel();
-        let grpc_task = tokio::spawn(async move {
-            let _ = server
-                .serve_incoming(grpc_ln, async move {
-                    let _ = sd_rx.await;
+
+        let mut nodes = Vec::new();
+        let mut retry_addr = false;
+        for id in 0..size {
+            let grpc_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client_addr = grpc_ln.local_addr().unwrap();
+            let health_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let health_addr = health_ln.local_addr().unwrap();
+
+            let mut cfg = NodeConfig::new(
+                cluster_id,
+                id,
+                peer_addrs[&id],
+                peer_addrs.clone(),
+                dirs[id as usize].path().to_path_buf(),
+            );
+            cfg.snapshot_every = snapshot_every;
+            cfg.peer_tls = peer_tls.clone();
+
+            let node = match ClusterNode::start(cfg, tokio::runtime::Handle::current()) {
+                Ok(n) => n,
+                Err(NodeError::Storage(msg))
+                    if msg.contains("Address already in use") && attempt < 4 =>
+                {
+                    retry_addr = true;
+                    break;
+                }
+                Err(e) => panic!("start cluster node {id}: {e}"),
+            };
+            let mut server =
+                PelagoServer::new(node.handle()).with_max_live_watch_queue(max_live_watch_queue);
+            if let Some(tls) = client_tls.clone() {
+                server = server.with_tls(tls);
+            }
+            let (sd_tx, sd_rx) = oneshot::channel();
+            let grpc_task = tokio::spawn(async move {
+                let _ = server
+                    .serve_incoming(grpc_ln, async move {
+                        let _ = sd_rx.await;
+                    })
+                    .await;
+            });
+
+            let (health_sd_tx, health_sd_rx) = oneshot::channel();
+            let h_handle = node.handle();
+            let health_task = tokio::spawn(async move {
+                let _ = serve_health_incoming(health_ln, h_handle, async move {
+                    let _ = health_sd_rx.await;
                 })
                 .await;
-        });
+            });
 
-        let (health_sd_tx, health_sd_rx) = oneshot::channel();
-        let h_handle = node.handle();
-        let health_task = tokio::spawn(async move {
-            let _ = serve_health_incoming(health_ln, h_handle, async move {
-                let _ = health_sd_rx.await;
-            })
-            .await;
-        });
-
-        nodes.push(MiniNode {
-            node,
-            client_addr,
-            health_addr,
-            sd_tx,
-            health_sd_tx,
-            grpc_task,
-            health_task,
-        });
+            nodes.push(MiniNode {
+                node,
+                client_addr,
+                health_addr,
+                sd_tx,
+                health_sd_tx,
+                grpc_task,
+                health_task,
+            });
+        }
+        if retry_addr {
+            for n in nodes {
+                n.stop().await;
+            }
+            continue;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        return (nodes, dirs);
     }
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    (nodes, dirs)
+    unreachable!("exhausted start_cluster retries")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -389,9 +410,9 @@ async fn slow_consumer_watch_stream_returns_unavailable_never_zero_compact_cance
     assert!(created.created);
 
     // Do NOT read from `stream` while writing enough payload bytes to saturate the HTTP/2
-    // stream window (~1 MiB) + server watch queue so WatchHub triggers slow-consumer eviction.
-    let payload = vec![b'x'; 16_384];
-    for i in 0..200 {
+    // stream window (8 MiB) + server watch queue so WatchHub triggers slow-consumer eviction.
+    let payload = vec![b'x'; 65_536];
+    for i in 0..220 {
         c0.put(format!("/slow/{i:04}"), payload.clone(), 0).await.unwrap();
     }
 

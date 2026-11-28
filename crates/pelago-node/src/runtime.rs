@@ -20,7 +20,7 @@ use crate::fault::FaultState;
 use crate::lease_schedule::LeaseSchedule;
 use crate::transport::{PeerFrame, PeerLink};
 use crate::wal::{SnapshotStore, Wal, decode_node_snapshot};
-use crate::{MemberInfo, NodeError, StatusInfo};
+use crate::{NodeError, StatusInfo};
 
 pub(crate) struct RuntimeConfig {
     pub(crate) cluster_id: [u8; 16],
@@ -80,7 +80,12 @@ impl ReplicaRuntime {
                 let core = snap.core;
                 (snap.store, through + 1, Some((through, raw)), Some((through, core)))
             }
-            None => (Store::new(), 0, None, None),
+            None => {
+                let store = crate::wal::load_bootstrap_store(wal.dir())
+                    .map_err(NodeError::Storage)?
+                    .unwrap_or_else(Store::new);
+                (store, 0, None, None)
+            }
         };
 
         let mut lease_schedule = LeaseSchedule::default();
@@ -174,6 +179,12 @@ impl ReplicaRuntime {
                                     Err(_) => break,
                                 }
                             }
+                            for _ in 0..256 {
+                                match peer_rx.try_recv() {
+                                    Ok(frame) => self.handle_event(Ev::Peer(frame)),
+                                    Err(_) => break,
+                                }
+                            }
                         }
                     }
                 }
@@ -182,7 +193,17 @@ impl ReplicaRuntime {
                         self.handle_event(Ev::Peer(frame));
                         for _ in 0..256 {
                             match peer_rx.try_recv() {
-                                Ok(more) => self.handle_event(Ev::Peer(more)),
+                                Ok(frame) => self.handle_event(Ev::Peer(frame)),
+                                Err(_) => break,
+                            }
+                        }
+                        for _ in 0..256 {
+                            match events_rx.try_recv() {
+                                Ok(Ev::Shutdown) => {
+                                    let _ = self.disk_tx.send(DiskJob::Stop);
+                                    return;
+                                }
+                                Ok(more) => self.handle_event(more),
                                 Err(_) => break,
                             }
                         }
@@ -452,29 +473,5 @@ impl ReplicaRuntime {
             }
             Ev::Shutdown => {}
         }
-    }
-
-    pub(crate) fn current_alarms(&self) -> Vec<(u64, u8)> {
-        let mut alarms = self.store.alarms();
-        if self.fenced {
-            let local = (wire_member_id(self.cfg.id), 2);
-            if !alarms.contains(&local) {
-                alarms.push(local);
-            }
-        }
-        alarms
-    }
-
-    pub(crate) fn build_member_list(&self) -> Vec<MemberInfo> {
-        self.replica
-            .members()
-            .into_iter()
-            .map(|m| MemberInfo {
-                id: wire_member_id(m.id.0),
-                name: format!("node-{}", m.id.0),
-                peer_urls: self.cfg.peer_urls.get(&m.id.0).cloned().into_iter().collect(),
-                client_urls: self.cfg.client_urls.get(&m.id.0).cloned().into_iter().collect(),
-            })
-            .collect()
     }
 }

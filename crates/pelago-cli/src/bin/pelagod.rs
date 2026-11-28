@@ -97,6 +97,63 @@ struct Args {
     /// Optional TLS server name override for outbound peer certificate verification.
     #[arg(long)]
     peer_server_name: Option<String>,
+
+    /// Preferred leader order as comma-separated numeric node IDs.
+    #[arg(long)]
+    leader_order: Option<String>,
+
+    /// Retransmit floor in milliseconds (`quepaxa::Config::retransmit_interval`).
+    #[arg(long)]
+    retransmit_ms: Option<u64>,
+
+    /// Minimum adaptive hedge delay in milliseconds (`quepaxa::Config::hedge_min`).
+    #[arg(long)]
+    hedge_min_ms: Option<u64>,
+
+    /// Maximum adaptive hedge delay in milliseconds (`quepaxa::Config::hedge_max`).
+    #[arg(long)]
+    hedge_max_ms: Option<u64>,
+
+    /// Maximum concurrent slots per replica (`quepaxa::Config::max_in_flight_slots`).
+    #[arg(long)]
+    max_in_flight_slots: Option<u32>,
+
+    /// Online `in_flight_slots` tuning (`on`/`off` or `true`/`false`).
+    #[arg(long, value_parser = parse_on_off)]
+    tune_in_flight_slots: Option<bool>,
+
+    /// Adaptive leader placement (`on`/`off` or `true`/`false`).
+    #[arg(long, value_parser = parse_on_off)]
+    placement: Option<bool>,
+
+    /// Placement sustain,hold periods in milliseconds (e.g. `30000,120000`).
+    #[arg(long)]
+    placement_periods: Option<String>,
+}
+
+fn parse_on_off(spec: &str) -> std::result::Result<bool, String> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" => Ok(true),
+        "off" | "false" | "0" => Ok(false),
+        other => Err(format!("invalid boolean '{other}'; expected on/off or true/false")),
+    }
+}
+
+fn parse_leader_order(spec: &str) -> Result<Vec<u32>> {
+    spec.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<u32>().with_context(|| format!("invalid leader-order id '{s}'")))
+        .collect()
+}
+
+fn parse_placement_periods(spec: &str) -> Result<(u64, u64)> {
+    let Some((s_ms, h_ms)) = spec.split_once(',') else {
+        bail!("invalid --placement-periods '{spec}'; expected sustain_ms,hold_ms");
+    };
+    let sustain = s_ms.trim().parse::<u64>().context("invalid sustain_ms")?;
+    let hold = h_ms.trim().parse::<u64>().context("invalid hold_ms")?;
+    Ok((sustain, hold))
 }
 
 fn parse_peers(
@@ -238,6 +295,15 @@ async fn main() -> Result<()> {
     cfg.progress_notify_interval = Duration::from_secs(args.progress_notify_secs.max(1));
     cfg.client_urls = client_urls;
     cfg.peer_tls = peer_tls;
+    cfg.leader_order = args.leader_order.as_deref().map(parse_leader_order).transpose()?;
+    cfg.retransmit_ms = args.retransmit_ms;
+    cfg.hedge_min_ms = args.hedge_min_ms;
+    cfg.hedge_max_ms = args.hedge_max_ms;
+    cfg.max_in_flight_slots = args.max_in_flight_slots;
+    cfg.tune_in_flight_slots = args.tune_in_flight_slots;
+    cfg.placement = args.placement;
+    cfg.placement_periods_ms =
+        args.placement_periods.as_deref().map(parse_placement_periods).transpose()?;
 
     let node = ClusterNode::start(cfg, tokio::runtime::Handle::current())
         .context("failed to start pelago consensus node")?;

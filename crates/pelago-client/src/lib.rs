@@ -124,6 +124,9 @@ impl PelagoClient {
     pub async fn connect(endpoint: impl Into<String>) -> Result<Self, ClientError> {
         let channel = Channel::from_shared(endpoint.into())
             .map_err(|e| ClientError::InvalidEndpoint(e.to_string()))?
+            .tcp_nodelay(true)
+            .initial_connection_window_size(64 * 1024 * 1024)
+            .initial_stream_window_size(8 * 1024 * 1024)
             .connect()
             .await?;
         Ok(Self::from_channel(channel))
@@ -140,6 +143,9 @@ impl PelagoClient {
     ) -> Result<Self, ClientError> {
         let channel = Channel::from_shared(endpoint.into())
             .map_err(|e| ClientError::InvalidEndpoint(e.to_string()))?
+            .tcp_nodelay(true)
+            .initial_connection_window_size(64 * 1024 * 1024)
+            .initial_stream_window_size(8 * 1024 * 1024)
             .tls_config(tls.to_tonic_config())?
             .connect()
             .await?;
