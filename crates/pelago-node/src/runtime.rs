@@ -13,7 +13,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, warn};
 
 use crate::disk_writer::{DiskJob, run_disk_writer};
-use crate::events::{Ev, ReadTask, cluster_id_u64, map_quepaxa_err};
+use crate::events::{Ev, ReadTask, map_quepaxa_err, wire_cluster_id, wire_member_id};
+use crate::fault::FaultState;
 use crate::lease_schedule::LeaseSchedule;
 use crate::transport::{PeerFrame, PeerLink};
 use crate::wal::{SnapshotStore, Wal, decode_node_snapshot};
@@ -40,6 +41,7 @@ pub(crate) struct ReplicaRuntime {
     pub(crate) applied: u64,
     pub(crate) last_snapshot: u64,
     pub(crate) snapshotting: bool,
+    pub(crate) fenced: bool,
     pending_peer_snap: Option<u64>,
     own_snapshot: Option<(u64, Bytes)>,
     pub(crate) pending_writes: HashMap<ProposalId, oneshot::Sender<Result<Applied, NodeError>>>,
@@ -56,6 +58,7 @@ impl ReplicaRuntime {
         snapshots: SnapshotStore,
         peers: HashMap<u32, PeerLink>,
         events_tx: mpsc::Sender<Ev>,
+        fault: FaultState,
     ) -> Result<(Self, thread::JoinHandle<()>), NodeError> {
         let start = Instant::now();
         let loaded_snap = match snapshots.load().map_err(|e| NodeError::Storage(e.to_string()))? {
@@ -84,7 +87,9 @@ impl ReplicaRuntime {
         let writer_events = events_tx;
         let writer_handle = thread::Builder::new()
             .name(format!("pelago-wal-{}", cfg.id))
-            .spawn(move || run_disk_writer(wal, snapshots, disk_rx, writer_peers, writer_events))
+            .spawn(move || {
+                run_disk_writer(wal, snapshots, disk_rx, writer_peers, writer_events, fault)
+            })
             .map_err(|e| NodeError::Storage(format!("spawn writer thread: {e}")))?;
 
         let mut rt = Self {
@@ -99,6 +104,7 @@ impl ReplicaRuntime {
             applied,
             last_snapshot: applied,
             snapshotting: false,
+            fenced: false,
             pending_peer_snap: None,
             own_snapshot,
             pending_writes: HashMap::new(),
@@ -200,6 +206,9 @@ impl ReplicaRuntime {
     }
 
     fn tick_timers(&mut self) {
+        if self.fenced {
+            return;
+        }
         if self.replica.next_deadline().is_some_and(|t| t <= self.now_ts()) {
             let now = self.now_ts();
             let _ = self.replica.handle_timeout(now);
@@ -293,7 +302,14 @@ impl ReplicaRuntime {
             }
             Ev::Persisted { id, ok } => {
                 let now = self.now_ts();
-                let input = if ok { Input::Persisted(id) } else { Input::StorageFailed(id) };
+                let input = if ok {
+                    Input::Persisted(id)
+                } else {
+                    self.fenced = true;
+                    self.watch_hub
+                        .cancel_all(self.store.revision(), "replica fenced after storage failure");
+                    Input::StorageFailed(id)
+                };
                 let _ = self.replica.handle(now, input);
                 self.drain_actions();
             }
@@ -324,7 +340,11 @@ impl ReplicaRuntime {
             }
             Ev::Read { req, serializable, reply } => {
                 if serializable {
-                    let _ = reply.send(self.store.range(&req).map_err(NodeError::Mvcc));
+                    if self.fenced {
+                        let _ = reply.send(Err(NodeError::Fenced));
+                    } else {
+                        let _ = reply.send(self.store.range(&req).map_err(NodeError::Mvcc));
+                    }
                 } else {
                     self.start_read_barrier(ReadTask::Range { req, reply });
                 }
@@ -335,54 +355,61 @@ impl ReplicaRuntime {
             Ev::LeaseList { reply } => {
                 self.start_read_barrier(ReadTask::LeaseList { reply });
             }
-            Ev::WatchCreate { spec, sink, reply } => {
-                let wid = self.watch_hub.create(&self.store, spec, sink);
-                let _ = reply.send(wid);
+            Ev::WatchCreate { stream_id, spec, sink, reply } => {
+                if self.fenced {
+                    WatchHub::reject_create(
+                        &sink,
+                        self.store.revision(),
+                        "replica fenced after storage failure",
+                    );
+                    let _ = reply.send(-1);
+                } else {
+                    let wid = self.watch_hub.create(&self.store, stream_id, spec, sink);
+                    let _ = reply.send(wid);
+                }
             }
-            Ev::WatchCancel { watch_id, reply } => {
-                let ok = self.watch_hub.cancel(watch_id, self.store.revision());
+            Ev::WatchCancel { stream_id, watch_id, reply } => {
+                let ok = self.watch_hub.cancel(stream_id, watch_id, self.store.revision());
                 let _ = reply.send(ok);
             }
-            Ev::WatchDrop { watch_ids } => {
-                self.watch_hub.drop_watchers(&watch_ids);
+            Ev::WatchDropStream { stream_id } => {
+                self.watch_hub.drop_stream(stream_id);
             }
-            Ev::WatchProgress { watch_ids } => {
-                self.watch_hub.send_progress(&watch_ids, self.store.revision());
+            Ev::WatchProgress { stream_id, sink } => {
+                if !self.fenced {
+                    self.watch_hub.send_stream_progress(stream_id, &sink, self.store.revision());
+                }
             }
             Ev::Status { reply } => {
                 let members = self.replica.members();
-                let leader_id = members.first().map_or(self.cfg.id, |m| m.id.0);
+                let leader_id = if self.fenced {
+                    0
+                } else {
+                    wire_member_id(members.first().map_or(self.cfg.id, |m| m.id.0))
+                };
                 let _ = reply.send(StatusInfo {
-                    cluster_id: cluster_id_u64(self.cfg.cluster_id),
-                    member_id: u64::from(self.cfg.id),
+                    cluster_id: wire_cluster_id(self.cfg.cluster_id),
+                    member_id: wire_member_id(self.cfg.id),
                     revision: self.store.revision(),
-                    leader_id: u64::from(leader_id),
+                    leader_id,
                     commit_index: self.replica.commit_index(),
                     applied_index: self.applied,
                     db_size_bytes: self.store.approx_size_bytes(),
+                    fenced: self.fenced,
                 });
             }
-            Ev::Members { reply } => {
-                let list = self
-                    .replica
-                    .members()
-                    .into_iter()
-                    .map(|m| MemberInfo {
-                        id: u64::from(m.id.0),
-                        name: format!("node-{}", m.id.0),
-                        peer_urls: self.cfg.peer_urls.get(&m.id.0).cloned().into_iter().collect(),
-                        client_urls: self
-                            .cfg
-                            .client_urls
-                            .get(&m.id.0)
-                            .cloned()
-                            .into_iter()
-                            .collect(),
-                    })
-                    .collect();
-                let _ = reply.send(list);
+            Ev::Members { linearizable, reply } => {
+                if linearizable {
+                    self.start_read_barrier(ReadTask::Members { reply });
+                } else {
+                    let _ = reply.send(Ok((self.store.revision(), self.build_member_list())));
+                }
             }
             Ev::TriggerSnapshot { reply } => {
+                if self.fenced {
+                    let _ = reply.send(Err(NodeError::Fenced));
+                    return;
+                }
                 if self.applied > 0
                     && self.applied == self.replica.emitted_index()
                     && !self.snapshotting
@@ -393,5 +420,18 @@ impl ReplicaRuntime {
             }
             Ev::Shutdown => {}
         }
+    }
+
+    pub(crate) fn build_member_list(&self) -> Vec<MemberInfo> {
+        self.replica
+            .members()
+            .into_iter()
+            .map(|m| MemberInfo {
+                id: wire_member_id(m.id.0),
+                name: format!("node-{}", m.id.0),
+                peer_urls: self.cfg.peer_urls.get(&m.id.0).cloned().into_iter().collect(),
+                client_urls: self.cfg.client_urls.get(&m.id.0).cloned().into_iter().collect(),
+            })
+            .collect()
     }
 }

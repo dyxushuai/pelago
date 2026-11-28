@@ -36,6 +36,10 @@ struct Args {
     #[arg(long, default_value = "")]
     peers: String,
 
+    /// Advertised client gRPC URLs as comma-separated `id=http://host:port` pairs.
+    #[arg(long, default_value = "")]
+    client_urls: String,
+
     /// Directory for WAL (`records.log`) and snapshots (`snapshot.bin`).
     #[arg(long, default_value = "./data")]
     data_dir: PathBuf,
@@ -76,6 +80,27 @@ fn parse_peers(
     Ok(map)
 }
 
+fn parse_client_urls(
+    spec: &str,
+    self_id: u32,
+    self_client: SocketAddr,
+) -> Result<HashMap<u32, String>> {
+    let mut map = HashMap::new();
+    for item in spec.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let Some((id_s, url_s)) = item.split_once('=') else {
+            bail!("invalid client-urls entry '{item}'; expected id=http://host:port");
+        };
+        let id: u32 = id_s.parse().with_context(|| format!("invalid client-urls id '{id_s}'"))?;
+        map.insert(id, url_s.trim().to_owned());
+    }
+    map.entry(self_id).or_insert_with(|| format!("http://{self_client}"));
+    Ok(map)
+}
+
 fn derive_cluster_id(name: &str) -> [u8; 16] {
     // Stable FNV-1a 128-bit hash of the cluster name.
     let mut h: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
@@ -90,12 +115,13 @@ fn derive_cluster_id(name: &str) -> [u8; 16] {
 async fn main() -> Result<()> {
     let args = Args::parse();
     let peers = parse_peers(&args.peers, args.id, args.listen_peer)?;
+    let client_urls = parse_client_urls(&args.client_urls, args.id, args.listen_client)?;
     let cluster_id = derive_cluster_id(&args.cluster);
 
     let mut cfg = NodeConfig::new(cluster_id, args.id, args.listen_peer, peers, args.data_dir);
     cfg.snapshot_every = args.snapshot_every;
     cfg.progress_notify_interval = Duration::from_secs(args.progress_notify_secs.max(1));
-    cfg.client_urls.insert(args.id, format!("http://{}", args.listen_client));
+    cfg.client_urls = client_urls;
 
     let node = ClusterNode::start(cfg, tokio::runtime::Handle::current())
         .context("failed to start pelago consensus node")?;

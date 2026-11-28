@@ -26,6 +26,9 @@ use crate::kv::KvService;
 use crate::lease::LeaseService;
 use crate::watch::WatchService;
 
+const MAX_DECODING_MSG_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ENCODING_MSG_BYTES: usize = 64 * 1024 * 1024;
+
 /// etcd v3 gRPC server wrapping a [`NodeHandle`].
 #[derive(Clone, Debug)]
 pub struct PelagoServer {
@@ -85,10 +88,30 @@ impl PelagoServer {
 
     fn router(&self, shutdown: tokio_watch::Receiver<bool>) -> tonic::transport::server::Router {
         Server::builder()
-            .add_service(KvServer::new(KvService::new(self.node.clone())))
-            .add_service(WatchServer::new(WatchService::new(self.node.clone(), shutdown.clone())))
-            .add_service(LeaseServer::new(LeaseService::new(self.node.clone(), shutdown)))
-            .add_service(ClusterServer::new(ClusterService::new(self.node.clone())))
-            .add_service(MaintenanceServer::new(MaintenanceService::new(self.node.clone())))
+            .add_service(
+                KvServer::new(KvService::new(self.node.clone()))
+                    .max_decoding_message_size(MAX_DECODING_MSG_BYTES)
+                    .max_encoding_message_size(MAX_ENCODING_MSG_BYTES),
+            )
+            .add_service(
+                WatchServer::new(WatchService::new(self.node.clone(), shutdown.clone()))
+                    .max_decoding_message_size(MAX_DECODING_MSG_BYTES)
+                    .max_encoding_message_size(MAX_ENCODING_MSG_BYTES),
+            )
+            .add_service(
+                LeaseServer::new(LeaseService::new(self.node.clone(), shutdown))
+                    .max_decoding_message_size(MAX_DECODING_MSG_BYTES)
+                    .max_encoding_message_size(MAX_ENCODING_MSG_BYTES),
+            )
+            .add_service(
+                ClusterServer::new(ClusterService::new(self.node.clone()))
+                    .max_decoding_message_size(MAX_DECODING_MSG_BYTES)
+                    .max_encoding_message_size(MAX_ENCODING_MSG_BYTES),
+            )
+            .add_service(
+                MaintenanceServer::new(MaintenanceService::new(self.node.clone()))
+                    .max_decoding_message_size(MAX_DECODING_MSG_BYTES)
+                    .max_encoding_message_size(MAX_ENCODING_MSG_BYTES),
+            )
     }
 }

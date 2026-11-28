@@ -2,7 +2,10 @@
 
 use bytes::Bytes;
 use pelago_mvcc::{Command, CompactReq, DeleteRangeReq, EventKind, KeyRange, PutReq, Store};
-use pelago_watch::{WatchFilter, WatchHub, WatchMessage, WatchSpec, watch_channel};
+use pelago_watch::{StreamId, WatchFilter, WatchHub, WatchMessage, WatchSpec, watch_channel};
+
+const S1: StreamId = StreamId(1);
+const S2: StreamId = StreamId(2);
 
 fn put_cmd(k: &'static [u8], v: &'static [u8]) -> Command {
     Command::Put(PutReq {
@@ -24,6 +27,7 @@ fn historical_catchup_joins_live_stream_without_gaps_or_duplicates() {
     let (sink, mut rx) = watch_channel(16);
     let wid = hub.create(
         &store,
+        S1,
         WatchSpec {
             watch_id: None,
             range: KeyRange::prefix(b"/k/".as_slice()),
@@ -81,6 +85,7 @@ fn compacted_start_revision_cancels_immediately_with_compact_rev() {
     let (sink, mut rx) = watch_channel(8);
     let wid = hub.create(
         &store,
+        S1,
         WatchSpec {
             watch_id: Some(7),
             range: KeyRange::single(b"a".as_slice()),
@@ -108,6 +113,7 @@ fn filters_suppress_puts_or_deletes() {
     let (sink, mut rx) = watch_channel(8);
     let wid = hub.create(
         &store,
+        S1,
         WatchSpec {
             watch_id: None,
             range: KeyRange::all(),
@@ -145,6 +151,7 @@ fn slow_consumer_receives_explicit_canceled_notification() {
     let (sink, mut rx) = watch_channel(2);
     let wid = hub.create(
         &store,
+        S1,
         WatchSpec {
             watch_id: None,
             range: KeyRange::all(),
@@ -188,6 +195,7 @@ fn snapshot_reconciles_uncompacted_replay_and_compacted_cancel() {
     let (sink_a, mut rx_a) = watch_channel(8);
     let wid_a = hub.create(
         &lagging_store,
+        S1,
         WatchSpec {
             watch_id: None,
             range: KeyRange::prefix(b"/a/".as_slice()),
@@ -239,6 +247,7 @@ fn empty_key_and_duplicate_watch_id_are_rejected() {
     let (sink1, mut rx1) = watch_channel(8);
     let bad_empty = hub.create(
         &store,
+        S1,
         WatchSpec {
             watch_id: None,
             range: KeyRange::single(Bytes::new()),
@@ -255,6 +264,7 @@ fn empty_key_and_duplicate_watch_id_are_rejected() {
     let (sink2, _rx2) = watch_channel(8);
     let ok_id = hub.create(
         &store,
+        S1,
         WatchSpec {
             watch_id: Some(42),
             range: KeyRange::single(b"k".as_slice()),
@@ -267,9 +277,11 @@ fn empty_key_and_duplicate_watch_id_are_rejected() {
     );
     assert_eq!(ok_id, 42);
 
+    // Duplicate watch_id on the SAME stream is rejected.
     let (sink3, mut rx3) = watch_channel(8);
     let dup = hub.create(
         &store,
+        S1,
         WatchSpec {
             watch_id: Some(42),
             range: KeyRange::single(b"k2".as_slice()),
@@ -282,4 +294,87 @@ fn empty_key_and_duplicate_watch_id_are_rejected() {
     );
     assert_eq!(dup, -1);
     assert!(matches!(rx3.try_recv().unwrap(), WatchMessage::Rejected { .. }));
+
+    // Same explicit watch_id (42) on a DIFFERENT stream succeeds independently.
+    let (sink4, mut rx4) = watch_channel(8);
+    let other_stream_id = hub.create(
+        &store,
+        S2,
+        WatchSpec {
+            watch_id: Some(42),
+            range: KeyRange::single(b"k2".as_slice()),
+            start_revision: 0,
+            prev_kv: false,
+            progress_notify: false,
+            filters: Vec::new(),
+        },
+        sink4,
+    );
+    assert_eq!(other_stream_id, 42);
+    assert_eq!(rx4.try_recv().unwrap(), WatchMessage::Created { watch_id: 42, revision: 1 });
+    assert_eq!(hub.len(), 2);
+
+    // Canceling watch 42 on S2 leaves S1's watch 42 untouched.
+    assert!(hub.cancel(S2, 42, 1));
+    assert_eq!(hub.len(), 1);
+    assert!(matches!(rx4.try_recv().unwrap(), WatchMessage::Canceled { watch_id: 42, .. }));
+}
+
+#[test]
+fn per_stream_zero_indexed_auto_ids_and_cancel_all() {
+    let store = Store::new();
+    let mut hub = WatchHub::new();
+
+    let (s1_sink, mut s1_rx) = watch_channel(8);
+    let (s2_sink, mut s2_rx) = watch_channel(8);
+
+    let a0 = hub.create(
+        &store,
+        S1,
+        WatchSpec {
+            watch_id: None,
+            range: KeyRange::single(b"a".as_slice()),
+            start_revision: 0,
+            prev_kv: false,
+            progress_notify: false,
+            filters: Vec::new(),
+        },
+        s1_sink.clone(),
+    );
+    let a1 = hub.create(
+        &store,
+        S1,
+        WatchSpec {
+            watch_id: None,
+            range: KeyRange::single(b"b".as_slice()),
+            start_revision: 0,
+            prev_kv: false,
+            progress_notify: false,
+            filters: Vec::new(),
+        },
+        s1_sink,
+    );
+    let b0 = hub.create(
+        &store,
+        S2,
+        WatchSpec {
+            watch_id: None,
+            range: KeyRange::single(b"a".as_slice()),
+            start_revision: 0,
+            prev_kv: false,
+            progress_notify: false,
+            filters: Vec::new(),
+        },
+        s2_sink,
+    );
+    assert_eq!((a0, a1, b0), (0, 1, 0));
+    let _ = s1_rx.try_recv().unwrap();
+    let _ = s1_rx.try_recv().unwrap();
+    let _ = s2_rx.try_recv().unwrap();
+
+    hub.cancel_all(store.revision(), "replica fenced");
+    assert!(hub.is_empty());
+    assert!(matches!(s1_rx.try_recv().unwrap(), WatchMessage::Canceled { .. }));
+    assert!(matches!(s1_rx.try_recv().unwrap(), WatchMessage::Canceled { .. }));
+    assert!(matches!(s2_rx.try_recv().unwrap(), WatchMessage::Canceled { .. }));
 }

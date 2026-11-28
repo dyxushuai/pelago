@@ -4,6 +4,7 @@
 mod apply;
 mod disk_writer;
 mod events;
+mod fault;
 mod lease_schedule;
 mod runtime;
 mod transport;
@@ -16,12 +17,16 @@ use std::thread;
 use std::time::Duration;
 
 use pelago_mvcc::{Applied, Command, Error as MvccError, LeaseInfo, RangeReq, RangeResp};
-use pelago_watch::{WatchSink, WatchSpec};
+use pelago_watch::{StreamId, WatchSink, WatchSpec};
 use quepaxa::{Config as QuepaxaConfig, NodeId, Replica, Timestamp};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::events::{Ev, cluster_id_u64};
+use crate::events::Ev;
+pub use crate::events::{wire_cluster_id, wire_member_id};
+#[cfg(feature = "test-util")]
+pub use crate::fault::FaultController;
+use crate::fault::FaultState;
 use crate::runtime::{ReplicaRuntime, RuntimeConfig};
 use crate::transport::PeerMesh;
 use crate::wal::{SnapshotStore, Wal};
@@ -79,7 +84,7 @@ pub struct StatusInfo {
     pub member_id: u64,
     /// Current MVCC revision.
     pub revision: i64,
-    /// Current preferred leader ID according to `quepaxa`.
+    /// Current preferred leader ID according to `quepaxa` (`0` when fenced).
     pub leader_id: u64,
     /// Consensus commit index (slot count).
     pub commit_index: u64,
@@ -87,6 +92,8 @@ pub struct StatusInfo {
     pub applied_index: u64,
     /// Approximate MVCC storage bytes in use.
     pub db_size_bytes: i64,
+    /// Whether this replica fenced itself after a storage failure.
+    pub fenced: bool,
 }
 
 /// Member descriptor returned by `Cluster.MemberList`.
@@ -214,42 +221,51 @@ impl NodeHandle {
         rx.await.map_err(|_| NodeError::Stopped)?
     }
 
-    /// Registers a new watcher and returns its assigned `watch_id`.
+    /// Registers a new watcher within `stream_id`'s namespace and returns its assigned `watch_id`.
     ///
     /// # Errors
     ///
     /// Returns [`NodeError::Stopped`] if the node is shutting down.
-    pub async fn create_watch(&self, spec: WatchSpec, sink: WatchSink) -> Result<i64, NodeError> {
+    pub async fn create_watch(
+        &self,
+        stream_id: StreamId,
+        spec: WatchSpec,
+        sink: WatchSink,
+    ) -> Result<i64, NodeError> {
         let (reply, rx) = oneshot::channel();
         self.events_tx
-            .send(Ev::WatchCreate { spec, sink, reply })
+            .send(Ev::WatchCreate { stream_id, spec, sink, reply })
             .await
             .map_err(|_| NodeError::Stopped)?;
         rx.await.map_err(|_| NodeError::Stopped)
     }
 
-    /// Cancels a watcher by ID.
+    /// Cancels a watcher by `(stream_id, watch_id)`.
     ///
     /// # Errors
     ///
     /// Returns [`NodeError::Stopped`] if the node is shutting down.
-    pub async fn cancel_watch(&self, watch_id: i64) -> Result<bool, NodeError> {
+    pub async fn cancel_watch(
+        &self,
+        stream_id: StreamId,
+        watch_id: i64,
+    ) -> Result<bool, NodeError> {
         let (reply, rx) = oneshot::channel();
         self.events_tx
-            .send(Ev::WatchCancel { watch_id, reply })
+            .send(Ev::WatchCancel { stream_id, watch_id, reply })
             .await
             .map_err(|_| NodeError::Stopped)?;
         rx.await.map_err(|_| NodeError::Stopped)
     }
 
-    /// Cleans up watchers belonging to a closed gRPC stream.
-    pub async fn drop_watches(&self, watch_ids: Vec<i64>) {
-        let _ = self.events_tx.send(Ev::WatchDrop { watch_ids }).await;
+    /// Cleans up all watchers and namespace state belonging to a closed gRPC stream.
+    pub async fn drop_watch_stream(&self, stream_id: StreamId) {
+        let _ = self.events_tx.send(Ev::WatchDropStream { stream_id }).await;
     }
 
-    /// Requests immediate progress notifications for `watch_ids`.
-    pub async fn request_watch_progress(&self, watch_ids: Vec<i64>) {
-        let _ = self.events_tx.send(Ev::WatchProgress { watch_ids }).await;
+    /// Requests an immediate stream-wide progress notification for `stream_id`.
+    pub async fn request_watch_progress(&self, stream_id: StreamId, sink: WatchSink) {
+        let _ = self.events_tx.send(Ev::WatchProgress { stream_id, sink }).await;
     }
 
     /// Returns current node status.
@@ -263,15 +279,20 @@ impl NodeHandle {
         rx.await.map_err(|_| NodeError::Stopped)
     }
 
-    /// Lists current cluster members.
+    /// Lists current cluster members and the store revision when evaluated.
+    ///
+    /// When `linearizable` is `true`, routes through a `quepaxa` read barrier.
     ///
     /// # Errors
     ///
-    /// Returns [`NodeError::Stopped`] if the node is shutting down.
-    pub async fn members(&self) -> Result<Vec<MemberInfo>, NodeError> {
+    /// Returns [`NodeError`] if the read barrier fails, the node is fenced, or shutting down.
+    pub async fn members(&self, linearizable: bool) -> Result<(i64, Vec<MemberInfo>), NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.events_tx.send(Ev::Members { reply }).await.map_err(|_| NodeError::Stopped)?;
-        rx.await.map_err(|_| NodeError::Stopped)
+        self.events_tx
+            .send(Ev::Members { linearizable, reply })
+            .await
+            .map_err(|_| NodeError::Stopped)?;
+        rx.await.map_err(|_| NodeError::Stopped)?
     }
 
     /// Triggers an immediate snapshot + log compaction (used by `Maintenance.Defragment`).
@@ -290,6 +311,8 @@ impl NodeHandle {
 pub struct ClusterNode {
     handle: NodeHandle,
     peer_addr: SocketAddr,
+    #[allow(dead_code)]
+    fault: FaultState,
     shutdown_tx: watch::Sender<bool>,
     events_tx: mpsc::Sender<Ev>,
     loop_task: Option<tokio::task::JoinHandle<()>>,
@@ -333,6 +356,7 @@ impl ClusterNode {
         let (events_tx, events_rx) = mpsc::channel(4096);
         let (peer_tx, peer_rx) = mpsc::channel(4096);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let fault = FaultState::default();
 
         let mesh = PeerMesh::start(
             cfg.id,
@@ -340,6 +364,7 @@ impl ClusterNode {
             &cfg.peers,
             peer_tx,
             shutdown_rx.clone(),
+            fault.clone(),
             &tokio_rt,
         )
         .map_err(|e| NodeError::Storage(format!("bind peer {}: {e}", cfg.listen_peer)))?;
@@ -356,20 +381,28 @@ impl ClusterNode {
             progress_notify_interval: cfg.progress_notify_interval,
         };
 
-        let (runtime, writer_thread) =
-            ReplicaRuntime::new(rt_cfg, replica, wal, snapshots, mesh.links, events_tx.clone())?;
+        let (runtime, writer_thread) = ReplicaRuntime::new(
+            rt_cfg,
+            replica,
+            wal,
+            snapshots,
+            mesh.links,
+            events_tx.clone(),
+            fault.clone(),
+        )?;
 
         let loop_task = tokio_rt.spawn(runtime.run(events_rx, peer_rx, shutdown_rx));
 
         let handle = NodeHandle {
             events_tx: events_tx.clone(),
-            cluster_id: cluster_id_u64(cfg.cluster_id),
-            member_id: u64::from(cfg.id),
+            cluster_id: wire_cluster_id(cfg.cluster_id),
+            member_id: wire_member_id(cfg.id),
         };
 
         Ok(Self {
             handle,
             peer_addr: mesh.listen_addr,
+            fault,
             shutdown_tx,
             events_tx,
             loop_task: Some(loop_task),
@@ -381,6 +414,13 @@ impl ClusterNode {
     #[must_use]
     pub fn handle(&self) -> NodeHandle {
         self.handle.clone()
+    }
+
+    /// Returns the fault-injection controller for this running node (requires `test-util`).
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn fault_controller(&self) -> FaultController {
+        self.fault.clone()
     }
 
     /// Actual bound peer TCP address (useful when binding port `0` in tests).

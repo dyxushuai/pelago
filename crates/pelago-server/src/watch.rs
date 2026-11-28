@@ -1,5 +1,8 @@
 //! `etcdserverpb.Watch` bidirectional streaming gRPC service.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use bytes::Bytes;
 use pelago_mvcc::KeyRange;
 use pelago_node::NodeHandle;
@@ -7,8 +10,8 @@ use pelago_proto::etcdserverpb::watch_server::Watch;
 use pelago_proto::etcdserverpb::{
     WatchCreateRequest, WatchRequest, WatchResponse, watch_create_request, watch_request,
 };
-use pelago_watch::{WatchFilter, WatchMessage, WatchSpec, watch_channel};
-use tokio::sync::{mpsc, watch};
+use pelago_watch::{StreamId, WatchFilter, WatchMessage, WatchSpec, watch_channel};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
@@ -22,11 +25,12 @@ const MAX_LIVE_WATCH_QUEUE: usize = 1024;
 pub(crate) struct WatchService {
     node: NodeHandle,
     shutdown: watch::Receiver<bool>,
+    next_stream_id: Arc<AtomicU64>,
 }
 
 impl WatchService {
     pub(crate) fn new(node: NodeHandle, shutdown: watch::Receiver<bool>) -> Self {
-        Self { node, shutdown }
+        Self { node, shutdown, next_stream_id: Arc::new(AtomicU64::new(1)) }
     }
 }
 
@@ -40,11 +44,13 @@ impl Watch for WatchService {
     ) -> Result<Response<Self::WatchStream>, Status> {
         let mut inbound = request.into_inner();
         let node = self.node.clone();
+        let stream_id = StreamId(self.next_stream_id.fetch_add(1, Ordering::Relaxed));
         let mut fwd_sd = self.shutdown.clone();
         let mut req_sd = self.shutdown.clone();
 
         let (grpc_tx, grpc_rx) = mpsc::channel::<Result<WatchResponse, Status>>(GRPC_WATCH_BUFFER);
         let (hub_sink, mut hub_rx) = watch_channel(MAX_LIVE_WATCH_QUEUE);
+        let (fwd_closed_tx, mut fwd_closed_rx) = oneshot::channel::<()>();
 
         // Forward WatchHub messages to gRPC response stream until shutdown or disconnect.
         let fwd_node = node.clone();
@@ -66,11 +72,11 @@ impl Watch for WatchService {
                     }
                 }
             }
+            let _ = fwd_closed_tx.send(());
         });
 
-        // Handle incoming WatchRequest messages and clean up all watchers when stream closes.
+        // Handle incoming WatchRequest messages and clean up the stream namespace on close.
         tokio::spawn(async move {
-            let mut owned_watches: Vec<i64> = Vec::new();
             loop {
                 let item = tokio::select! {
                     _ = req_sd.changed() => {
@@ -79,35 +85,27 @@ impl Watch for WatchService {
                         }
                         continue;
                     }
+                    _ = &mut fwd_closed_rx => break,
                     next = inbound.next() => next,
                 };
                 let Some(Ok(req)) = item else { break };
                 match req.request_union {
                     Some(watch_request::RequestUnion::CreateRequest(cr)) => {
                         let spec = parse_watch_create(cr);
-                        if let Ok(wid) = node.create_watch(spec, hub_sink.clone()).await {
-                            if wid >= 0 {
-                                owned_watches.push(wid);
-                            }
-                        } else {
+                        if node.create_watch(stream_id, spec, hub_sink.clone()).await.is_err() {
                             break;
                         }
                     }
                     Some(watch_request::RequestUnion::CancelRequest(cancel)) => {
-                        if owned_watches.contains(&cancel.watch_id) {
-                            let _ = node.cancel_watch(cancel.watch_id).await;
-                            owned_watches.retain(|&id| id != cancel.watch_id);
-                        }
+                        let _ = node.cancel_watch(stream_id, cancel.watch_id).await;
                     }
                     Some(watch_request::RequestUnion::ProgressRequest(_)) => {
-                        node.request_watch_progress(owned_watches.clone()).await;
+                        node.request_watch_progress(stream_id, hub_sink.clone()).await;
                     }
                     None => {}
                 }
             }
-            if !owned_watches.is_empty() {
-                node.drop_watches(owned_watches).await;
-            }
+            node.drop_watch_stream(stream_id).await;
         });
 
         Ok(Response::new(ReceiverStream::new(grpc_rx)))

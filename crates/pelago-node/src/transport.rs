@@ -12,6 +12,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
+use crate::fault::FaultState;
+
 /// Maximum framed peer message size (64 MiB).
 pub(crate) const MAX_FRAME_LEN: usize = 64 << 20;
 
@@ -68,9 +70,11 @@ impl PeerFrame {
 /// Non-blocking outbound sender to one peer, split by traffic class to avoid head-of-line blocking.
 #[derive(Clone)]
 pub(crate) struct PeerLink {
+    peer_id: u32,
     control: mpsc::Sender<Bytes>,
     consensus: mpsc::Sender<Bytes>,
     bulk: mpsc::Sender<Bytes>,
+    fault: FaultState,
 }
 
 impl PeerLink {
@@ -78,6 +82,7 @@ impl PeerLink {
         peer_id: u32,
         addr: SocketAddr,
         shutdown: watch::Receiver<bool>,
+        fault: FaultState,
         rt: &tokio::runtime::Handle,
     ) -> Self {
         let (c_tx, c_rx) = mpsc::channel(CHANNEL_CAP);
@@ -86,7 +91,7 @@ impl PeerLink {
         rt.spawn(writer_loop(peer_id, addr, c_rx, shutdown.clone()));
         rt.spawn(writer_loop(peer_id, addr, m_rx, shutdown.clone()));
         rt.spawn(writer_loop(peer_id, addr, b_rx, shutdown));
-        Self { control: c_tx, consensus: m_tx, bulk: b_tx }
+        Self { peer_id, control: c_tx, consensus: m_tx, bulk: b_tx, fault }
     }
 
     pub(crate) fn send_outbound(&self, outbound: Outbound) {
@@ -100,6 +105,9 @@ impl PeerLink {
     }
 
     fn send_raw(&self, encoded: Bytes, class: OutboundClass) {
+        if self.fault.is_peer_blocked(self.peer_id) {
+            return;
+        }
         let tx = match class {
             OutboundClass::Control => &self.control,
             OutboundClass::Bulk => &self.bulk,
@@ -123,6 +131,7 @@ impl PeerMesh {
         peers: &HashMap<u32, SocketAddr>,
         inbound_tx: mpsc::Sender<PeerFrame>,
         shutdown: watch::Receiver<bool>,
+        fault: FaultState,
         rt: &tokio::runtime::Handle,
     ) -> std::io::Result<Self> {
         let std_listener = std::net::TcpListener::bind(listen_addr)?;
@@ -132,7 +141,7 @@ impl PeerMesh {
         let mut links = HashMap::with_capacity(peers.len());
         for (&id, &addr) in peers {
             if id != me {
-                links.insert(id, PeerLink::spawn(id, addr, shutdown.clone(), rt));
+                links.insert(id, PeerLink::spawn(id, addr, shutdown.clone(), fault.clone(), rt));
             }
         }
 

@@ -4,10 +4,10 @@ use pelago_node::NodeHandle;
 use pelago_proto::etcdserverpb::cluster_server::Cluster;
 use pelago_proto::etcdserverpb::maintenance_server::Maintenance;
 use pelago_proto::etcdserverpb::{
-    AlarmRequest, AlarmResponse, DefragmentRequest, DefragmentResponse, Member, MemberAddRequest,
-    MemberAddResponse, MemberListRequest, MemberListResponse, MemberPromoteRequest,
-    MemberPromoteResponse, MemberRemoveRequest, MemberRemoveResponse, MemberUpdateRequest,
-    MemberUpdateResponse, StatusRequest, StatusResponse,
+    AlarmMember, AlarmRequest, AlarmResponse, AlarmType, DefragmentRequest, DefragmentResponse,
+    Member, MemberAddRequest, MemberAddResponse, MemberListRequest, MemberListResponse,
+    MemberPromoteRequest, MemberPromoteResponse, MemberRemoveRequest, MemberRemoveResponse,
+    MemberUpdateRequest, MemberUpdateResponse, StatusRequest, StatusResponse,
 };
 use tonic::{Request, Response, Status};
 
@@ -52,14 +52,11 @@ impl Cluster for ClusterService {
 
     async fn member_list(
         &self,
-        _request: Request<MemberListRequest>,
+        request: Request<MemberListRequest>,
     ) -> Result<Response<MemberListResponse>, Status> {
-        let status = self.node.status().await.map_err(node_err)?;
-        let members = self
-            .node
-            .members()
-            .await
-            .map_err(node_err)?
+        let linearizable = request.into_inner().linearizable;
+        let (revision, list) = self.node.members(linearizable).await.map_err(node_err)?;
+        let members = list
             .into_iter()
             .map(|m| Member {
                 id: m.id,
@@ -69,10 +66,7 @@ impl Cluster for ClusterService {
                 is_learner: false,
             })
             .collect();
-        Ok(Response::new(MemberListResponse {
-            header: header(&self.node, status.revision),
-            members,
-        }))
+        Ok(Response::new(MemberListResponse { header: header(&self.node, revision), members }))
     }
 
     async fn member_promote(
@@ -101,10 +95,12 @@ impl Maintenance for MaintenanceService {
         _request: Request<AlarmRequest>,
     ) -> Result<Response<AlarmResponse>, Status> {
         let status = self.node.status().await.map_err(node_err)?;
-        Ok(Response::new(AlarmResponse {
-            header: header(&self.node, status.revision),
-            alarms: Vec::new(),
-        }))
+        let alarms = if status.fenced {
+            vec![AlarmMember { member_id: status.member_id, alarm: AlarmType::Corrupt as i32 }]
+        } else {
+            Vec::new()
+        };
+        Ok(Response::new(AlarmResponse { header: header(&self.node, status.revision), alarms }))
     }
 
     async fn status(
@@ -112,6 +108,11 @@ impl Maintenance for MaintenanceService {
         _request: Request<StatusRequest>,
     ) -> Result<Response<StatusResponse>, Status> {
         let st = self.node.status().await.map_err(node_err)?;
+        let errors = if st.fenced {
+            vec!["replica fenced after storage failure".to_owned()]
+        } else {
+            Vec::new()
+        };
         Ok(Response::new(StatusResponse {
             header: header(&self.node, st.revision),
             version: ETCD_COMPAT_VERSION.to_owned(),
@@ -119,7 +120,7 @@ impl Maintenance for MaintenanceService {
             leader: st.leader_id,
             raft_index: st.commit_index,
             raft_term: 1,
-            errors: Vec::new(),
+            errors,
             raft_applied_index: st.applied_index,
             db_size_in_use: st.db_size_bytes,
             is_learner: false,

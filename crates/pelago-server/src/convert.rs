@@ -102,6 +102,12 @@ pub(crate) fn to_put_req(r: &PutRequest) -> Result<PutReq, Status> {
     if r.key.is_empty() {
         return Err(Status::invalid_argument("etcdserver: key is not provided"));
     }
+    if r.ignore_value && !r.value.is_empty() {
+        return Err(Status::invalid_argument("etcdserver: value is provided"));
+    }
+    if r.ignore_lease && r.lease != 0 {
+        return Err(Status::invalid_argument("etcdserver: lease is provided"));
+    }
     Ok(PutReq {
         key: Bytes::copy_from_slice(&r.key),
         value: Bytes::copy_from_slice(&r.value),

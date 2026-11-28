@@ -409,7 +409,7 @@ impl Store {
         if rev > self.revision {
             return Err(Error::FutureRevision { current_rev: self.revision });
         }
-        if rev < 0 || (self.compacted_rev > 0 && rev <= self.compacted_rev) {
+        if rev <= self.compacted_rev {
             return Err(Error::Compacted { compacted_rev: self.compacted_rev });
         }
         self.compacted_rev = rev;

@@ -258,7 +258,7 @@ message LeaseTimeToLiveResponse {
   ResponseHeader header = 1;
   int64 ID = 2;
   int64 TTL = 3;
-  int64 GrantedTTL = 4;
+  int64 grantedTTL = 4;
   repeated bytes keys = 5;
 }
 
@@ -365,8 +365,8 @@ message StatusResponse {
   uint64 leader = 4;
   uint64 raftIndex = 5;
   uint64 raftTerm = 6;
-  repeated string errors = 7;
-  uint64 raftAppliedIndex = 8;
+  uint64 raftAppliedIndex = 7;
+  repeated string errors = 8;
   int64 dbSizeInUse = 9;
   bool isLearner = 10;
 }

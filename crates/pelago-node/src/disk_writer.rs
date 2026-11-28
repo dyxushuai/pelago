@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 use tracing::{error, warn};
 
 use crate::events::Ev;
+use crate::fault::FaultState;
 use crate::transport::PeerLink;
 use crate::wal::{NodeSnapshot, SnapshotStore, Wal};
 
@@ -32,6 +33,7 @@ pub(crate) fn run_disk_writer(
     rx: std_mpsc::Receiver<DiskJob>,
     peers: HashMap<u32, PeerLink>,
     events_tx: mpsc::Sender<Ev>,
+    fault: FaultState,
 ) {
     while let Ok(first) = rx.recv() {
         let mut batch = vec![first];
@@ -42,18 +44,21 @@ pub(crate) fn run_disk_writer(
         let mut appends: Vec<Bytes> = Vec::new();
         let mut then_msgs: Vec<Outbound> = Vec::new();
         let mut last_persist: Option<PersistId> = None;
-        let mut ok = true;
+        let has_persist = batch.iter().any(|j| matches!(j, DiskJob::Persist { .. }));
+        let mut ok = !(has_persist && fault.take_wal_failure());
         let mut stop = false;
         let mut snap_jobs: Vec<SnapJob> = Vec::new();
 
         for job in batch {
             match job {
                 DiskJob::Persist { id, records, then, replace } => {
-                    if replace {
-                        appends.clear();
-                        ok = ok && wal.replace(&records).is_ok();
-                    } else {
-                        appends.extend(records);
+                    if ok {
+                        if replace {
+                            appends.clear();
+                            ok = wal.replace(&records).is_ok();
+                        } else {
+                            appends.extend(records);
+                        }
                     }
                     then_msgs.extend(then);
                     last_persist = Some(id);

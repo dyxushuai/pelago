@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use pelago_mvcc::{Applied, Command, LeaseInfo, RangeReq, RangeResp};
-use pelago_watch::{WatchSink, WatchSpec};
+use pelago_watch::{StreamId, WatchSink, WatchSpec};
 use quepaxa::{DropReason, PersistId};
 use tokio::sync::oneshot;
 
@@ -46,25 +46,29 @@ pub(crate) enum Ev {
         reply: oneshot::Sender<Result<(i64, Vec<LeaseInfo>), NodeError>>,
     },
     WatchCreate {
+        stream_id: StreamId,
         spec: WatchSpec,
         sink: WatchSink,
         reply: oneshot::Sender<i64>,
     },
     WatchCancel {
+        stream_id: StreamId,
         watch_id: i64,
         reply: oneshot::Sender<bool>,
     },
-    WatchDrop {
-        watch_ids: Vec<i64>,
+    WatchDropStream {
+        stream_id: StreamId,
     },
     WatchProgress {
-        watch_ids: Vec<i64>,
+        stream_id: StreamId,
+        sink: WatchSink,
     },
     Status {
         reply: oneshot::Sender<StatusInfo>,
     },
     Members {
-        reply: oneshot::Sender<Vec<MemberInfo>>,
+        linearizable: bool,
+        reply: oneshot::Sender<Result<(i64, Vec<MemberInfo>), NodeError>>,
     },
     TriggerSnapshot {
         reply: oneshot::Sender<Result<i64, NodeError>>,
@@ -86,12 +90,26 @@ pub(crate) enum ReadTask {
     LeaseList {
         reply: oneshot::Sender<Result<(i64, Vec<LeaseInfo>), NodeError>>,
     },
+    Members {
+        reply: oneshot::Sender<Result<(i64, Vec<MemberInfo>), NodeError>>,
+    },
 }
 
-pub(crate) fn cluster_id_u64(id: [u8; 16]) -> u64 {
+/// Maps a 0-based internal consensus node ID to a strictly non-zero etcd v3 wire `member_id`.
+///
+/// Unmodified etcd v3 clients treat `member_id == 0` and `leader == 0` as unset / no-leader.
+#[must_use]
+pub const fn wire_member_id(id: u32) -> u64 {
+    id as u64 + 1
+}
+
+/// Truncates a 16-byte cluster ID to a strictly non-zero `u64` for etcd v3 response headers.
+#[must_use]
+pub fn wire_cluster_id(id: [u8; 16]) -> u64 {
     let mut b = [0u8; 8];
     b.copy_from_slice(&id[..8]);
-    u64::from_le_bytes(b)
+    let v = u64::from_le_bytes(b);
+    if v == 0 { 1 } else { v }
 }
 
 pub(crate) fn map_quepaxa_err(e: quepaxa::Error) -> NodeError {

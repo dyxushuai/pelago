@@ -23,5 +23,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 pelago-client.workspace = true
+pelago-node = { path = "../pelago-node", features = ["test-util"] }
 tempfile.workspace = true
 
