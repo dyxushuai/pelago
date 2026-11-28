@@ -129,6 +129,10 @@ struct Args {
     /// Placement sustain,hold periods in milliseconds (e.g. `30000,120000`).
     #[arg(long)]
     placement_periods: Option<String>,
+
+    /// Initial voting member IDs (comma-separated) for a joining node outside the initial quorum.
+    #[arg(long)]
+    initial_members: Option<String>,
 }
 
 fn parse_on_off(spec: &str) -> std::result::Result<bool, String> {
@@ -139,11 +143,11 @@ fn parse_on_off(spec: &str) -> std::result::Result<bool, String> {
     }
 }
 
-fn parse_leader_order(spec: &str) -> Result<Vec<u32>> {
+fn parse_node_id_list(flag: &str, spec: &str) -> Result<Vec<u32>> {
     spec.split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<u32>().with_context(|| format!("invalid leader-order id '{s}'")))
+        .map(|s| s.parse::<u32>().with_context(|| format!("invalid {flag} id '{s}'")))
         .collect()
 }
 
@@ -295,7 +299,13 @@ async fn main() -> Result<()> {
     cfg.progress_notify_interval = Duration::from_secs(args.progress_notify_secs.max(1));
     cfg.client_urls = client_urls;
     cfg.peer_tls = peer_tls;
-    cfg.leader_order = args.leader_order.as_deref().map(parse_leader_order).transpose()?;
+    cfg.leader_order =
+        args.leader_order.as_deref().map(|s| parse_node_id_list("leader-order", s)).transpose()?;
+    cfg.initial_members = args
+        .initial_members
+        .as_deref()
+        .map(|s| parse_node_id_list("initial-members", s))
+        .transpose()?;
     cfg.retransmit_ms = args.retransmit_ms;
     cfg.hedge_min_ms = args.hedge_min_ms;
     cfg.hedge_max_ms = args.hedge_max_ms;

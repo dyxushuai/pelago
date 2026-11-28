@@ -30,9 +30,9 @@ The harness (`tests/kube-apiserver/kube_apiserver_test.go`) generates a fresh EC
 
 ## Known Remaining Gaps (Pre-GA / Open-Source Gate)
 
-- **Dynamic cluster membership (`Cluster.MemberAdd` / `MemberRemove` / `MemberUpdate` / `MemberPromote`)**: Currently returns `UNIMPLEMENTED`; clusters use static peer configuration.
+- **Dynamic cluster membership (`Cluster.MemberPromote`)**: Learners are not used in QuePaxa clusters (`MemberAdd` with `isLearner=true` and `MemberPromote` return `UNIMPLEMENTED`); voting `MemberAdd`, `MemberRemove`, and `MemberUpdate` are supported.
 - **etcd `Auth` service**: Not implemented; production Kubernetes deployments rely on mTLS client certificates for etcd authentication, which is supported.
 - **`Maintenance.MoveLeader`**: Not implemented (QuePaxa has leaderless / adaptive-leader consensus without Raft leader transfer).
 - **Watch `fragment` splitting**: Large single-revision watch responses are sent unfragmented (up to `MAX_ENCODING_MSG_BYTES = 64 MiB`).
-- **Snapshot format**: `Maintenance.Snapshot` streams `pelago`'s native CRC32-verified `PLGSNAP` v2 binary format rather than etcd's `bbolt` database file; `etcdutl snapshot restore` cannot inspect `PLGSNAP` files directly, and offline cluster seeding uses `pelagoctl snapshot-restore <file> --data-dir <dir> [--force]`.
+- **Snapshot format**: `Maintenance.Snapshot` streams `pelago`'s native CRC32-verified `PLGSNAP` v3 binary format rather than etcd's `bbolt` database file; `etcdutl snapshot restore` cannot inspect `PLGSNAP` files directly, and offline cluster seeding uses `pelagoctl snapshot-restore <file> --data-dir <dir> [--force]`.
 - **Full upstream `k8s.io/apiserver/pkg/storage/etcd3` Go test suite**: Not yet wired into CI (the real `kube-apiserver` binary exercises `etcd3` storage end-to-end, while running the full upstream Go unit test package remains a follow-up).

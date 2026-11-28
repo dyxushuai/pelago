@@ -9,11 +9,13 @@ use quepaxa::{Action, Input, Outbound, OutboundClass, PersistId, Slot};
 use tracing::{debug, warn};
 
 use crate::disk_writer::DiskJob;
-use crate::events::{DiskDone, ReadTask, map_drop_reason, map_quepaxa_err, wire_member_id};
+use crate::events::{
+    DiskDone, PendingWrite, ReadTask, map_drop_reason, map_quepaxa_err, wire_member_id,
+};
 use crate::runtime::ReplicaRuntime;
 use crate::transport::PeerFrame;
 use crate::wal::encode_node_snapshot;
-use crate::{LeaseTtlReply, MemberInfo, NodeError};
+use crate::{LeaseTtlReply, NodeError};
 
 pub(crate) struct PendingPersist {
     pub(crate) id: PersistId,
@@ -97,6 +99,7 @@ impl ReplicaRuntime {
                     match self.replica.install_snapshot(now, Slot(snap.through), snap.core) {
                         Ok(true) => {
                             self.store = snap.store;
+                            self.peers.sync_from_meta(self.store.member_meta());
                             self.watch_hub.on_snapshot(&self.store);
                             self.lease_schedule.seed(&self.store.list_leases(), Instant::now());
                             self.applied = snap.through + 1;
@@ -154,107 +157,146 @@ impl ReplicaRuntime {
     }
 
     pub(crate) fn drain_actions(&mut self) {
-        let mut actions = Vec::new();
-        self.replica.poll_actions(&mut actions);
         let me = self.replica.id();
         let inc = self.replica.incarnation();
 
-        for action in actions {
-            match action {
-                Action::Send(outbound) => {
-                    if let Some(link) = self.peers.get(&outbound.to.0) {
-                        link.send_outbound(outbound);
-                    }
+        loop {
+            let mut actions = Vec::new();
+            self.replica.poll_actions(&mut actions);
+            if actions.is_empty() {
+                if self.advance_pending_reconfig() {
+                    continue;
                 }
-                Action::Persist { id, records, then, replace } => {
-                    self.queue_persist(id, records, then, replace);
-                }
-                Action::Commit { slot, entries } => {
-                    if slot.0 < self.applied {
-                        continue;
+                break;
+            }
+
+            for action in actions {
+                match action {
+                    Action::Send(outbound) => {
+                        self.peers.send_outbound(outbound);
                     }
-                    self.applied = slot.0 + 1;
-                    let now_inst = Instant::now();
-                    for entry in entries {
-                        let res = match Command::decode(&entry.payload) {
-                            Ok(cmd) => match self.store.apply(&cmd) {
-                                Ok(applied) => {
-                                    self.watch_hub.on_commit(applied.revision, &applied.events);
-                                    if let Some(cr) = applied.compacted_rev {
-                                        self.watch_hub.on_compact(applied.revision, cr);
+                    Action::Persist { id, records, then, replace } => {
+                        self.queue_persist(id, records, then, replace);
+                    }
+                    Action::Commit { slot, entries } => {
+                        if slot.0 < self.applied {
+                            continue;
+                        }
+                        self.applied = slot.0 + 1;
+                        let now_inst = Instant::now();
+                        for entry in entries {
+                            let res = match Command::decode(&entry.payload) {
+                                Ok(cmd) => match self.store.apply(&cmd) {
+                                    Ok(applied) => {
+                                        self.apply_member_meta_side_effect(&cmd);
+                                        self.watch_hub.on_commit(applied.revision, &applied.events);
+                                        if let Some(cr) = applied.compacted_rev {
+                                            self.watch_hub.on_compact(applied.revision, cr);
+                                        }
+                                        if let Some(lc) = applied.lease_change {
+                                            self.lease_schedule.on_change(lc, now_inst);
+                                        }
+                                        Ok(applied)
                                     }
-                                    if let Some(lc) = applied.lease_change {
-                                        self.lease_schedule.on_change(lc, now_inst);
-                                    }
-                                    Ok(applied)
-                                }
+                                    Err(e) => Err(NodeError::Mvcc(e)),
+                                },
                                 Err(e) => Err(NodeError::Mvcc(e)),
-                            },
-                            Err(e) => Err(NodeError::Mvcc(e)),
-                        };
-                        if entry.origin == me
-                            && entry.incarnation == inc
-                            && let Some(tx) = self.pending_writes.remove(&entry.id)
-                        {
-                            let _ = tx.send(res);
+                            };
+                            if entry.origin == me && entry.incarnation == inc {
+                                match self.pending_writes.remove(&entry.id) {
+                                    Some(PendingWrite::Command(tx)) => {
+                                        let _ = tx.send(res);
+                                    }
+                                    Some(PendingWrite::MemberUpdate(tx)) => {
+                                        let out =
+                                            res.map(|a| (a.revision, self.build_member_list()));
+                                        let _ = tx.send(out);
+                                    }
+                                    None => {
+                                        let reconfig_res = res.map(|_| ());
+                                        self.on_reconfig_proposal_committed(entry.id, reconfig_res);
+                                    }
+                                }
+                            }
                         }
                     }
-                }
-                Action::Committed { id, .. } => {
-                    // Already answered during `Action::Commit` unless resolved via snapshot install.
-                    if let Some(tx) = self.pending_writes.remove(&id) {
-                        let _ = tx.send(Err(NodeError::UnknownOutcome));
+                    Action::Committed { id, slot } => {
+                        // Already answered during `Action::Commit` unless resolved via snapshot
+                        // install or a `Kind::Reconfigure` proposal.
+                        match self.pending_writes.remove(&id) {
+                            Some(PendingWrite::Command(tx)) => {
+                                let _ = tx.send(Err(NodeError::UnknownOutcome));
+                            }
+                            Some(PendingWrite::MemberUpdate(tx)) => {
+                                let _ = tx.send(Err(NodeError::UnknownOutcome));
+                            }
+                            None => {
+                                self.on_reconfig_action_committed(id, slot);
+                            }
+                        }
                     }
-                }
-                Action::ReadReady { id, .. } => {
-                    if let Some(task) = self.pending_reads.remove(&id) {
-                        self.exec_read_task(task);
+                    Action::ReadReady { id, .. } => {
+                        if let Some(task) = self.pending_reads.remove(&id) {
+                            self.exec_read_task(task);
+                        }
                     }
-                }
-                Action::SnapshotNeeded { peer, .. } => {
-                    if let Some(link) = self.peers.get(&peer.0) {
-                        link.send_frame(
+                    Action::SnapshotNeeded { peer, .. } => {
+                        self.peers.send_frame(
+                            peer.0,
                             PeerFrame::SnapshotRequest { from: self.cfg.id },
                             OutboundClass::Control,
                         );
                     }
-                }
-                Action::Dropped { id, reason } => {
-                    let err = map_drop_reason(reason);
-                    if let Some(tx) = self.pending_writes.remove(&id) {
-                        let _ = tx.send(Err(err.clone()));
-                    }
-                    if let Some(task) = self.pending_reads.remove(&id) {
-                        match task {
-                            ReadTask::Range { reply, .. } => {
-                                let _ = reply.send(Err(err));
+                    Action::Dropped { id, reason } => {
+                        let err = map_drop_reason(reason);
+                        match self.pending_writes.remove(&id) {
+                            Some(PendingWrite::Command(tx)) => {
+                                let _ = tx.send(Err(err.clone()));
                             }
-                            ReadTask::LeaseTtl { reply, .. } => {
-                                let _ = reply.send(Err(err));
+                            Some(PendingWrite::MemberUpdate(tx)) => {
+                                let _ = tx.send(Err(err.clone()));
                             }
-                            ReadTask::LeaseList { reply } => {
-                                let _ = reply.send(Err(err));
+                            None => {
+                                self.on_reconfig_dropped(id, reason);
                             }
-                            ReadTask::Members { reply } => {
-                                let _ = reply.send(Err(err));
-                            }
-                            ReadTask::HashKv { reply, .. } => {
-                                let _ = reply.send(Err(err));
-                            }
-                            ReadTask::Alarms { reply } => {
-                                let _ = reply.send(Err(err));
+                        }
+                        if let Some(task) = self.pending_reads.remove(&id) {
+                            match task {
+                                ReadTask::Range { reply, .. } => {
+                                    let _ = reply.send(Err(err));
+                                }
+                                ReadTask::LeaseTtl { reply, .. } => {
+                                    let _ = reply.send(Err(err));
+                                }
+                                ReadTask::LeaseList { reply } => {
+                                    let _ = reply.send(Err(err));
+                                }
+                                ReadTask::Members { reply } => {
+                                    let _ = reply.send(Err(err));
+                                }
+                                ReadTask::HashKv { reply, .. } => {
+                                    let _ = reply.send(Err(err));
+                                }
+                                ReadTask::Alarms { reply } => {
+                                    let _ = reply.send(Err(err));
+                                }
                             }
                         }
                     }
+                    Action::Reconfigured { epoch, from, members } => {
+                        debug!(
+                            "node {}: epoch {epoch} at slot {}: {members:?}",
+                            self.cfg.id, from.0
+                        );
+                    }
+                    Action::Retired { epoch } => {
+                        warn!("node {}: retired at epoch {epoch}", self.cfg.id);
+                    }
+                    _ => {}
                 }
-                Action::Reconfigured { epoch, from, members } => {
-                    debug!("node {}: epoch {epoch} at slot {}: {members:?}", self.cfg.id, from.0);
-                }
-                Action::Retired { epoch } => {
-                    warn!("node {}: retired at epoch {epoch}", self.cfg.id);
-                }
-                _ => {}
             }
+
+            self.advance_pending_reconfig();
         }
 
         // Snapshot only after every Commit in `actions` has been applied so `self.applied`
@@ -326,18 +368,5 @@ impl ReplicaRuntime {
             }
         }
         alarms
-    }
-
-    pub(crate) fn build_member_list(&self) -> Vec<MemberInfo> {
-        self.replica
-            .members()
-            .into_iter()
-            .map(|m| MemberInfo {
-                id: wire_member_id(m.id.0),
-                name: format!("node-{}", m.id.0),
-                peer_urls: self.cfg.peer_urls.get(&m.id.0).cloned().into_iter().collect(),
-                client_urls: self.cfg.client_urls.get(&m.id.0).cloned().into_iter().collect(),
-            })
-            .collect()
     }
 }

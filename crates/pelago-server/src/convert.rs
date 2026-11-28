@@ -34,6 +34,11 @@ pub(crate) fn node_err(err: NodeError) -> Status {
         NodeError::UnknownOutcome => {
             Status::unavailable("etcdserver: request outcome unknown; verify state")
         }
+        NodeError::InvalidArgument(m) => Status::invalid_argument(m),
+        NodeError::MemberNotFound(id) => {
+            Status::not_found(format!("etcdserver: member not found: {id:#x}"))
+        }
+        NodeError::FailedPrecondition(m) => Status::failed_precondition(m),
         NodeError::Storage(m) | NodeError::Consensus(m) => Status::internal(m),
     }
 }

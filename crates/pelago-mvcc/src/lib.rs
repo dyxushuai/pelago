@@ -17,8 +17,8 @@ mod types;
 
 pub use command::{
     Applied, Command, CompactReq, Compare, CompareOp, CompareTarget, DeleteRangeReq,
-    DeleteRangeResp, HashKvResp, LeaseChange, PutReq, PutResp, RangeReq, RangeResp, Reply,
-    SortOrder, SortTarget, TxnOp, TxnOpResp, TxnReq, TxnResp,
+    DeleteRangeResp, HashKvResp, LeaseChange, MemberMeta, PutReq, PutResp, RangeReq, RangeResp,
+    Reply, SortOrder, SortTarget, TxnOp, TxnOpResp, TxnReq, TxnResp,
 };
 pub use lease::{LeaseInfo, MAX_LEASE_TTL};
 pub use snapshot::{SNAPSHOT_MAGIC, SnapshotError, decode_snapshot, encode_snapshot};

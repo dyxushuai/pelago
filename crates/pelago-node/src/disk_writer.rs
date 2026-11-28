@@ -1,6 +1,5 @@
 //! Dedicated WAL & snapshot writer thread upholding structural persist-before-send.
 
-use std::collections::HashMap;
 use std::sync::mpsc as std_mpsc;
 
 use bytes::Bytes;
@@ -10,7 +9,7 @@ use tracing::{error, warn};
 
 use crate::events::DiskDone;
 use crate::fault::FaultState;
-use crate::transport::PeerLink;
+use crate::peer_table::PeerTable;
 use crate::wal::{NodeSnapshot, SnapshotStore, Wal};
 
 pub(crate) enum DiskJob {
@@ -31,7 +30,7 @@ pub(crate) fn run_disk_writer(
     mut wal: Wal,
     snapshots: SnapshotStore,
     rx: std_mpsc::Receiver<DiskJob>,
-    peers: HashMap<u32, PeerLink>,
+    peers: PeerTable,
     disk_done_tx: mpsc::UnboundedSender<DiskDone>,
     fault: FaultState,
 ) {
@@ -78,9 +77,7 @@ pub(crate) fn run_disk_writer(
             if ok {
                 // Structural persist-before-send: gated messages leave only after fsync.
                 for outbound in then_msgs {
-                    if let Some(link) = peers.get(&outbound.to.0) {
-                        link.send_outbound(outbound);
-                    }
+                    peers.send_outbound(outbound);
                 }
             } else {
                 error!("WAL persistence failed at persist id {}", id.0);

@@ -5,13 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::{BufMut, Bytes, BytesMut};
 use thiserror::Error;
 
+use crate::command::MemberMeta;
 use crate::key_index::{KeyHistory, VersionEntry};
 use crate::lease::{LeaseRecord, LeaseTable};
 use crate::store::Store;
 use crate::types::{KeyValue, Revision};
 
-/// Snapshot format magic prefix and version byte (`PLGSNAP` + version `2`).
-pub const SNAPSHOT_MAGIC: &[u8; 8] = b"PLGSNAP\x02";
+/// Snapshot format magic prefix and version byte (`PLGSNAP` + version `3`).
+pub const SNAPSHOT_MAGIC: &[u8; 8] = b"PLGSNAP\x03";
 
 /// Errors decoding a binary MVCC snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -80,6 +81,17 @@ pub fn encode_snapshot(store: &Store) -> Bytes {
     for &(member_id, alarm) in &store.alarms {
         buf.put_u64_le(member_id);
         buf.put_u8(alarm);
+    }
+
+    // Replicated member metadata
+    buf.put_u32_le(
+        u32::try_from(store.member_meta.len()).expect("too many member metadata entries"),
+    );
+    for (&id, meta) in &store.member_meta {
+        buf.put_u32_le(id);
+        put_str(&mut buf, &meta.name);
+        put_str_vec(&mut buf, &meta.peer_urls);
+        put_str_vec(&mut buf, &meta.client_urls);
     }
 
     let crc = crc32fast::hash(&buf);
@@ -173,10 +185,19 @@ pub fn decode_snapshot(input: &[u8]) -> Result<Store, SnapshotError> {
     let alarm_count = r.u32()? as usize;
     let mut alarms = BTreeSet::new();
     for _ in 0..alarm_count {
-        let member_id = r.u64()?;
-        let alarm = r.u8()?;
-        alarms.insert((member_id, alarm));
+        alarms.insert((r.u64()?, r.u8()?));
     }
+
+    let meta_count = r.u32()? as usize;
+    let mut member_meta = BTreeMap::new();
+    for _ in 0..meta_count {
+        let id = r.u32()?;
+        let name = r.str()?;
+        let peer_urls = r.str_vec()?;
+        let client_urls = r.str_vec()?;
+        member_meta.insert(id, MemberMeta { name, peer_urls, client_urls });
+    }
+
     if !r.is_empty() {
         return Err(SnapshotError::Corrupt("trailing bytes"));
     }
@@ -194,12 +215,24 @@ pub fn decode_snapshot(input: &[u8]) -> Result<Store, SnapshotError> {
         rev_index,
         leases: LeaseTable::from_raw(next_id, raw_leases),
         alarms,
+        member_meta,
     })
 }
 
 fn put_bytes(buf: &mut BytesMut, b: &[u8]) {
     buf.put_u32_le(u32::try_from(b.len()).expect("snapshot slice exceeds u32::MAX"));
     buf.put_slice(b);
+}
+
+fn put_str(buf: &mut BytesMut, s: &str) {
+    put_bytes(buf, s.as_bytes());
+}
+
+fn put_str_vec(buf: &mut BytesMut, items: &[String]) {
+    buf.put_u32_le(u32::try_from(items.len()).expect("snapshot list exceeds u32::MAX"));
+    for item in items {
+        put_str(buf, item);
+    }
 }
 
 struct SnapReader<'a> {
@@ -246,5 +279,22 @@ impl<'a> SnapReader<'a> {
     fn bytes(&mut self) -> Result<Bytes, SnapshotError> {
         let len = self.u32()? as usize;
         Ok(Bytes::copy_from_slice(self.take(len)?))
+    }
+
+    fn str(&mut self) -> Result<String, SnapshotError> {
+        let len = self.u32()? as usize;
+        let slice = self.take(len)?;
+        std::str::from_utf8(slice)
+            .map(ToOwned::to_owned)
+            .map_err(|_| SnapshotError::Corrupt("invalid utf-8 in snapshot"))
+    }
+
+    fn str_vec(&mut self) -> Result<Vec<String>, SnapshotError> {
+        let count = self.u32()? as usize;
+        let mut out = Vec::with_capacity(count.min(64));
+        for _ in 0..count {
+            out.push(self.str()?);
+        }
+        Ok(out)
     }
 }

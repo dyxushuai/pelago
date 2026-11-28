@@ -16,9 +16,10 @@ use pelago_proto::etcdserverpb::watch_client::WatchClient;
 use pelago_proto::etcdserverpb::{
     CompactionRequest, DeleteRangeRequest, DeleteRangeResponse, LeaseGrantRequest,
     LeaseGrantResponse, LeaseLeasesRequest, LeaseLeasesResponse, LeaseRevokeRequest,
-    LeaseTimeToLiveRequest, LeaseTimeToLiveResponse, MemberListRequest, MemberListResponse,
-    PutRequest, PutResponse, RangeRequest, RangeResponse, SnapshotRequest, StatusRequest,
-    StatusResponse,
+    LeaseTimeToLiveRequest, LeaseTimeToLiveResponse, MemberAddRequest, MemberAddResponse,
+    MemberListRequest, MemberListResponse, MemberRemoveRequest, MemberRemoveResponse,
+    MemberUpdateRequest, MemberUpdateResponse, PutRequest, PutResponse, RangeRequest,
+    RangeResponse, SnapshotRequest, StatusRequest, StatusResponse,
 };
 use pelago_proto::mvccpb::KeyValue;
 use thiserror::Error;
@@ -184,6 +185,11 @@ impl PelagoClient {
         &mut self.maintenance
     }
 
+    /// Mutable access to the raw `Cluster` gRPC stub.
+    pub fn cluster_mut(&mut self) -> &mut ClusterClient<Channel> {
+        &mut self.cluster
+    }
+
     /// Puts a key-value pair (optionally attached to `lease_id`).
     ///
     /// # Errors
@@ -341,6 +347,46 @@ impl PelagoClient {
     /// Returns [`ClientError::Grpc`] on server error.
     pub async fn member_list(&mut self) -> Result<MemberListResponse, ClientError> {
         let resp = self.cluster.member_list(MemberListRequest { linearizable: true }).await?;
+        Ok(resp.into_inner())
+    }
+
+    /// Dynamically adds a voting member to the cluster.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Grpc`] on server error.
+    pub async fn member_add(
+        &mut self,
+        peer_urls: Vec<String>,
+        is_learner: bool,
+    ) -> Result<MemberAddResponse, ClientError> {
+        let resp =
+            self.cluster.member_add(MemberAddRequest { peer_ur_ls: peer_urls, is_learner }).await?;
+        Ok(resp.into_inner())
+    }
+
+    /// Dynamically removes a member from the cluster.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Grpc`] on server error.
+    pub async fn member_remove(&mut self, id: u64) -> Result<MemberRemoveResponse, ClientError> {
+        let resp = self.cluster.member_remove(MemberRemoveRequest { id }).await?;
+        Ok(resp.into_inner())
+    }
+
+    /// Updates a member's peer transport URLs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Grpc`] on server error.
+    pub async fn member_update(
+        &mut self,
+        id: u64,
+        peer_urls: Vec<String>,
+    ) -> Result<MemberUpdateResponse, ClientError> {
+        let resp =
+            self.cluster.member_update(MemberUpdateRequest { id, peer_ur_ls: peer_urls }).await?;
         Ok(resp.into_inner())
     }
 

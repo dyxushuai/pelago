@@ -3,8 +3,8 @@
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::command::{
-    Command, CompactReq, Compare, CompareOp, CompareTarget, DeleteRangeReq, PutReq, RangeReq,
-    SortOrder, SortTarget, TxnOp, TxnReq,
+    Command, CompactReq, Compare, CompareOp, CompareTarget, DeleteRangeReq, MemberMeta, PutReq,
+    RangeReq, SortOrder, SortTarget, TxnOp, TxnReq,
 };
 use crate::types::Error;
 
@@ -59,6 +59,17 @@ pub(crate) fn encode_command(cmd: &Command) -> Bytes {
             buf.put_u64_le(*member_id);
             buf.put_u8(*alarm);
         }
+        Command::MemberMetaUpsert { id, meta } => {
+            buf.put_u8(11);
+            buf.put_u32_le(*id);
+            put_str(&mut buf, &meta.name);
+            put_str_vec(&mut buf, &meta.peer_urls);
+            put_str_vec(&mut buf, &meta.client_urls);
+        }
+        Command::MemberMetaRemove { id } => {
+            buf.put_u8(12);
+            buf.put_u32_le(*id);
+        }
     }
     buf.freeze()
 }
@@ -81,6 +92,11 @@ pub(crate) fn decode_command(input: &[u8]) -> Result<Command, Error> {
         8 => Command::LeaseExpire { id: r.i64()?, expected_epoch: r.u64()? },
         9 => Command::AlarmActivate { member_id: r.u64()?, alarm: r.u8()? },
         10 => Command::AlarmDeactivate { member_id: r.u64()?, alarm: r.u8()? },
+        11 => Command::MemberMetaUpsert {
+            id: r.u32()?,
+            meta: MemberMeta { name: r.str()?, peer_urls: r.str_vec()?, client_urls: r.str_vec()? },
+        },
+        12 => Command::MemberMetaRemove { id: r.u32()? },
         _ => return Err(Error::InvalidCommand("unknown command tag")),
     };
     if !r.is_empty() {
@@ -92,6 +108,17 @@ pub(crate) fn decode_command(input: &[u8]) -> Result<Command, Error> {
 fn put_bytes(buf: &mut BytesMut, b: &[u8]) {
     buf.put_u32_le(u32::try_from(b.len()).expect("command slice exceeds u32::MAX"));
     buf.put_slice(b);
+}
+
+fn put_str(buf: &mut BytesMut, s: &str) {
+    put_bytes(buf, s.as_bytes());
+}
+
+fn put_str_vec(buf: &mut BytesMut, items: &[String]) {
+    buf.put_u32_le(u32::try_from(items.len()).expect("command list exceeds u32::MAX"));
+    for item in items {
+        put_str(buf, item);
+    }
 }
 
 fn put_bool(buf: &mut BytesMut, v: bool) {
@@ -259,6 +286,23 @@ impl<'a> Reader<'a> {
     fn bytes(&mut self) -> Result<Bytes, Error> {
         let len = self.u32()? as usize;
         Ok(Bytes::copy_from_slice(self.take(len)?))
+    }
+
+    fn str(&mut self) -> Result<String, Error> {
+        let len = self.u32()? as usize;
+        let slice = self.take(len)?;
+        std::str::from_utf8(slice)
+            .map(ToOwned::to_owned)
+            .map_err(|_| Error::InvalidCommand("invalid utf-8 in command"))
+    }
+
+    fn str_vec(&mut self) -> Result<Vec<String>, Error> {
+        let count = self.u32()? as usize;
+        let mut out = Vec::with_capacity(count.min(64));
+        for _ in 0..count {
+            out.push(self.str()?);
+        }
+        Ok(out)
     }
 }
 

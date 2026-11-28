@@ -7,6 +7,8 @@ mod events;
 mod fault;
 mod handle;
 mod lease_schedule;
+mod membership;
+mod peer_table;
 mod runtime;
 mod tls;
 mod transport;
@@ -31,6 +33,7 @@ pub use crate::events::{wire_cluster_id, wire_member_id};
 pub use crate::fault::FaultController;
 use crate::fault::FaultState;
 pub use crate::handle::NodeHandle;
+use crate::peer_table::PeerTable;
 use crate::runtime::{ReplicaRuntime, RuntimeConfig};
 pub use crate::tls::PeerTlsConfig;
 use crate::tls::PeerTlsState;
@@ -75,6 +78,8 @@ pub struct NodeConfig {
     pub placement: Option<bool>,
     /// Optional `(sustain_ms, hold_ms)` for `quepaxa::Config::placement_sustain`/`placement_hold`.
     pub placement_periods_ms: Option<(u64, u64)>,
+    /// Optional initial voting member IDs (for joining a cluster outside its initial quorum).
+    pub initial_members: Option<Vec<u32>>,
 }
 
 impl NodeConfig {
@@ -105,6 +110,7 @@ impl NodeConfig {
             tune_in_flight_slots: None,
             placement: None,
             placement_periods_ms: None,
+            initial_members: None,
         }
     }
 }
@@ -181,12 +187,22 @@ pub enum NodeError {
     /// Consensus configuration or protocol error.
     #[error("consensus error: {0}")]
     Consensus(String),
+    /// Invalid argument supplied by caller.
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    /// Referenced cluster member does not exist.
+    #[error("member not found: {0:#x}")]
+    MemberNotFound(u64),
+    /// Operation rejected due to current cluster state.
+    #[error("failed precondition: {0}")]
+    FailedPrecondition(String),
 }
 
 /// Running QuePaxa consensus node owning its replica task, peer mesh, and disk writer thread.
 pub struct ClusterNode {
     handle: NodeHandle,
     peer_addr: SocketAddr,
+    peers: PeerTable,
     #[cfg(feature = "test-util")]
     fault: FaultState,
     shutdown_tx: watch::Sender<bool>,
@@ -220,20 +236,34 @@ impl ClusterNode {
         let mut seed = [0u8; 32];
         getrandom::fill(&mut seed).map_err(|e| NodeError::Consensus(format!("rng failed: {e}")))?;
 
-        let mut members: Vec<NodeId> = cfg.peers.keys().map(|&id| NodeId(id)).collect();
-        if !members.contains(&NodeId(cfg.id)) {
-            members.push(NodeId(cfg.id));
-        }
-        members.sort_unstable();
+        let members: Vec<NodeId> = if let Some(ref init) = cfg.initial_members {
+            if init.is_empty() {
+                return Err(NodeError::InvalidArgument(
+                    "initial_members must not be empty".to_owned(),
+                ));
+            }
+            let mut ids: Vec<NodeId> = init.iter().map(|&id| NodeId(id)).collect();
+            ids.sort_unstable();
+            ids
+        } else {
+            let mut ids: Vec<NodeId> = cfg.peers.keys().map(|&id| NodeId(id)).collect();
+            if !ids.contains(&NodeId(cfg.id)) {
+                ids.push(NodeId(cfg.id));
+            }
+            ids.sort_unstable();
+            ids
+        };
 
         const MILLI_NS: u64 = 1_000_000;
-        let mut qcfg = QuepaxaConfig::new(cfg.cluster_id, NodeId(cfg.id), members, seed);
+        let mut qcfg = QuepaxaConfig::new(cfg.cluster_id, NodeId(cfg.id), members.clone(), seed);
         if let Some(order) = cfg.leader_order {
-            qcfg.leader_order = order.into_iter().map(NodeId).collect();
+            qcfg.leader_order =
+                order.into_iter().map(NodeId).filter(|id| members.contains(id)).collect();
         }
         if let Some(ms) = cfg.retransmit_ms {
             qcfg.retransmit_interval = ms.saturating_mul(MILLI_NS);
         }
+        qcfg.follow_interval = qcfg.retransmit_interval;
         if let Some(ms) = cfg.hedge_min_ms {
             qcfg.hedge_min = ms.saturating_mul(MILLI_NS);
         }
@@ -262,17 +292,20 @@ impl ClusterNode {
         let fault = FaultState::default();
 
         let peer_scheme = if peer_tls_state.is_some() { "https" } else { "tcp" };
+        let empty_peers = HashMap::new();
         let mesh = PeerMesh::start(
             cfg.id,
             cfg.listen_peer,
-            &cfg.peers,
-            peer_tls_state,
+            &empty_peers,
+            peer_tls_state.clone(),
             peer_tx,
             shutdown_rx.clone(),
             fault.clone(),
             &tokio_rt,
         )
         .map_err(|e| NodeError::Storage(format!("bind peer {}: {e}", cfg.listen_peer)))?;
+        let peers =
+            PeerTable::new(cfg.id, &cfg.peers, peer_tls_state, fault.clone(), tokio_rt.clone());
 
         let peer_urls: HashMap<u32, String> =
             cfg.peers.iter().map(|(&id, addr)| (id, format!("{peer_scheme}://{addr}"))).collect();
@@ -294,7 +327,7 @@ impl ClusterNode {
             replica,
             wal,
             snapshots,
-            mesh.links,
+            peers.clone(),
             disk_done_tx,
             fault.clone(),
             Arc::clone(&fenced),
@@ -312,6 +345,7 @@ impl ClusterNode {
         Ok(Self {
             handle,
             peer_addr: mesh.listen_addr,
+            peers,
             #[cfg(feature = "test-util")]
             fault,
             shutdown_tx,
@@ -343,6 +377,7 @@ impl ClusterNode {
     /// Gracefully shuts down the consensus loop, peer mesh, and disk writer thread.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
+        self.peers.shutdown_all();
         let _ = self.events_tx.try_send(Ev::Shutdown);
         if let Some(task) = self.loop_task.take() {
             let _ = task.await;

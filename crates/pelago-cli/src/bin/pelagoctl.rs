@@ -79,9 +79,27 @@ enum Cmd {
     Status,
     /// List cluster members.
     MemberList,
+    /// Add a voting member to the cluster.
+    MemberAdd {
+        /// Peer transport URLs (comma-separated or repeated).
+        #[arg(long = "peer-urls", value_delimiter = ',', required = true)]
+        peer_urls: Vec<String>,
+        /// Add as a non-voting learner (rejected by QuePaxa).
+        #[arg(long)]
+        learner: bool,
+    },
+    /// Remove a member from the cluster by wire ID.
+    MemberRemove { id: String },
+    /// Update a member's peer transport URLs.
+    MemberUpdate {
+        id: String,
+        /// New peer transport URLs (comma-separated or repeated).
+        #[arg(long = "peer-urls", value_delimiter = ',', required = true)]
+        peer_urls: Vec<String>,
+    },
     /// Save a point-in-time MVCC snapshot to a file.
     Snapshot { output: PathBuf },
-    /// Restore a saved snapshot (`PLGSNAP` v2) into an offline node's data directory.
+    /// Restore a saved snapshot (`PLGSNAP` v3) into an offline node's data directory.
     SnapshotRestore {
         input: PathBuf,
         #[arg(long)]
@@ -235,6 +253,22 @@ async fn main() -> Result<()> {
                 );
             }
         }
+        Cmd::MemberAdd { peer_urls, learner } => {
+            let resp = client.member_add(peer_urls, learner).await?;
+            if let Some(m) = resp.member {
+                println!("added member id={} name={} peers={:?}", m.id, m.name, m.peer_ur_ls);
+            }
+        }
+        Cmd::MemberRemove { id } => {
+            let wire_id = parse_member_id(&id)?;
+            let resp = client.member_remove(wire_id).await?;
+            println!("removed member {wire_id}; remaining={}", resp.members.len());
+        }
+        Cmd::MemberUpdate { id, peer_urls } => {
+            let wire_id = parse_member_id(&id)?;
+            let resp = client.member_update(wire_id, peer_urls).await?;
+            println!("updated member {wire_id}; members={}", resp.members.len());
+        }
         Cmd::Snapshot { output } => {
             let bytes = client.snapshot().await?;
             std::fs::write(&output, &bytes)
@@ -244,4 +278,13 @@ async fn main() -> Result<()> {
         Cmd::SnapshotRestore { .. } => unreachable!("handled offline above"),
     }
     Ok(())
+}
+
+fn parse_member_id(raw: &str) -> Result<u64> {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).with_context(|| format!("invalid hex member id '{raw}'"))
+    } else {
+        s.parse::<u64>().with_context(|| format!("invalid member id '{raw}'"))
+    }
 }

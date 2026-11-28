@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::Bytes;
 
 use crate::command::{
-    Applied, Command, CompactReq, DeleteRangeReq, DeleteRangeResp, LeaseChange, PutReq, PutResp,
-    Reply,
+    Applied, Command, CompactReq, DeleteRangeReq, DeleteRangeResp, LeaseChange, MemberMeta, PutReq,
+    PutResp, Reply,
 };
 use crate::key_index::{KeyHistory, VersionEntry};
 use crate::lease::{LeaseInfo, LeaseTable};
@@ -22,6 +22,7 @@ pub struct Store {
     pub(crate) rev_index: BTreeMap<i64, Vec<Bytes>>,
     pub(crate) leases: LeaseTable,
     pub(crate) alarms: BTreeSet<(u64, u8)>,
+    pub(crate) member_meta: BTreeMap<u32, MemberMeta>,
 }
 
 impl Default for Store {
@@ -41,6 +42,7 @@ impl Store {
             rev_index: BTreeMap::new(),
             leases: LeaseTable::default(),
             alarms: BTreeSet::new(),
+            member_meta: BTreeMap::new(),
         }
     }
 
@@ -248,7 +250,33 @@ impl Store {
                     compacted_rev: None,
                 })
             }
+            Command::MemberMetaUpsert { id, meta } => {
+                self.member_meta.insert(*id, meta.clone());
+                Ok(Applied {
+                    revision: self.revision,
+                    reply: Reply::MemberMeta { revision: self.revision },
+                    events: Vec::new(),
+                    lease_change: None,
+                    compacted_rev: None,
+                })
+            }
+            Command::MemberMetaRemove { id } => {
+                self.member_meta.remove(id);
+                Ok(Applied {
+                    revision: self.revision,
+                    reply: Reply::MemberMeta { revision: self.revision },
+                    events: Vec::new(),
+                    lease_change: None,
+                    compacted_rev: None,
+                })
+            }
         }
+    }
+
+    /// Replicated cluster member metadata indexed by internal node ID.
+    #[must_use]
+    pub fn member_meta(&self) -> &BTreeMap<u32, MemberMeta> {
+        &self.member_meta
     }
 
     /// Lists all active replicated alarms as `(member_id, alarm_type)` pairs.

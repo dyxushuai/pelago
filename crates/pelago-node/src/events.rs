@@ -13,6 +13,18 @@ use crate::{LeaseTtlReply, MemberInfo, NodeError, StatusInfo};
 /// Result returned by [`Ev::Alarms`] and [`ReadTask::Alarms`].
 pub(crate) type AlarmsReply = Result<(i64, Vec<(u64, u8)>), NodeError>;
 
+/// Result returned by [`Ev::MemberAdd`].
+pub(crate) type MemberAddReply = Result<(i64, MemberInfo, Vec<MemberInfo>), NodeError>;
+
+/// Result returned by [`Ev::Members`], [`Ev::MemberRemove`], and [`Ev::MemberUpdate`].
+pub(crate) type MembersReply = Result<(i64, Vec<MemberInfo>), NodeError>;
+
+/// Pending consensus proposal waiting for commit notification.
+pub(crate) enum PendingWrite {
+    Command(oneshot::Sender<Result<Applied, NodeError>>),
+    MemberUpdate(oneshot::Sender<MembersReply>),
+}
+
 /// Completion events sent back from the dedicated disk writer thread.
 pub(crate) enum DiskDone {
     Persisted { id: PersistId, ok: bool },
@@ -70,7 +82,23 @@ pub(crate) enum Ev {
     },
     Members {
         linearizable: bool,
-        reply: oneshot::Sender<Result<(i64, Vec<MemberInfo>), NodeError>>,
+        reply: oneshot::Sender<MembersReply>,
+    },
+    MemberAdd {
+        name: String,
+        peer_urls: Vec<String>,
+        client_urls: Vec<String>,
+        reply: oneshot::Sender<MemberAddReply>,
+    },
+    MemberRemove {
+        wire_id: u64,
+        reply: oneshot::Sender<MembersReply>,
+    },
+    MemberUpdate {
+        wire_id: u64,
+        peer_urls: Vec<String>,
+        client_urls: Vec<String>,
+        reply: oneshot::Sender<MembersReply>,
     },
     HashKv {
         revision: i64,
@@ -130,6 +158,8 @@ pub(crate) fn map_quepaxa_err(e: quepaxa::Error) -> NodeError {
         quepaxa::Error::Busy => NodeError::Busy,
         quepaxa::Error::PayloadTooLarge => NodeError::PayloadTooLarge,
         quepaxa::Error::Fenced => NodeError::Fenced,
+        quepaxa::Error::InvalidConfig(why) => NodeError::InvalidArgument(why.to_owned()),
+        quepaxa::Error::ReconfigurationPending => NodeError::FailedPrecondition(e.to_string()),
         other => NodeError::Consensus(other.to_string()),
     }
 }
@@ -137,6 +167,9 @@ pub(crate) fn map_quepaxa_err(e: quepaxa::Error) -> NodeError {
 pub(crate) fn map_drop_reason(reason: DropReason) -> NodeError {
     match reason {
         DropReason::Fenced => NodeError::Fenced,
+        DropReason::Superseded => {
+            NodeError::FailedPrecondition("membership change superseded; retry".to_owned())
+        }
         _ => NodeError::UnknownOutcome,
     }
 }

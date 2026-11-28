@@ -3,8 +3,8 @@
 use bytes::Bytes;
 use pelago_mvcc::{
     Command, CompactReq, Compare, CompareOp, CompareTarget, DeleteRangeReq, Error, EventKind,
-    KeyRange, LeaseChange, PutReq, RangeReq, Reply, SnapshotError, SortOrder, SortTarget, Store,
-    TxnOp, TxnOpResp, TxnReq, decode_snapshot, encode_snapshot,
+    KeyRange, LeaseChange, MemberMeta, PutReq, RangeReq, Reply, SnapshotError, SortOrder,
+    SortTarget, Store, TxnOp, TxnOpResp, TxnReq, decode_snapshot, encode_snapshot,
 };
 use proptest::prelude::*;
 
@@ -446,4 +446,32 @@ fn inverted_and_equal_key_range_does_not_panic() {
         .unwrap();
     let Reply::Txn(t) = txn.reply else { panic!("expected txn") };
     assert!(t.succeeded);
+}
+
+#[test]
+fn member_meta_commands_codec_and_snapshot_roundtrip() {
+    let mut store = Store::new();
+    let upsert = Command::MemberMetaUpsert {
+        id: 3,
+        meta: MemberMeta {
+            name: "node-3".to_owned(),
+            peer_urls: vec!["tcp://127.0.0.1:2383".to_owned()],
+            client_urls: vec!["http://127.0.0.1:2373".to_owned()],
+        },
+    };
+    let wire = upsert.encode();
+    assert_eq!(Command::decode(&wire).unwrap(), upsert);
+    let applied = store.apply(&upsert).unwrap();
+    assert_eq!(applied.revision, 1);
+    assert_eq!(store.member_meta().len(), 1);
+
+    let snap = encode_snapshot(&store);
+    let restored = decode_snapshot(&snap).unwrap();
+    assert_eq!(restored, store);
+
+    let remove = Command::MemberMetaRemove { id: 3 };
+    let wire_rm = remove.encode();
+    assert_eq!(Command::decode(&wire_rm).unwrap(), remove);
+    store.apply(&remove).unwrap();
+    assert!(store.member_meta().is_empty());
 }
