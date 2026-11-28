@@ -11,7 +11,6 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-QUEPAXA_DIR="${QUEPAXA_DIR:-$(cd "$ROOT/../quepaxa" && pwd)}"
 # shellcheck source=bench/lib.sh
 source "$HERE/lib.sh"
 
@@ -26,7 +25,7 @@ for arg in "$@"; do
 done
 [[ ${#SCENARIOS[@]} -gt 0 ]] || SCENARIOS=(calm calm-best crash partition slow jitter)
 
-ensure_heavy_lock "$QUEPAXA_DIR" "$0" "$@"
+ensure_heavy_lock "$0" "$@"
 
 REGIONS=(us-east us-west eu-west ap-ne sa-east)
 REPLICA_CPUS=("0-1" "2-3" "4-5" "6-7" "8-9")
@@ -81,8 +80,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> Building $PLG_IMAGE (using quepaxa at $QUEPAXA_DIR)"
-docker build --build-context "quepaxa=$QUEPAXA_DIR" -f "$HERE/Dockerfile" -t "$PLG_IMAGE" "$ROOT" >/dev/null
+echo "==> Building $PLG_IMAGE"
+docker build -f "$HERE/Dockerfile" -t "$PLG_IMAGE" "$ROOT" >/dev/null
 ensure_network
 
 EXTRA_ENV="regions: ${REGIONS[*]} | far: ap-ne(3), best: us-east(0) | repeats: $REPEATS | rate: $RATE/s | conns: $CONNS | val_size: $VAL_SIZE | warmup: ${WARMUP_S}s | duration: ${DURATION_S}s | snapshot_every: $SNAPSHOT_EVERY"

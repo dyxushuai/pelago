@@ -14,7 +14,6 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-QUEPAXA_DIR="${QUEPAXA_DIR:-$(cd "$ROOT/../quepaxa" && pwd)}"
 # shellcheck source=bench/lib.sh
 source "$HERE/lib.sh"
 
@@ -29,7 +28,7 @@ for arg in "$@"; do
 done
 [[ ${#SCENARIOS[@]} -gt 0 ]] || SCENARIOS=(steady mixed load faults)
 
-ensure_heavy_lock "$QUEPAXA_DIR" "$0" "$@"
+ensure_heavy_lock "$0" "$@"
 
 NODE_CPUS=("0-2" "3-5" "6-8")
 GEN_CPUS="${GEN_CPUS:-9-12}"
@@ -78,8 +77,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> Building $PLG_IMAGE (using quepaxa at $QUEPAXA_DIR)"
-docker build --build-context "quepaxa=$QUEPAXA_DIR" -f "$HERE/Dockerfile" -t "$PLG_IMAGE" "$ROOT" >/dev/null
+echo "==> Building $PLG_IMAGE"
+docker build -f "$HERE/Dockerfile" -t "$PLG_IMAGE" "$ROOT" >/dev/null
 ensure_network
 
 EXTRA_ENV="node_cpus: ${NODE_CPUS[*]} | gen_cpus: $GEN_CPUS | repeats: $REPEATS | interleave: $INTERLEAVE | conns: $CONNS | clients: $CLIENTS | val_size: $VAL_SIZE | warmup: ${WARMUP_S}s | duration: ${DURATION_S}s | fault_dur: ${FAULT_DURATION_S}s | snapshot_every: $SNAPSHOT_EVERY"

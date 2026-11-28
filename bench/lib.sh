@@ -13,16 +13,16 @@ replica_ip() { echo "${IP_PREFIX}.$((10 + $1))"; }
 gen_ip() { echo "${IP_PREFIX}.$((20 + $1))"; }
 
 ensure_heavy_lock() {
-  local quepaxa_dir="$1" script="$2"
-  shift 2
-  local lock_script="$quepaxa_dir/scripts/heavy"
+  local script="$1"
+  shift
   if [[ "${PLG_HEAVY_LOCKED:-0}" != "1" ]]; then
-    if [[ ! -x "$lock_script" ]]; then
-      echo "ERROR: heavy lock script not found at $lock_script" >&2
-      exit 1
-    fi
     export PLG_HEAVY_LOCKED=1
-    exec "$lock_script" "$script" "$@"
+    if [[ -n "${HEAVY_LOCK_SCRIPT:-}" && -x "${HEAVY_LOCK_SCRIPT}" ]]; then
+      exec "$HEAVY_LOCK_SCRIPT" "$script" "$@"
+    fi
+    local lock_file="${PELAGO_BENCH_LOCK:-${XDG_RUNTIME_DIR:-/tmp}/pelago-bench.lock}"
+    mkdir -p "$(dirname "$lock_file")"
+    exec flock "$lock_file" "$script" "$@"
   fi
 }
 

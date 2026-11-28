@@ -5,7 +5,7 @@ This document records the 3-repeat interleaved (`REPEATS=3 INTERLEAVE=1`) head-t
 ## Harness & Fairness Guarantees
 
 - **Harnesses:** `bench/run-lan.sh` + `bench/summarize.sh` (3-node LAN) and `bench/run-wan.sh` + `bench/summarize-wan.sh` (5-region WAN), driving `bench/loadgen` (`go.etcd.io/etcd/client/v3` v3.5.17 gRPC client) inside Docker (`plg-bench:local`).
-- **Execution order & lock isolation:** Repeats are interleaved per data point (`INTERLEAVE=1`) so host background variance affects all systems symmetrically, serialized under `/run/user/1000/quepaxa-heavy.lock`, isolated on `plg-n*` / `plg-gen` containers over subnet `172.31.251.0/24`, with raw artifacts stored outside git under `~/.local/share/pelago-eval/`.
+- **Execution order & lock isolation:** Repeats are interleaved per data point (`INTERLEAVE=1`) so host background variance affects all systems symmetrically, serialized under an exclusive `flock` benchmark serialization lock (`PELAGO_BENCH_LOCK`), isolated on `plg-n*` / `plg-gen` containers over subnet `172.31.251.0/24`, with raw artifacts stored outside git under `~/.local/share/pelago-eval/`.
 - **Real durability & live disk regime probe:** Both `pelagod` and `etcd` write WAL/state to bind-mounted host `ext4` data directories (`~/.local/share/pelago-eval/data/n{0..4}`) with real `fdatasync`/`fsync` enabled. A synchronized `O_SYNC` 512 B append probe (`plg-disk-probe`) measures host disk `fsync` p50/max during every measurement window (`fast` if p50 < `6.0 ms`, `slow` if ≥ `6.0 ms`).
 - **Coordinated-omission-free open-loop timing:** Open-loop workloads schedule requests at fixed inter-arrival timestamps and measure end-to-end latency from scheduled issue time (`max-in-flight = 4,096`).
 - **etcd configurations:**

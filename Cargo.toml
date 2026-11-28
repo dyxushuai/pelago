@@ -38,7 +38,7 @@ mimalloc = { version = "0.1.52", default-features = false }
 proptest = "1.12"
 prost = "0.14.4"
 protox = "0.10.0"
-quepaxa = { path = "../quepaxa/crates/quepaxa" }
+quepaxa = { git = "https://github.com/dyxushuai/quepaxa.git", rev = "e7df201f6d433031a45998a9b934cfaa87671b82" }
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 rustls-pki-types = { version = "1.15", features = ["std"] }
