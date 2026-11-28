@@ -181,7 +181,17 @@ etcd_leader_idx() {
       raw="$(docker exec "plg-n$i" etcdctl --endpoints="$eps" endpoint status -w json 2>/dev/null || true)"
       if [[ -n "$raw" ]]; then
         local ip
-        ip="$(echo "$raw" | jq -r '.[] | select(.Status.header.member_id == .Status.leader) | .Endpoint' | head -1 | sed -E 's#https?://([^:]+):.*#\1#')"
+        ip="$(python3 -c '
+import json, re, sys
+for item in json.loads(sys.argv[1]):
+    st = item.get("Status", {})
+    hdr = st.get("header", {})
+    if int(hdr.get("member_id", -1)) == int(st.get("leader", -2)):
+        ep = re.sub(r"^https?://", "", item.get("Endpoint", ""))
+        ep = re.sub(r":[0-9]+$", "", ep)
+        print(ep)
+        break
+' "$raw" 2>/dev/null || true)"
         if [[ -n "$ip" ]]; then
           echo $(( ${ip##*.} - 10 ))
           return 0
@@ -198,7 +208,14 @@ etcd_move_leader() {
     eps+="${eps:+,}$(replica_ip "$i"):2379"
   done
   raw="$(docker exec plg-n0 etcdctl --endpoints="$eps" endpoint status -w json 2>/dev/null)"
-  mid="$(echo "$raw" | jq -r ".[] | select(.Endpoint | contains(\"$(replica_ip "$target_idx"):2379\")) | .Status.header.member_id" | head -1)"
+  mid="$(python3 -c '
+import json, sys
+target = sys.argv[1]
+for item in json.loads(sys.argv[2]):
+    if target in item.get("Endpoint", ""):
+        print(format(int(item["Status"]["header"]["member_id"]), "x"))
+        break
+' "$(replica_ip "$target_idx"):2379" "$raw")"
   cur_idx="$(etcd_leader_idx "$n")"
   if [[ "$cur_idx" != "$target_idx" ]]; then
     docker exec "plg-n$cur_idx" etcdctl --endpoints="http://$(replica_ip "$cur_idx"):2379" move-leader "$mid" >/dev/null
