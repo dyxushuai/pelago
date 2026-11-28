@@ -61,7 +61,8 @@ pub(crate) struct ReplicaRuntime {
     pub(crate) pending_writes: HashMap<ProposalId, PendingWrite>,
     pub(crate) pending_reads: HashMap<ProposalId, ReadTask>,
     pub(crate) pending_reconfig: Option<PendingReconfig>,
-    pub(crate) learner_applied: HashMap<u32, u64>,
+    pub(crate) last_reconfig_from: Option<u64>,
+    pub(crate) learner_applied: HashMap<u32, (u64, Instant)>,
     pub(crate) last_learner_progress: (u64, Instant),
     last_progress_tick: Instant,
 }
@@ -150,6 +151,7 @@ impl ReplicaRuntime {
             pending_writes: HashMap::new(),
             pending_reads: HashMap::new(),
             pending_reconfig: None,
+            last_reconfig_from: None,
             learner_applied: HashMap::new(),
             last_learner_progress: (0, now_inst),
             last_progress_tick: now_inst,
@@ -164,6 +166,7 @@ impl ReplicaRuntime {
             rt.replica
                 .install_snapshot(now, Slot(through), core)
                 .map_err(|e| NodeError::Consensus(e.to_string()))?;
+            rt.sync_peer_table_after_reconfig(&[]);
             rt.drain_actions();
             rt.flush_pending_disk();
         }
@@ -315,7 +318,9 @@ impl ReplicaRuntime {
         }
         if self.replica.next_deadline().is_some_and(|t| t <= self.now_ts()) {
             let now = self.now_ts();
-            let _ = self.replica.handle_timeout(now);
+            if let Err(e) = self.replica.handle_timeout(now) {
+                tracing::warn!("node {}: replica.handle_timeout failed: {e}", self.cfg.id);
+            }
             self.drain_actions();
         }
 
@@ -330,15 +335,14 @@ impl ReplicaRuntime {
             self.drain_actions();
         }
 
-        let is_leader = self.replica.members().first().is_some_and(|m| m.id.0 == self.cfg.id);
-        if is_leader
-            && self.replica.is_member()
-            && let Some(target_rev) = self.auto_compactor.due_target(
-                now_inst,
-                self.store.revision(),
-                self.store.compacted_revision(),
-            )
-        {
+        let can_propose = self.replica.is_member()
+            && self.replica.members().first().is_some_and(|m| m.id.0 == self.cfg.id);
+        if let Some(target_rev) = self.auto_compactor.tick(
+            now_inst,
+            self.store.revision(),
+            self.store.compacted_revision(),
+            can_propose,
+        ) {
             let now = self.now_ts();
             match self
                 .replica

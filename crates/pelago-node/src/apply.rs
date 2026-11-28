@@ -64,7 +64,11 @@ impl ReplicaRuntime {
                     self.watch_hub.fail_all_streams("replica is fenced after a storage failure");
                     Input::StorageFailed(id)
                 };
-                let _ = self.replica.handle(now, input);
+                if let Err(e) = self.replica.handle(now, input)
+                    && !self.fenced
+                {
+                    warn!("node {}: replica.handle(Persisted) failed: {e}", self.cfg.id);
+                }
                 self.drain_actions();
             }
             DiskDone::LocalSnapshotDone { through, core, saved } => {
@@ -94,7 +98,7 @@ impl ReplicaRuntime {
                     {
                         Ok(true) => {
                             self.store = snap.store;
-                            self.peers.sync_from_meta(self.store.member_meta());
+                            self.sync_peer_table_after_reconfig(&[]);
                             self.watch_hub.on_snapshot(&self.store);
                             self.lease_schedule.seed(&self.store.list_leases(), Instant::now());
                             self.applied = snap.through + 1;
@@ -125,7 +129,7 @@ impl ReplicaRuntime {
                 self.pending_reads.insert(id, task);
                 self.drain_actions();
             }
-            Err(e) => send_read_error(task, map_quepaxa_err(e)),
+            Err(e) => task.send_err(map_quepaxa_err(e)),
         }
     }
 
@@ -134,7 +138,9 @@ impl ReplicaRuntime {
             PeerFrame::Consensus(bytes) => {
                 if !self.fenced {
                     let now = self.now_ts();
-                    let _ = self.replica.handle(now, Input::Message(bytes));
+                    if let Err(e) = self.replica.handle(now, Input::Message(bytes)) {
+                        warn!("node {}: replica.handle(Message) failed: {e}", self.cfg.id);
+                    }
                     self.drain_actions();
                 }
             }
@@ -158,10 +164,16 @@ impl ReplicaRuntime {
                 }
             }
             PeerFrame::LearnerProgress { from, applied } => {
-                let entry = self.learner_applied.entry(from).or_insert(0);
-                if applied > *entry {
-                    *entry = applied;
-                }
+                let now = Instant::now();
+                self.learner_applied
+                    .entry(from)
+                    .and_modify(|(prev, ts)| {
+                        if applied >= *prev {
+                            *prev = applied;
+                            *ts = now;
+                        }
+                    })
+                    .or_insert((applied, now));
             }
         }
     }
@@ -171,7 +183,7 @@ impl ReplicaRuntime {
         cmd: Command,
         reply: tokio::sync::oneshot::Sender<Result<pelago_mvcc::Applied, NodeError>>,
     ) {
-        if cmd.is_quota_checked_write() {
+        if cmd.always_puts() {
             if self.store.has_nospace_alarm() {
                 let _ = reply.send(Err(NodeError::NoSpace));
                 return;
@@ -180,8 +192,9 @@ impl ReplicaRuntime {
                 let projected = (self.store.approx_size_bytes().max(0) as u64)
                     .saturating_add(cmd.estimated_write_bytes());
                 if projected > self.cfg.quota_backend_bytes {
-                    self.maybe_trigger_nospace_alarm();
-                    self.drain_actions();
+                    if self.maybe_trigger_nospace_alarm() {
+                        self.drain_actions();
+                    }
                     let _ = reply.send(Err(NodeError::NoSpace));
                     return;
                 }
@@ -199,21 +212,23 @@ impl ReplicaRuntime {
         }
     }
 
-    pub(crate) fn maybe_trigger_nospace_alarm(&mut self) {
+    pub(crate) fn maybe_trigger_nospace_alarm(&mut self) -> bool {
         if self.fenced
             || self.nospace_alarm_pending
             || self.cfg.quota_backend_bytes == 0
             || self.store.has_nospace_alarm()
             || !self.replica.is_member()
         {
-            return;
+            return false;
         }
         let cmd = Command::AlarmActivate { member_id: wire_member_id(self.cfg.id), alarm: 1 };
         let now = self.now_ts();
         if let Ok(id) = self.replica.propose(now, cmd.encode()) {
             self.nospace_alarm_pending = true;
             self.pending_writes.insert(id, PendingWrite::InternalAlarm);
+            return true;
         }
+        false
     }
 
     pub(crate) fn drain_actions(&mut self) {
@@ -226,6 +241,13 @@ impl ReplicaRuntime {
             self.replica.poll_actions(&mut actions);
             if actions.is_empty() {
                 if self.advance_pending_reconfig() {
+                    continue;
+                }
+                if applied_advanced
+                    && self.cfg.quota_backend_bytes > 0
+                    && self.store.approx_size_bytes().max(0) as u64 >= self.cfg.quota_backend_bytes
+                    && self.maybe_trigger_nospace_alarm()
+                {
                     continue;
                 }
                 break;
@@ -268,8 +290,9 @@ impl ReplicaRuntime {
                                 self.resolve_pending_write(entry.id, res);
                             }
                         }
-                        let removed = self.store.activate_reconfigs_through(self.applied);
-                        if !removed.is_empty() {
+                        let (activated, removed) =
+                            self.store.activate_reconfigs_through(self.applied);
+                        if activated {
                             self.sync_peer_table_after_reconfig(&removed);
                         }
                     }
@@ -330,7 +353,7 @@ impl ReplicaRuntime {
                             }
                         }
                         if let Some(task) = self.pending_reads.remove(&id) {
-                            send_read_error(task, err);
+                            task.send_err(err);
                         }
                     }
                     Action::Reconfigured { epoch, from, members } => {
@@ -338,9 +361,17 @@ impl ReplicaRuntime {
                             "node {}: epoch {epoch} at slot {}: {members:?}",
                             self.cfg.id, from.0
                         );
+                        self.last_reconfig_from = Some(from.0);
                         if from.0 >= self.applied {
                             let voters: Vec<u32> = members.iter().map(|m| m.0).collect();
                             self.store.schedule_reconfig(from.0, voters);
+                            if from.0 == self.applied {
+                                let (activated, removed) =
+                                    self.store.activate_reconfigs_through(self.applied);
+                                if activated {
+                                    self.sync_peer_table_after_reconfig(&removed);
+                                }
+                            }
                         }
                     }
                     Action::Retired { epoch } => {
@@ -354,12 +385,7 @@ impl ReplicaRuntime {
         }
 
         if applied_advanced {
-            if self.cfg.quota_backend_bytes > 0
-                && self.store.approx_size_bytes().max(0) as u64 >= self.cfg.quota_backend_bytes
-            {
-                self.maybe_trigger_nospace_alarm();
-            }
-            self.maybe_broadcast_learner_progress(true);
+            self.maybe_broadcast_learner_progress(false);
         }
 
         // Snapshot only after every Commit in `actions` has been applied so `self.applied`
@@ -470,28 +496,5 @@ impl ReplicaRuntime {
             }
         }
         alarms
-    }
-}
-
-fn send_read_error(task: ReadTask, err: NodeError) {
-    match task {
-        ReadTask::Range { reply, .. } => {
-            let _ = reply.send(Err(err));
-        }
-        ReadTask::LeaseTtl { reply, .. } => {
-            let _ = reply.send(Err(err));
-        }
-        ReadTask::LeaseList { reply } => {
-            let _ = reply.send(Err(err));
-        }
-        ReadTask::Members { reply } => {
-            let _ = reply.send(Err(err));
-        }
-        ReadTask::HashKv { reply, .. } => {
-            let _ = reply.send(Err(err));
-        }
-        ReadTask::Alarms { reply } => {
-            let _ = reply.send(Err(err));
-        }
     }
 }

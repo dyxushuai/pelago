@@ -25,6 +25,7 @@ pub(crate) struct AutoCompactor {
     sample_interval: Duration,
     last_check: Instant,
     samples: VecDeque<(Instant, i64)>,
+    pending_periodic_target: Option<i64>,
     in_flight: bool,
 }
 
@@ -41,7 +42,14 @@ impl AutoCompactor {
         if matches!(policy, Some(AutoCompaction::Periodic { retention }) if !retention.is_zero()) {
             samples.push_back((now, initial_rev));
         }
-        Self { policy, sample_interval, last_check: now, samples, in_flight: false }
+        Self {
+            policy,
+            sample_interval,
+            last_check: now,
+            samples,
+            pending_periodic_target: None,
+            in_flight: false,
+        }
     }
 
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
@@ -56,11 +64,15 @@ impl AutoCompactor {
         Some(self.last_check + self.sample_interval)
     }
 
-    pub(crate) fn due_target(
+    /// Advances sampling state on every node (preventing timer busy-spins on followers and keeping
+    /// periodic retention history warm across leadership changes) and returns a compaction target
+    /// only when `can_propose` is true.
+    pub(crate) fn tick(
         &mut self,
         now: Instant,
         current_rev: i64,
         compacted_rev: i64,
+        can_propose: bool,
     ) -> Option<i64> {
         if self.in_flight {
             return None;
@@ -74,16 +86,19 @@ impl AutoCompactor {
                     self.last_check = now;
                     self.samples.push_back((now, current_rev));
                 }
-                let mut target: Option<i64> = None;
                 while let Some(&(ts, rev)) = self.samples.front() {
                     if now.saturating_duration_since(ts) >= retention {
-                        target = Some(rev);
+                        self.pending_periodic_target =
+                            Some(self.pending_periodic_target.map_or(rev, |p| p.max(rev)));
                         self.samples.pop_front();
                     } else {
                         break;
                     }
                 }
-                let rev = target?;
+                if !can_propose {
+                    return None;
+                }
+                let rev = self.pending_periodic_target.take()?;
                 if rev > compacted_rev && rev <= current_rev {
                     self.in_flight = true;
                     Some(rev)
@@ -99,6 +114,9 @@ impl AutoCompactor {
                     return None;
                 }
                 self.last_check = now;
+                if !can_propose {
+                    return None;
+                }
                 let target = current_rev.saturating_sub(keep_revisions);
                 if target > compacted_rev && target > 0 {
                     self.in_flight = true;
@@ -127,20 +145,39 @@ mod tests {
             t0,
             1,
         );
-        assert_eq!(c.due_target(t0 + Duration::from_millis(100), 10, 0), None);
-        assert_eq!(c.due_target(t0 + Duration::from_millis(200), 20, 0), Some(1));
-        assert_eq!(c.due_target(t0 + Duration::from_millis(300), 20, 1), None);
+        assert_eq!(c.tick(t0 + Duration::from_millis(100), 10, 0, true), None);
+        assert_eq!(c.tick(t0 + Duration::from_millis(200), 20, 0, true), Some(1));
+        assert_eq!(c.tick(t0 + Duration::from_millis(300), 20, 1, true), None);
         c.on_finished();
-        assert_eq!(c.due_target(t0 + Duration::from_millis(310), 25, 1), Some(10));
+        assert_eq!(c.tick(t0 + Duration::from_millis(310), 25, 1, true), Some(10));
     }
 
     #[test]
-    fn revision_compactor_keeps_last_n_revisions() {
+    fn follower_advances_deadline_without_spinning_and_preserves_failover_target() {
+        let t0 = Instant::now();
+        let mut c = AutoCompactor::new(
+            Some(AutoCompaction::Periodic { retention: Duration::from_millis(200) }),
+            t0,
+            1,
+        );
+        let t1 = t0 + Duration::from_millis(100);
+        assert_eq!(c.tick(t1, 10, 0, false), None);
+        assert!(c.next_deadline().expect("deadline") > t1);
+        let t2 = t0 + Duration::from_millis(200);
+        assert_eq!(c.tick(t2, 20, 0, false), None);
+        assert!(c.next_deadline().expect("deadline") > t2);
+        assert_eq!(c.tick(t2 + Duration::from_millis(10), 20, 0, true), Some(1));
+    }
+
+    #[test]
+    fn revision_compactor_keeps_last_n_revisions_and_advances_on_follower() {
         let t0 = Instant::now();
         let mut c = AutoCompactor::new(Some(AutoCompaction::Revision { keep_revisions: 5 }), t0, 1);
-        assert_eq!(c.due_target(t0 + Duration::from_millis(250), 5, 0), None);
-        assert_eq!(c.due_target(t0 + Duration::from_millis(500), 12, 0), Some(7));
+        let t1 = t0 + Duration::from_millis(250);
+        assert_eq!(c.tick(t1, 5, 0, false), None);
+        assert!(c.next_deadline().expect("deadline") > t1);
+        assert_eq!(c.tick(t0 + Duration::from_millis(500), 12, 0, true), Some(7));
         c.on_finished();
-        assert_eq!(c.due_target(t0 + Duration::from_millis(800), 12, 7), None);
+        assert_eq!(c.tick(t0 + Duration::from_millis(800), 12, 7, true), None);
     }
 }

@@ -146,6 +146,31 @@ pub(crate) enum ReadTask {
     },
 }
 
+impl ReadTask {
+    pub(crate) fn send_err(self, err: NodeError) {
+        match self {
+            Self::Range { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+            Self::LeaseTtl { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+            Self::LeaseList { reply } => {
+                let _ = reply.send(Err(err));
+            }
+            Self::Members { reply } => {
+                let _ = reply.send(Err(err));
+            }
+            Self::HashKv { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+            Self::Alarms { reply } => {
+                let _ = reply.send(Err(err));
+            }
+        }
+    }
+}
+
 /// Maps a 0-based internal consensus node ID to a strictly non-zero etcd v3 wire `member_id`.
 ///
 /// Unmodified etcd v3 clients treat `member_id == 0` and `leader == 0` as unset / no-leader.

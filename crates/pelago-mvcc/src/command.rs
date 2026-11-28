@@ -433,15 +433,16 @@ impl Command {
         crate::codec::decode_command(bytes)
     }
 
-    /// Returns `true` if this command can grow MVCC storage and must be rejected while a
-    /// `NOSPACE` alarm is active or when the backend quota would be exceeded.
+    /// Returns `true` if this command can grow MVCC storage via a `Put` in any branch.
     #[must_use]
     pub fn is_quota_checked_write(&self) -> bool {
-        match self {
-            Self::Put(_) => true,
-            Self::Txn(req) => txn_has_put(req),
-            _ => false,
-        }
+        matches!(self, Self::Put(_)) || matches!(self, Self::Txn(r) if txn_has_put(r))
+    }
+
+    /// Returns `true` if this command unconditionally executes a `Put` regardless of MVCC state.
+    #[must_use]
+    pub fn always_puts(&self) -> bool {
+        matches!(self, Self::Put(_)) || matches!(self, Self::Txn(r) if txn_always_puts(r))
     }
 
     /// Approximate upper bound on additional MVCC storage bytes this command may add.
@@ -455,12 +456,30 @@ impl Command {
     }
 }
 
-fn txn_has_put(t: &TxnReq) -> bool {
-    t.success.iter().chain(t.failure.iter()).any(|op| match op {
+fn ops_put(ops: &[TxnOp], unconditional: bool) -> bool {
+    ops.iter().any(|op| match op {
         TxnOp::Put(_) => true,
-        TxnOp::Txn(sub) => txn_has_put(sub),
+        TxnOp::Txn(sub) => {
+            if unconditional {
+                txn_always_puts(sub)
+            } else {
+                txn_has_put(sub)
+            }
+        }
         TxnOp::Range(_) | TxnOp::DeleteRange(_) => false,
     })
+}
+
+fn txn_has_put(t: &TxnReq) -> bool {
+    ops_put(&t.success, false) || ops_put(&t.failure, false)
+}
+
+fn txn_always_puts(t: &TxnReq) -> bool {
+    if t.compare.is_empty() {
+        ops_put(&t.success, true)
+    } else {
+        ops_put(&t.success, true) && ops_put(&t.failure, true)
+    }
 }
 
 fn estimate_txn_write_bytes(t: &TxnReq) -> u64 {

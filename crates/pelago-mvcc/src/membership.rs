@@ -73,11 +73,13 @@ impl Store {
     /// Applies every scheduled reconfiguration whose activation slot `<= applied`.
     ///
     /// Promotes any learner present in the activated voting set (`is_learner = false`), removes
-    /// any former voter absent from the activated voting set from `member_meta`, and returns the
-    /// removed voter IDs.
-    pub fn activate_reconfigs_through(&mut self, applied: u64) -> Vec<u32> {
+    /// any former voter absent from the activated voting set from `member_meta`, and returns
+    /// `(activated, removed_meta_ids)` so callers can always prune departed bootstrap voters too.
+    pub fn activate_reconfigs_through(&mut self, applied: u64) -> (bool, Vec<u32>) {
+        let mut activated = false;
         let mut removed = Vec::new();
         while self.pending_reconfigs.first().is_some_and(|(from, _)| *from <= applied) {
+            activated = true;
             let (_, voters) = self.pending_reconfigs.remove(0);
             if let Some(&max_id) = voters.iter().max() {
                 self.next_member_id = self.next_member_id.max(max_id.saturating_add(1));
@@ -99,6 +101,6 @@ impl Store {
                 }
             }
         }
-        removed
+        (activated, removed)
     }
 }

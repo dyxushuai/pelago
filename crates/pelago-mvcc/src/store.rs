@@ -88,6 +88,9 @@ impl Store {
                 if req.key.is_empty() {
                     return Err(Error::EmptyKey);
                 }
+                if self.has_nospace_alarm() {
+                    return Err(Error::NoSpace);
+                }
                 let next_rev = self.revision + 1;
                 let (resp, ev) = self.put_at(req, next_rev, 0)?;
                 self.revision = next_rev;

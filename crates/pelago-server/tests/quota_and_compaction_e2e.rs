@@ -9,7 +9,10 @@ use std::time::Duration;
 use pelago_client::{ClientError, PelagoClient};
 use pelago_mvcc::{SNAPSHOT_MAGIC, decode_snapshot};
 use pelago_node::{AutoCompaction, ClusterNode, NodeConfig};
-use pelago_proto::etcdserverpb::{AlarmRequest, AlarmType, RangeRequest, alarm_request};
+use pelago_proto::etcdserverpb::{
+    AlarmRequest, AlarmType, Compare, PutRequest, RangeRequest, RequestOp, TxnRequest,
+    alarm_request, compare, request_op,
+};
 use pelago_server::PelagoServer;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -244,6 +247,122 @@ async fn off_loop_snapshot_export_produces_valid_v4_snapshot() {
     assert!(raw.starts_with(SNAPSHOT_MAGIC), "expected PLGSNAP v4 header");
     let store = decode_snapshot(&raw).expect("decode v4 snapshot");
     assert_eq!(store.revision(), 21);
+    for n in nodes {
+        n.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_burst_crossing_quota_does_not_wedge_and_enforces_conditional_txn() {
+    let nodes = start_cluster([0x65; 16], 3, 4 * 1024, None).await;
+    let mut c0 = nodes[0].client().await;
+    c0.put(b"/seed", b"ok", 0).await.expect("seed write");
+
+    // Blast 12 concurrent 1 KiB puts across all 3 nodes so writes cross the 4 KiB quota in flight
+    // and exercise post-apply NOSPACE alarm draining + deterministic Store::apply enforcement.
+    let mut tasks = Vec::new();
+    for i in 0..12usize {
+        let mut cli = nodes[i % 3].client().await;
+        tasks.push(tokio::spawn(async move {
+            cli.put(format!("/burst/{i:02}"), vec![b'z'; 1024], 0).await
+        }));
+    }
+    let mut ok_count = 0usize;
+    let mut exhausted_count = 0usize;
+    for t in tasks {
+        match t.await.expect("join burst task") {
+            Ok(_) => ok_count += 1,
+            Err(ClientError::Grpc(s)) if s.code() == Code::ResourceExhausted => {
+                exhausted_count += 1;
+            }
+            Err(other) => panic!("unexpected burst write error: {other:?}"),
+        }
+    }
+    assert!(ok_count >= 1, "at least one write should commit before quota trips");
+    assert!(exhausted_count >= 1 || ok_count == 12);
+
+    // Wait for NOSPACE alarm to replicate and verify cluster is healthy (not wedged by NotDrained).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let alarms = c0
+            .maintenance_mut()
+            .alarm(AlarmRequest {
+                action: alarm_request::AlarmAction::Get as i32,
+                member_id: 0,
+                alarm: AlarmType::None as i32,
+            })
+            .await
+            .expect("alarm list while under nospace")
+            .into_inner();
+        if alarms.alarms.iter().any(|a| a.alarm == AlarmType::Nospace as i32) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "NOSPACE alarm never activated after burst"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Conditional Txn taking the read-only success branch MUST still succeed under NOSPACE.
+    let read_txn = c0
+        .kv_mut()
+        .txn(TxnRequest {
+            compare: vec![Compare {
+                result: compare::CompareResult::Equal as i32,
+                target: compare::CompareTarget::Value as i32,
+                key: b"/seed".to_vec(),
+                target_union: Some(compare::TargetUnion::Value(b"ok".to_vec())),
+                ..Default::default()
+            }],
+            success: vec![RequestOp {
+                request: Some(request_op::Request::RequestRange(RangeRequest {
+                    key: b"/seed".to_vec(),
+                    ..Default::default()
+                })),
+            }],
+            failure: vec![RequestOp {
+                request: Some(request_op::Request::RequestPut(PutRequest {
+                    key: b"/nope".to_vec(),
+                    value: b"x".to_vec(),
+                    ..Default::default()
+                })),
+            }],
+        })
+        .await
+        .expect("read-branch txn should succeed under NOSPACE")
+        .into_inner();
+    assert!(read_txn.succeeded);
+
+    // Conditional Txn taking the failure Put branch MUST fail with RESOURCE_EXHAUSTED.
+    let put_branch_err = c0
+        .kv_mut()
+        .txn(TxnRequest {
+            compare: vec![Compare {
+                result: compare::CompareResult::Equal as i32,
+                target: compare::CompareTarget::Value as i32,
+                key: b"/seed".to_vec(),
+                target_union: Some(compare::TargetUnion::Value(b"wrong".to_vec())),
+                ..Default::default()
+            }],
+            success: vec![RequestOp {
+                request: Some(request_op::Request::RequestRange(RangeRequest {
+                    key: b"/seed".to_vec(),
+                    ..Default::default()
+                })),
+            }],
+            failure: vec![RequestOp {
+                request: Some(request_op::Request::RequestPut(PutRequest {
+                    key: b"/nope".to_vec(),
+                    value: b"x".to_vec(),
+                    ..Default::default()
+                })),
+            }],
+        })
+        .await
+        .expect_err("put-branch txn must fail with RESOURCE_EXHAUSTED under NOSPACE");
+    assert_eq!(put_branch_err.code(), Code::ResourceExhausted);
+
     for n in nodes {
         n.stop().await;
     }

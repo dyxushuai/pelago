@@ -65,6 +65,9 @@ pub(crate) fn mvcc_err(err: MvccError) -> Status {
         }
         MvccError::InvalidTtl(_) => Status::invalid_argument("etcdserver: invalid lease TTL"),
         MvccError::LeaseTtlTooLarge(_) => Status::out_of_range("etcdserver: too large lease TTL"),
+        MvccError::NoSpace => {
+            Status::resource_exhausted("etcdserver: mvcc: database space exceeded")
+        }
         MvccError::InvalidLeaseId(_) => Status::invalid_argument("etcdserver: invalid lease ID"),
         MvccError::TxnTooDeep => {
             Status::invalid_argument("etcdserver: too many operations in txn request")

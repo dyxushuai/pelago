@@ -64,6 +64,13 @@ pub(crate) fn run_snapshot_worker(
             }
             SnapJob::DecodeAndSavePeer { through, bytes } => {
                 let (snap, saved) = match decode_node_snapshot(&bytes) {
+                    Ok(snap) if snap.through != through => {
+                        warn!(
+                            "node {self_id}: peer snapshot header through {through} != payload {}",
+                            snap.through
+                        );
+                        (None, false)
+                    }
                     Ok(snap) => match snapshots.save(snap.through, &bytes) {
                         Ok(_) => (Some(Box::new(snap)), true),
                         Err(e) => {

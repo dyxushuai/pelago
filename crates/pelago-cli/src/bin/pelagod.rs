@@ -208,19 +208,36 @@ fn parse_go_like_duration(raw: &str) -> Result<Duration> {
     if let Ok(hours) = raw.parse::<u64>() {
         return Ok(Duration::from_secs(hours.saturating_mul(3600)));
     }
-    let (num_s, mult_ms): (&str, u64) = if let Some(s) = raw.strip_suffix("ms") {
-        (s, 1)
-    } else if let Some(s) = raw.strip_suffix('s') {
-        (s, 1_000)
-    } else if let Some(s) = raw.strip_suffix('m') {
-        (s, 60_000)
-    } else if let Some(s) = raw.strip_suffix('h') {
-        (s, 3_600_000)
-    } else {
-        bail!("invalid duration '{raw}'; expected integer hours or suffix ms/s/m/h");
-    };
-    let n: u64 = num_s.parse().with_context(|| format!("invalid duration '{raw}'"))?;
-    Ok(Duration::from_millis(n.saturating_mul(mult_ms)))
+    let mut rest = raw;
+    let mut total_ns: f64 = 0.0;
+    let mut saw_part = false;
+    while !rest.is_empty() {
+        let num_end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(rest.len());
+        if num_end == 0 {
+            bail!("invalid duration '{raw}'");
+        }
+        let val: f64 =
+            rest[..num_end].parse().with_context(|| format!("invalid duration '{raw}'"))?;
+        rest = &rest[num_end..];
+        let unit_end = rest.find(|c: char| c.is_ascii_digit() || c == '.').unwrap_or(rest.len());
+        let unit = &rest[..unit_end];
+        rest = &rest[unit_end..];
+        let mult_ns: f64 = match unit {
+            "ns" => 1.0,
+            "us" | "µs" | "μs" => 1e3,
+            "ms" => 1e6,
+            "s" => 1e9,
+            "m" => 60.0 * 1e9,
+            "h" => 3600.0 * 1e9,
+            _ => bail!("invalid duration unit '{unit}' in '{raw}'"),
+        };
+        total_ns += val * mult_ns;
+        saw_part = true;
+    }
+    if !saw_part || !total_ns.is_finite() || total_ns < 0.0 {
+        bail!("invalid duration '{raw}'");
+    }
+    Ok(Duration::from_nanos(total_ns.round().min(u64::MAX as f64) as u64))
 }
 
 fn parse_peers(
@@ -448,4 +465,32 @@ async fn main() -> Result<()> {
     }
     node.shutdown().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_go_like_auto_compaction_flags() {
+        assert_eq!(parse_auto_compaction("periodic", "0").unwrap(), None);
+        assert_eq!(
+            parse_auto_compaction("periodic", "1").unwrap(),
+            Some(AutoCompaction::Periodic { retention: Duration::from_secs(3600) })
+        );
+        assert_eq!(
+            parse_auto_compaction("periodic", "1h30m").unwrap(),
+            Some(AutoCompaction::Periodic { retention: Duration::from_secs(5400) })
+        );
+        assert_eq!(
+            parse_auto_compaction("periodic", "1.5s").unwrap(),
+            Some(AutoCompaction::Periodic { retention: Duration::from_millis(1500) })
+        );
+        assert_eq!(
+            parse_auto_compaction("revision", "1000").unwrap(),
+            Some(AutoCompaction::Revision { keep_revisions: 1000 })
+        );
+        assert!(parse_auto_compaction("bogus", "1h").is_err());
+        assert!(parse_auto_compaction("periodic", "5d").is_err());
+    }
 }

@@ -18,6 +18,8 @@ use crate::transport::PeerFrame;
 use crate::{MemberInfo, NodeError};
 
 const LEARNER_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+const LEARNER_PROGRESS_MIN_GAP: Duration = Duration::from_millis(25);
+const LEARNER_PROGRESS_TTL: Duration = Duration::from_secs(5);
 
 pub(crate) enum PendingReconfig {
     AddVoterMeta {
@@ -30,12 +32,7 @@ pub(crate) enum PendingReconfig {
         target_applied: Option<u64>,
         reply: oneshot::Sender<MemberAddReply>,
     },
-    PromoteReconfig {
-        reconfig_id: ProposalId,
-        target_applied: Option<u64>,
-        reply: oneshot::Sender<MembersReply>,
-    },
-    RemoveReconfig {
+    MembersReconfig {
         reconfig_id: ProposalId,
         target_applied: Option<u64>,
         reply: oneshot::Sender<MembersReply>,
@@ -115,7 +112,10 @@ impl ReplicaRuntime {
             return;
         }
         let required = self.applied.saturating_sub(self.applied / 10);
-        if !self.learner_applied.get(&target_id).is_some_and(|&a| a >= required) {
+        let now_inst = Instant::now();
+        if !self.learner_applied.get(&target_id).is_some_and(|&(a, ts)| {
+            a >= required && now_inst.saturating_duration_since(ts) <= LEARNER_PROGRESS_TTL
+        }) {
             let _ = reply.send(Err(NodeError::FailedPrecondition(
                 "etcdserver: can only promote a learner member which is in sync with leader"
                     .to_owned(),
@@ -124,10 +124,9 @@ impl ReplicaRuntime {
         }
         let mut next_members: Vec<NodeId> = current.into_iter().map(|m| m.id).collect();
         next_members.push(NodeId(target_id));
-        let now = self.now_ts();
-        match self.replica.propose_reconfiguration(now, next_members, Vec::new()) {
+        match self.replica.propose_reconfiguration(self.now_ts(), next_members, Vec::new()) {
             Ok(reconfig_id) => {
-                self.pending_reconfig = Some(PendingReconfig::PromoteReconfig {
+                self.pending_reconfig = Some(PendingReconfig::MembersReconfig {
                     reconfig_id,
                     target_applied: None,
                     reply,
@@ -184,7 +183,7 @@ impl ReplicaRuntime {
             let now = self.now_ts();
             match self.replica.propose_reconfiguration(now, next, Vec::new()) {
                 Ok(reconfig_id) => {
-                    self.pending_reconfig = Some(PendingReconfig::RemoveReconfig {
+                    self.pending_reconfig = Some(PendingReconfig::MembersReconfig {
                         reconfig_id,
                         target_applied: None,
                         reply,
@@ -322,11 +321,10 @@ impl ReplicaRuntime {
     pub(crate) fn on_reconfig_action_committed(&mut self, id: ProposalId, slot: Slot) {
         match &mut self.pending_reconfig {
             Some(PendingReconfig::AddVoterReconfig { reconfig_id, target_applied, .. })
-            | Some(PendingReconfig::PromoteReconfig { reconfig_id, target_applied, .. })
-            | Some(PendingReconfig::RemoveReconfig { reconfig_id, target_applied, .. })
+            | Some(PendingReconfig::MembersReconfig { reconfig_id, target_applied, .. })
                 if *reconfig_id == id =>
             {
-                *target_applied = Some(slot.0 + 64);
+                *target_applied = Some(self.last_reconfig_from.unwrap_or(slot.0 + 64));
             }
             Some(PendingReconfig::AddVoterMeta { proposal_id, .. }) if *proposal_id == id => {
                 if let Some(PendingReconfig::AddVoterMeta { reply, .. }) =
@@ -344,8 +342,7 @@ impl ReplicaRuntime {
             Some(PendingReconfig::AddVoterMeta { proposal_id, .. }) => *proposal_id == id,
             Some(
                 PendingReconfig::AddVoterReconfig { reconfig_id, .. }
-                | PendingReconfig::PromoteReconfig { reconfig_id, .. }
-                | PendingReconfig::RemoveReconfig { reconfig_id, .. },
+                | PendingReconfig::MembersReconfig { reconfig_id, .. },
             ) => *reconfig_id == id,
             None => false,
         };
@@ -363,10 +360,7 @@ impl ReplicaRuntime {
                     self.replica.propose(now, Command::MemberMetaRemove { id: new_id }.encode());
                 let _ = reply.send(Err(err));
             }
-            Some(
-                PendingReconfig::PromoteReconfig { reply, .. }
-                | PendingReconfig::RemoveReconfig { reply, .. },
-            ) => {
+            Some(PendingReconfig::MembersReconfig { reply, .. }) => {
                 let _ = reply.send(Err(err));
             }
             None => {}
@@ -376,8 +370,7 @@ impl ReplicaRuntime {
     pub(crate) fn advance_pending_reconfig(&mut self) -> bool {
         let ready = match &self.pending_reconfig {
             Some(PendingReconfig::AddVoterReconfig { target_applied: Some(t), .. })
-            | Some(PendingReconfig::PromoteReconfig { target_applied: Some(t), .. })
-            | Some(PendingReconfig::RemoveReconfig { target_applied: Some(t), .. }) => {
+            | Some(PendingReconfig::MembersReconfig { target_applied: Some(t), .. }) => {
                 self.applied >= *t && self.replica.commit_index() >= *t
             }
             _ => false,
@@ -397,8 +390,7 @@ impl ReplicaRuntime {
                     )));
                 }
             }
-            Some(PendingReconfig::PromoteReconfig { reply, .. })
-            | Some(PendingReconfig::RemoveReconfig { reply, .. }) => {
+            Some(PendingReconfig::MembersReconfig { reply, .. }) => {
                 let _ = reply.send(Ok((self.store.revision(), self.build_member_list())));
             }
             other => {
@@ -444,20 +436,19 @@ impl ReplicaRuntime {
         }
         let now = Instant::now();
         let (last_applied, last_sent) = self.last_learner_progress;
-        if !force
-            && self.applied == last_applied
-            && now.saturating_duration_since(last_sent) < LEARNER_PROGRESS_INTERVAL
-        {
+        let min_gap = if self.applied == last_applied {
+            LEARNER_PROGRESS_INTERVAL
+        } else {
+            LEARNER_PROGRESS_MIN_GAP
+        };
+        if !force && now.saturating_duration_since(last_sent) < min_gap {
             return;
         }
         self.last_learner_progress = (self.applied, now);
         for m in self.replica.members() {
             if m.id.0 != self.cfg.id {
-                self.peers.send_frame(
-                    m.id.0,
-                    PeerFrame::LearnerProgress { from: self.cfg.id, applied: self.applied },
-                    OutboundClass::Control,
-                );
+                let frame = PeerFrame::LearnerProgress { from: self.cfg.id, applied: self.applied };
+                self.peers.send_frame(m.id.0, frame, OutboundClass::Control);
             }
         }
     }
