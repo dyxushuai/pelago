@@ -1181,8 +1181,9 @@ dependencies = [
 
 [[package]]
 name = "quepaxa"
-version = "0.8.0"
-source = "git+https://github.com/dyxushuai/quepaxa.git?rev=e7df201f6d433031a45998a9b934cfaa87671b82#e7df201f6d433031a45998a9b934cfaa87671b82"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bd6a2066f23aa9de67ccee4edb908f4fdc048aea1bd9215befc646e8d3aa820c"
 dependencies = [
  "bytes",
 ]

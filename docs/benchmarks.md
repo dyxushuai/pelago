@@ -1,30 +1,45 @@
 # Pelago vs etcd v3.7.2 Benchmark Report (3-Node LAN & 5-Region WAN)
 
-This document records the 3-repeat interleaved (`REPEATS=3 INTERLEAVE=1`) head-to-head benchmarks comparing `pelagod` (commit `dbd3560`) against upstream `etcd v3.7.2` and `etcd-tuned` across both 3-node LAN (steady throughput, open-loop load curves, and LAN fault injection) and 5-region `tc netem` emulated WAN (`calm`, `calm-best`, `crash`, `jitter`, `partition`, and `slow`).
+## Methodology & Storage Profiles
 
-## Harness & Fairness Guarantees
+The current harness (`bench/run-lan.sh` + `bench/summarize.sh` and `bench/run-wan.sh` + `bench/summarize-wan.sh`) drives `bench/loadgen` (`go.etcd.io/etcd/client/v3` v3.5.17 gRPC client) inside Docker (`plg-bench:local`) against `pelagod` and upstream `etcd v3.7.2` / `etcd-tuned`:
 
-- **Harnesses:** `bench/run-lan.sh` + `bench/summarize.sh` (3-node LAN) and `bench/run-wan.sh` + `bench/summarize-wan.sh` (5-region WAN), driving `bench/loadgen` (`go.etcd.io/etcd/client/v3` v3.5.17 gRPC client) inside Docker (`plg-bench:local`).
-- **Execution order & lock isolation:** Repeats are interleaved per data point (`INTERLEAVE=1`) so host background variance affects all systems symmetrically, serialized under an exclusive `flock` benchmark serialization lock (`PELAGO_BENCH_LOCK`), isolated on `plg-n*` / `plg-gen` containers over subnet `172.31.251.0/24`, with raw artifacts stored outside git under `~/.local/share/pelago-eval/`.
-- **Real durability & live disk regime probe:** Both `pelagod` and `etcd` write WAL/state to bind-mounted host `ext4` data directories (`~/.local/share/pelago-eval/data/n{0..4}`) with real `fdatasync`/`fsync` enabled. A synchronized `O_SYNC` 512 B append probe (`plg-disk-probe`) measures host disk `fsync` p50/max during every measurement window (`fast` if p50 < `6.0 ms`, `slow` if ≥ `6.0 ms`).
+- **Storage profiles (`STORAGE_PROFILE=disk|tmpfs`):**
+  - `disk` (default): binds host `ext4` data directories (`~/.local/share/pelago-eval/data/n{0..4}`) with real `fdatasync`/`fsync` enabled so write amplification, compaction I/O, disk-size symmetry, and cold-restart recovery time (`cold_rto_ms`) are measured under real durability. On `disk`, `bench/lib.sh::sample_cluster_resources` measures host `/data` directory byte totals symmetrically across both systems (since the upstream `etcd` distroless image has no shell/`du`).
+  - `tmpfs`: isolates protocol/network/CPU overhead from shared virtual-disk writeback spikes using `--tmpfs /data:rw,noexec,nosuid,size=4g` (reporting `Disk Sum = -` and skipping cold-disk RTO).
+- **Live disk regime & asymmetry detection:** `plg-disk-probe` (`O_SYNC` 512 B append) classifies host `fsync` p50 as `fast` (< `6.0 ms`) or `slow` (≥ `6.0 ms`). `bench/summarize.sh` and `bench/summarize-wan.sh` flag cross-system >25% host `fsync` p50 divergence (or mixed `fast`/`slow` regimes) with `⚠️ disk-asym` on `disk` runs.
+- **Full-run defaults & symmetry:** `REPEATS=5 INTERLEAVE=1`, `WARMUP_S=10` / `DURATION_S=60` on LAN, `--snapshot-every 10000`, symmetric `--auto-compaction-mode periodic --auto-compaction-retention 10s`, resource sampling (`RSS Max` via `docker stats`, host `/data` sum on `disk`), and `p95` / `p99` / `p99.9` tail latency reporting.
+- **Expanded workloads:**
+  - `large`: 4 KiB values with `--prefill-keys 10000` (smoke: `500`), throughput/tail latency, plus cold-node restart recovery (`rto_ms`) on `disk`.
+  - `watch`: multi-watcher fanout (`--op watch-fanout`, default `WATCHERS=200`, `WATCH_RATE=1000`) measuring end-to-end delivery latency.
+  - `lease`: grant, 40%-TTL keep-alive ring, explicit revoke, and natural expiry churn (`--op lease-churn`).
+  - `large-wan`: 4 KiB values across the 5-region `tc netem` WAN (`RATE=200`).
+- **Execution order, lock isolation & etcd configurations:** Repeats are interleaved (`INTERLEAVE=1`), serialized under `PELAGO_BENCH_LOCK` (`flock`), isolated on `plg-n*` / `plg-gen` containers over `172.31.251.0/24`. `etcd` uses default timers (`100 / 1000 ms`, `--quota-backend-bytes 4294967296`); `etcd-tuned` uses aggressive LAN timers (`10 / 100 ms`) or WAN-tolerant timers (`300 / 3000 ms`).
 - **Coordinated-omission-free open-loop timing:** Open-loop workloads schedule requests at fixed inter-arrival timestamps and measure end-to-end latency from scheduled issue time (`max-in-flight = 4,096`).
-- **etcd configurations:**
-  - `etcd`: default upstream timers (`--heartbeat-interval 100 --election-timeout 1000`, `--quota-backend-bytes 4294967296`).
-  - `etcd-tuned`: aggressive LAN fault timers (`10 / 100 ms` in `run-lan.sh`) and WAN-tolerant timers (`300 / 3000 ms` in `run-wan.sh`).
 
 ### Reproducing
 
 ```sh
-# 3-node LAN (3 repeats, interleaved)
+# 3-node LAN (5 repeats, interleaved, disk profile by default)
 bench/run-lan.sh
 
-# 5-region WAN (3 repeats, interleaved)
+# CPU/network-only LAN baseline without host disk writeback variance
+STORAGE_PROFILE=tmpfs bench/run-lan.sh
+
+# 5-region WAN (5 repeats, interleaved)
 bench/run-wan.sh
 
-# Fast smoke checks (~1-3 min)
-bench/run-lan.sh --smoke
-bench/run-wan.sh --smoke
+# Fast smoke checks (~1-4 min, 1 repeat)
+STORAGE_PROFILE=tmpfs bench/run-lan.sh --smoke steady large watch lease
+STORAGE_PROFILE=disk bench/run-lan.sh --smoke steady large
+STORAGE_PROFILE=tmpfs bench/run-wan.sh --smoke calm large-wan
 ```
+
+---
+
+## Historical Baseline Results (Commit `dbd3560`, `REPEATS=3 INTERLEAVE=1`, `disk`)
+
+The tables below record the pre-overhaul 3-repeat interleaved benchmark run at commit `dbd3560` (matching the parameters listed in each section below, host `ext4` disk) comparing `pelagod` against `etcd v3.7.2` and `etcd-tuned`. A fresh 5-repeat run covering the expanded `v0.1.0` suite (`tmpfs` + `disk`, `large`, `watch`, `lease`, `large-wan`) has not yet been recorded into this file.
 
 ## Environment (`dbd3560`)
 
