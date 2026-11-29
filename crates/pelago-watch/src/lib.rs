@@ -7,8 +7,9 @@
 mod sink;
 mod watcher;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
+use bytes::Bytes;
 use pelago_mvcc::{KeyRange, MvccEvent, Store};
 
 use crate::sink::SendLiveError;
@@ -103,6 +104,9 @@ pub enum WatchMessage {
 #[derive(Default)]
 pub struct WatchHub {
     streams: BTreeMap<StreamId, StreamState>,
+    last_committed_rev: i64,
+    exact_index: HashMap<Bytes, Vec<(StreamId, i64)>>,
+    range_watchers: Vec<(StreamId, i64)>,
 }
 
 impl std::fmt::Debug for WatchHub {
@@ -118,7 +122,28 @@ impl WatchHub {
     /// Creates an empty [`WatchHub`].
     #[must_use]
     pub fn new() -> Self {
-        Self { streams: BTreeMap::new() }
+        Self::default()
+    }
+
+    fn index_watcher(&mut self, stream_id: StreamId, id: i64, range: &KeyRange) {
+        if range.range_end.is_empty() {
+            self.exact_index.entry(range.key.clone()).or_default().push((stream_id, id));
+        } else {
+            self.range_watchers.push((stream_id, id));
+        }
+    }
+
+    fn unindex_watcher(&mut self, stream_id: StreamId, id: i64, range: &KeyRange) {
+        if range.range_end.is_empty() {
+            if let Some(entries) = self.exact_index.get_mut(&range.key) {
+                entries.retain(|&pair| pair != (stream_id, id));
+                if entries.is_empty() {
+                    self.exact_index.remove(&range.key);
+                }
+            }
+        } else {
+            self.range_watchers.retain(|&pair| pair != (stream_id, id));
+        }
     }
 
     /// Number of currently active live watchers across all streams.
@@ -217,7 +242,9 @@ impl WatchHub {
             return watch_id;
         }
 
+        let range = watcher.range.clone();
         stream.watchers.insert(watch_id, watcher);
+        self.index_watcher(stream_id, watch_id, &range);
         watch_id
     }
 
@@ -229,6 +256,7 @@ impl WatchHub {
         let Some(w) = stream.watchers.remove(&watch_id) else {
             return false;
         };
+        self.unindex_watcher(stream_id, watch_id, &w.range);
         let _ = w.sink.send_control(WatchMessage::Canceled {
             watch_id: w.id,
             revision: current_rev,
@@ -240,7 +268,19 @@ impl WatchHub {
 
     /// Removes all watchers and namespace state belonging to a closed client stream.
     pub fn drop_stream(&mut self, stream_id: StreamId) {
-        self.streams.remove(&stream_id);
+        if let Some(stream) = self.streams.remove(&stream_id) {
+            let mut has_range = false;
+            for (&id, w) in &stream.watchers {
+                if w.range.range_end.is_empty() {
+                    self.unindex_watcher(stream_id, id, &w.range);
+                } else {
+                    has_range = true;
+                }
+            }
+            if has_range {
+                self.range_watchers.retain(|&(sid, _)| sid != stream_id);
+            }
+        }
     }
 
     /// Sends a stream-level error frame to `sink` without mutating hub state.
@@ -251,6 +291,8 @@ impl WatchHub {
     /// Terminates every active watch stream with a stream-level error (e.g. replica fencing),
     /// allowing gRPC clients like Go `client/v3` to reconnect and resume on healthy members.
     pub fn fail_all_streams(&mut self, reason: &str) {
+        self.exact_index.clear();
+        self.range_watchers.clear();
         for (_, stream) in std::mem::take(&mut self.streams) {
             if let Some(sink) = stream.sink {
                 sink.fail(reason.to_owned());
@@ -262,45 +304,81 @@ impl WatchHub {
 
     /// Delivers committed events at `revision` to all matching live watchers.
     pub fn on_commit(&mut self, revision: i64, events: &[MvccEvent]) {
+        let prev_committed = self.last_committed_rev;
+        self.last_committed_rev = self.last_committed_rev.max(revision);
         if events.is_empty() || self.streams.is_empty() {
             return;
         }
-        let mut slow_streams = Vec::new();
-        for (&stream_id, stream) in &mut self.streams {
-            let mut dead = Vec::new();
-            let mut slow = false;
-            for (&id, w) in &mut stream.watchers {
-                if revision < w.next_rev {
-                    continue;
-                }
-                let filtered = w.filter_events(events);
-                w.next_rev = revision + 1;
-                if filtered.is_empty() {
-                    continue;
-                }
-                match w.sink.send_live(WatchMessage::Events {
-                    watch_id: w.id,
-                    revision,
-                    events: filtered,
-                }) {
-                    Ok(()) => {}
-                    Err(SendLiveError::Closed) => dead.push(id),
-                    Err(SendLiveError::SlowConsumer) => {
-                        slow = true;
-                        break;
-                    }
+        let mut candidates = Vec::new();
+        if !self.exact_index.is_empty() {
+            for ev in events {
+                if let Some(entries) = self.exact_index.get(&ev.kv.key) {
+                    candidates.extend_from_slice(entries);
                 }
             }
-            if slow {
-                slow_streams.push(stream_id);
-            } else {
-                for id in dead {
-                    stream.watchers.remove(&id);
+        }
+        candidates.extend_from_slice(&self.range_watchers);
+        if candidates.is_empty() {
+            return;
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+
+        let mut slow_streams = Vec::new();
+        let mut dead = Vec::new();
+        let mut bad_stream: Option<StreamId> = None;
+        for (stream_id, id) in candidates {
+            if bad_stream == Some(stream_id) {
+                continue;
+            }
+            let Some(stream) = self.streams.get_mut(&stream_id) else {
+                continue;
+            };
+            let Some(w) = stream.watchers.get_mut(&id) else {
+                continue;
+            };
+            let effective_next = w.next_rev.max(prev_committed + 1);
+            if revision < effective_next {
+                continue;
+            }
+            let filtered = w.filter_events(events);
+            w.next_rev = revision + 1;
+            if filtered.is_empty() {
+                continue;
+            }
+            match w.sink.send_live(WatchMessage::Events {
+                watch_id: w.id,
+                revision,
+                events: filtered,
+            }) {
+                Ok(()) => {}
+                Err(SendLiveError::Closed) => dead.push((stream_id, id)),
+                Err(SendLiveError::SlowConsumer) => {
+                    bad_stream = Some(stream_id);
+                    slow_streams.push(stream_id);
                 }
+            }
+        }
+        for (stream_id, id) in dead {
+            if let Some(stream) = self.streams.get_mut(&stream_id)
+                && let Some(w) = stream.watchers.remove(&id)
+            {
+                self.unindex_watcher(stream_id, id, &w.range);
             }
         }
         for stream_id in slow_streams {
             if let Some(stream) = self.streams.remove(&stream_id) {
+                let mut has_range = false;
+                for (&id, w) in &stream.watchers {
+                    if w.range.range_end.is_empty() {
+                        self.unindex_watcher(stream_id, id, &w.range);
+                    } else {
+                        has_range = true;
+                    }
+                }
+                if has_range {
+                    self.range_watchers.retain(|&(sid, _)| sid != stream_id);
+                }
                 let reason = "watch slow consumer".to_owned();
                 if let Some(sink) = stream.sink {
                     sink.fail(reason);
@@ -316,15 +394,19 @@ impl WatchHub {
     /// Watchers whose `next_rev` was compacted away are canceled with `compact_revision`;
     /// watchers whose `next_rev <= store.revision()` replay the missed revisions seamlessly.
     pub fn on_snapshot(&mut self, store: &Store) {
+        let current_rev = store.revision();
+        let prev_committed = self.last_committed_rev;
+        self.last_committed_rev = self.last_committed_rev.max(current_rev);
         if self.streams.is_empty() {
             return;
         }
-        let current_rev = store.revision();
         let compacted_rev = store.compacted_revision();
-        for stream in self.streams.values_mut() {
+        let mut unindex = Vec::new();
+        for (&stream_id, stream) in &mut self.streams {
             let mut dead = Vec::new();
             for (&id, w) in &mut stream.watchers {
-                if w.next_rev < compacted_rev {
+                let effective_next = w.next_rev.max(prev_committed + 1);
+                if effective_next < compacted_rev {
                     let _ = w.sink.send_control(WatchMessage::Canceled {
                         watch_id: w.id,
                         revision: current_rev,
@@ -332,25 +414,29 @@ impl WatchHub {
                         reason: "mvcc: required revision has been compacted".to_owned(),
                     });
                     dead.push(id);
-                } else if w.next_rev <= current_rev {
-                    let from = w.next_rev;
-                    if !w.replay_range(store, from) {
-                        dead.push(id);
-                    }
+                } else if effective_next <= current_rev && !w.replay_range(store, effective_next) {
+                    dead.push(id);
                 }
             }
             for id in dead {
-                stream.watchers.remove(&id);
+                if let Some(w) = stream.watchers.remove(&id) {
+                    unindex.push((stream_id, id, w.range));
+                }
             }
+        }
+        for (stream_id, id, range) in unindex {
+            self.unindex_watcher(stream_id, id, &range);
         }
     }
 
     /// Cancels any active watcher whose next expected revision fell behind `compacted_rev`.
     pub fn on_compact(&mut self, current_rev: i64, compacted_rev: i64) {
-        for stream in self.streams.values_mut() {
+        let mut unindex = Vec::new();
+        for (&stream_id, stream) in &mut self.streams {
             let mut stale = Vec::new();
             for (&id, w) in &stream.watchers {
-                if w.next_rev < compacted_rev {
+                let effective_next = w.next_rev.max(self.last_committed_rev + 1);
+                if effective_next < compacted_rev {
                     stale.push(id);
                 }
             }
@@ -362,8 +448,12 @@ impl WatchHub {
                         compact_revision: compacted_rev,
                         reason: "mvcc: required revision has been compacted".to_owned(),
                     });
+                    unindex.push((stream_id, id, w.range));
                 }
             }
+        }
+        for (stream_id, id, range) in unindex {
+            self.unindex_watcher(stream_id, id, &range);
         }
     }
 
@@ -380,7 +470,8 @@ impl WatchHub {
 
     /// Emits periodic progress notifications to all watchers with `progress_notify = true`.
     pub fn broadcast_progress(&mut self, current_rev: i64) {
-        for stream in self.streams.values_mut() {
+        let mut unindex = Vec::new();
+        for (&stream_id, stream) in &mut self.streams {
             let mut dead = Vec::new();
             for (&id, w) in &stream.watchers {
                 if !w.progress_notify {
@@ -394,8 +485,13 @@ impl WatchHub {
                 }
             }
             for id in dead {
-                stream.watchers.remove(&id);
+                if let Some(w) = stream.watchers.remove(&id) {
+                    unindex.push((stream_id, id, w.range));
+                }
             }
+        }
+        for (stream_id, id, range) in unindex {
+            self.unindex_watcher(stream_id, id, &range);
         }
     }
 }

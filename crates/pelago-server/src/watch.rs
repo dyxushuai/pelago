@@ -3,23 +3,63 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use bytes::Bytes;
 use pelago_mvcc::KeyRange;
 use pelago_node::NodeHandle;
 use pelago_proto::etcdserverpb::watch_server::Watch;
 use pelago_proto::etcdserverpb::{
     WatchCreateRequest, WatchRequest, WatchResponse, watch_create_request, watch_request,
 };
-use pelago_watch::{StreamId, WatchFilter, WatchMessage, WatchSpec, watch_channel};
-use tokio::sync::{mpsc, oneshot, watch};
-use tokio_stream::StreamExt;
-use tokio_stream::wrappers::ReceiverStream;
+use pelago_watch::{StreamId, WatchFilter, WatchMessage, WatchReceiver, WatchSpec, watch_channel};
+use tokio::sync::{oneshot, watch};
+use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::convert::{from_event, header};
 
-const GRPC_WATCH_BUFFER: usize = 256;
 pub(crate) const DEFAULT_MAX_LIVE_WATCH_QUEUE: usize = 1024;
+
+pub(crate) struct WatchGrpcStream {
+    node: NodeHandle,
+    rx: WatchReceiver,
+    shutdown: watch::Receiver<bool>,
+    _closed: Option<oneshot::Sender<()>>,
+    done: bool,
+}
+
+impl std::fmt::Debug for WatchGrpcStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WatchGrpcStream").field("done", &self.done).finish()
+    }
+}
+
+impl Stream for WatchGrpcStream {
+    type Item = Result<WatchResponse, Status>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        if self.done || *self.shutdown.borrow() {
+            self.done = true;
+            return std::task::Poll::Ready(None);
+        }
+        match self.rx.poll_recv(cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(None) => {
+                self.done = true;
+                std::task::Poll::Ready(None)
+            }
+            std::task::Poll::Ready(Some(WatchMessage::StreamError { reason })) => {
+                self.done = true;
+                std::task::Poll::Ready(Some(Err(Status::unavailable(reason))))
+            }
+            std::task::Poll::Ready(Some(other)) => {
+                let resp = watch_msg_to_proto(&self.node, other);
+                std::task::Poll::Ready(Some(Ok(resp)))
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct WatchService {
@@ -46,7 +86,7 @@ impl WatchService {
 
 #[tonic::async_trait]
 impl Watch for WatchService {
-    type WatchStream = ReceiverStream<Result<WatchResponse, Status>>;
+    type WatchStream = WatchGrpcStream;
 
     async fn watch(
         &self,
@@ -58,53 +98,14 @@ impl Watch for WatchService {
         let mut inbound = request.into_inner();
         let node = self.node.clone();
         let stream_id = StreamId(self.next_stream_id.fetch_add(1, Ordering::Relaxed));
-        let mut fwd_sd = self.shutdown.clone();
         let mut req_sd = self.shutdown.clone();
+        let stream_sd = self.shutdown.clone();
 
-        let grpc_buf = self.max_live_watch_queue.min(GRPC_WATCH_BUFFER);
-        let (grpc_tx, grpc_rx) = mpsc::channel::<Result<WatchResponse, Status>>(grpc_buf);
-        let (hub_sink, mut hub_rx) = watch_channel(self.max_live_watch_queue);
-        let (fwd_closed_tx, mut fwd_closed_rx) = oneshot::channel::<()>();
-
-        // Forward WatchHub messages to gRPC response stream until shutdown or disconnect.
-        let fwd_node = node.clone();
-        let fwd_tx = grpc_tx.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = fwd_sd.changed() => {
-                        if *fwd_sd.borrow() {
-                            break;
-                        }
-                    }
-                    msg = hub_rx.recv() => {
-                        let Some(msg) = msg else { break };
-                        match msg {
-                            WatchMessage::StreamError { reason } => {
-                                tokio::select! {
-                                    _ = fwd_sd.wait_for(|v| *v) => {}
-                                    _ = fwd_tx.send(Err(Status::unavailable(reason))) => {}
-                                }
-                                break;
-                            }
-                            other => {
-                                let resp = watch_msg_to_proto(&fwd_node, other);
-                                let sent = tokio::select! {
-                                    _ = fwd_sd.wait_for(|v| *v) => false,
-                                    res = fwd_tx.send(Ok(resp)) => res.is_ok(),
-                                };
-                                if !sent {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let _ = fwd_closed_tx.send(());
-        });
+        let (hub_sink, hub_rx) = watch_channel(self.max_live_watch_queue);
+        let (closed_tx, mut closed_rx) = oneshot::channel::<()>();
 
         // Handle incoming WatchRequest messages and clean up the stream namespace on close.
+        let req_node = node.clone();
         tokio::spawn(async move {
             loop {
                 let item = tokio::select! {
@@ -114,7 +115,7 @@ impl Watch for WatchService {
                         }
                         continue;
                     }
-                    _ = &mut fwd_closed_rx => break,
+                    _ = &mut closed_rx => break,
                     next = inbound.next() => next,
                 };
                 let Some(Ok(req)) = item else { break };
@@ -124,23 +125,29 @@ impl Watch for WatchService {
                 match req.request_union {
                     Some(watch_request::RequestUnion::CreateRequest(cr)) => {
                         let spec = parse_watch_create(cr);
-                        if node.create_watch(stream_id, spec, hub_sink.clone()).await.is_err() {
+                        if req_node.create_watch(stream_id, spec, hub_sink.clone()).await.is_err() {
                             break;
                         }
                     }
                     Some(watch_request::RequestUnion::CancelRequest(cancel)) => {
-                        let _ = node.cancel_watch(stream_id, cancel.watch_id).await;
+                        let _ = req_node.cancel_watch(stream_id, cancel.watch_id).await;
                     }
                     Some(watch_request::RequestUnion::ProgressRequest(_)) => {
-                        node.request_watch_progress(stream_id, hub_sink.clone()).await;
+                        req_node.request_watch_progress(stream_id, hub_sink.clone()).await;
                     }
                     None => {}
                 }
             }
-            node.drop_watch_stream(stream_id).await;
+            req_node.drop_watch_stream(stream_id).await;
         });
 
-        Ok(Response::new(ReceiverStream::new(grpc_rx)))
+        Ok(Response::new(WatchGrpcStream {
+            node,
+            rx: hub_rx,
+            shutdown: stream_sd,
+            _closed: Some(closed_tx),
+            done: false,
+        }))
     }
 }
 
@@ -155,7 +162,7 @@ fn parse_watch_create(cr: WatchCreateRequest) -> WatchSpec {
     }
     WatchSpec {
         watch_id: if cr.watch_id != 0 { Some(cr.watch_id) } else { None },
-        range: KeyRange::new(Bytes::from(cr.key), Bytes::from(cr.range_end)),
+        range: KeyRange::new(cr.key, cr.range_end),
         start_revision: cr.start_revision,
         prev_kv: cr.prev_kv,
         progress_notify: cr.progress_notify,

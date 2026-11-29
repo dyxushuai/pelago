@@ -8,7 +8,7 @@ use pelago_mvcc::{Applied, Command, HashKvResp, LeaseInfo, RangeReq, RangeResp};
 use pelago_watch::{StreamId, WatchSink, WatchSpec};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::events::Ev;
+use crate::events::{Ev, ReadTask};
 use crate::{LeaseTtlReply, MemberInfo, NodeError, StatusInfo};
 
 /// Cloneable async handle to a running [`crate::ClusterNode`].
@@ -21,6 +21,24 @@ pub struct NodeHandle {
 }
 
 impl NodeHandle {
+    async fn call<T>(
+        &self,
+        make_ev: impl FnOnce(oneshot::Sender<Result<T, NodeError>>) -> Ev,
+    ) -> Result<T, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.events_tx.send(make_ev(reply)).await.map_err(|_| NodeError::Stopped)?;
+        rx.await.map_err(|_| NodeError::Stopped)?
+    }
+
+    async fn call_infallible<T>(
+        &self,
+        make_ev: impl FnOnce(oneshot::Sender<T>) -> Ev,
+    ) -> Result<T, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.events_tx.send(make_ev(reply)).await.map_err(|_| NodeError::Stopped)?;
+        rx.await.map_err(|_| NodeError::Stopped)
+    }
+
     /// Truncated 64-bit cluster ID for etcd v3 response headers.
     #[must_use]
     pub fn cluster_id(&self) -> u64 {
@@ -46,9 +64,7 @@ impl NodeHandle {
     /// Returns [`NodeError`] if consensus rejects the proposal, the command fails MVCC validation,
     /// or the node stops.
     pub async fn propose(&self, cmd: Command) -> Result<Applied, NodeError> {
-        let (reply, rx) = oneshot::channel();
-        self.events_tx.send(Ev::Propose { cmd, reply }).await.map_err(|_| NodeError::Stopped)?;
-        rx.await.map_err(|_| NodeError::Stopped)?
+        self.call(|reply| Ev::Propose { cmd, reply }).await
     }
 
     /// Evaluates a read-only [`RangeReq`], either linearizably (default) or serializably.
@@ -57,12 +73,7 @@ impl NodeHandle {
     ///
     /// Returns [`NodeError`] on read-barrier failure, MVCC error, or shutdown.
     pub async fn range(&self, req: RangeReq, serializable: bool) -> Result<RangeResp, NodeError> {
-        let (reply, rx) = oneshot::channel();
-        self.events_tx
-            .send(Ev::Read { req, serializable, reply })
-            .await
-            .map_err(|_| NodeError::Stopped)?;
-        rx.await.map_err(|_| NodeError::Stopped)?
+        self.call(|reply| Ev::Read { task: ReadTask::Range { req, reply }, serializable }).await
     }
 
     /// Queries a lease's remaining TTL and optionally its attached keys (linearizable).
@@ -71,12 +82,11 @@ impl NodeHandle {
     ///
     /// Returns [`NodeError`] on read-barrier failure or shutdown.
     pub async fn lease_ttl(&self, id: i64, include_keys: bool) -> Result<LeaseTtlReply, NodeError> {
-        let (reply, rx) = oneshot::channel();
-        self.events_tx
-            .send(Ev::LeaseTtl { id, include_keys, reply })
-            .await
-            .map_err(|_| NodeError::Stopped)?;
-        rx.await.map_err(|_| NodeError::Stopped)?
+        self.call(|reply| Ev::Read {
+            task: ReadTask::LeaseTtl { id, include_keys, reply },
+            serializable: false,
+        })
+        .await
     }
 
     /// Lists all active leases along with the linearizable store revision.
@@ -85,9 +95,8 @@ impl NodeHandle {
     ///
     /// Returns [`NodeError`] on read-barrier failure or shutdown.
     pub async fn list_leases(&self) -> Result<(i64, Vec<LeaseInfo>), NodeError> {
-        let (reply, rx) = oneshot::channel();
-        self.events_tx.send(Ev::LeaseList { reply }).await.map_err(|_| NodeError::Stopped)?;
-        rx.await.map_err(|_| NodeError::Stopped)?
+        self.call(|reply| Ev::Read { task: ReadTask::LeaseList { reply }, serializable: false })
+            .await
     }
 
     /// Registers a watcher in [`pelago_watch::WatchHub`] scoped to `stream_id`.
@@ -101,12 +110,7 @@ impl NodeHandle {
         spec: WatchSpec,
         sink: WatchSink,
     ) -> Result<i64, NodeError> {
-        let (reply, rx) = oneshot::channel();
-        self.events_tx
-            .send(Ev::WatchCreate { stream_id, spec, sink, reply })
-            .await
-            .map_err(|_| NodeError::Stopped)?;
-        rx.await.map_err(|_| NodeError::Stopped)
+        self.call_infallible(|reply| Ev::WatchCreate { stream_id, spec, sink, reply }).await
     }
 
     /// Cancels a watcher by `(stream_id, watch_id)`.
@@ -119,12 +123,7 @@ impl NodeHandle {
         stream_id: StreamId,
         watch_id: i64,
     ) -> Result<bool, NodeError> {
-        let (reply, rx) = oneshot::channel();
-        self.events_tx
-            .send(Ev::WatchCancel { stream_id, watch_id, reply })
-            .await
-            .map_err(|_| NodeError::Stopped)?;
-        rx.await.map_err(|_| NodeError::Stopped)
+        self.call_infallible(|reply| Ev::WatchCancel { stream_id, watch_id, reply }).await
     }
 
     /// Cleans up all watchers and namespace state belonging to a closed gRPC stream.
@@ -143,9 +142,7 @@ impl NodeHandle {
     ///
     /// Returns [`NodeError::Stopped`] if the node is shutting down.
     pub async fn status(&self) -> Result<StatusInfo, NodeError> {
-        let (reply, rx) = oneshot::channel();
-        self.events_tx.send(Ev::Status { reply }).await.map_err(|_| NodeError::Stopped)?;
-        rx.await.map_err(|_| NodeError::Stopped)
+        self.call_infallible(|reply| Ev::Status { reply }).await
     }
 
     /// Returns current revision and active `(member_id, alarm_type)` alarms (including local fencing).
@@ -157,12 +154,11 @@ impl NodeHandle {
     ///
     /// Returns [`NodeError`] on read-barrier failure or shutdown.
     pub async fn alarms(&self, linearizable: bool) -> Result<(i64, Vec<(u64, u8)>), NodeError> {
-        let (reply, rx) = oneshot::channel();
-        self.events_tx
-            .send(Ev::Alarms { linearizable, reply })
-            .await
-            .map_err(|_| NodeError::Stopped)?;
-        rx.await.map_err(|_| NodeError::Stopped)?
+        self.call(|reply| Ev::Read {
+            task: ReadTask::Alarms { reply },
+            serializable: !linearizable,
+        })
+        .await
     }
 
     /// Exports an integrity-checked point-in-time MVCC snapshot and its store revision.
@@ -171,9 +167,7 @@ impl NodeHandle {
     ///
     /// Returns [`NodeError::Fenced`] if fenced or [`NodeError::Stopped`] if shutting down.
     pub async fn export_snapshot(&self) -> Result<(i64, Bytes), NodeError> {
-        let (reply, rx) = oneshot::channel();
-        self.events_tx.send(Ev::ExportSnapshot { reply }).await.map_err(|_| NodeError::Stopped)?;
-        rx.await.map_err(|_| NodeError::Stopped)?
+        self.call(|reply| Ev::ExportSnapshot { reply }).await
     }
 
     /// Lists current cluster members and the store revision when evaluated.
@@ -184,12 +178,11 @@ impl NodeHandle {
     ///
     /// Returns [`NodeError`] on read-barrier failure or shutdown.
     pub async fn members(&self, linearizable: bool) -> Result<(i64, Vec<MemberInfo>), NodeError> {
-        let (reply, rx) = oneshot::channel();
-        self.events_tx
-            .send(Ev::Members { linearizable, reply })
-            .await
-            .map_err(|_| NodeError::Stopped)?;
-        rx.await.map_err(|_| NodeError::Stopped)?
+        self.call(|reply| Ev::Read {
+            task: ReadTask::Members { reply },
+            serializable: !linearizable,
+        })
+        .await
     }
 
     /// Adds a voting member or non-voting learner/observer to the cluster dynamically.
@@ -205,12 +198,8 @@ impl NodeHandle {
         client_urls: Vec<String>,
         is_learner: bool,
     ) -> Result<(i64, MemberInfo, Vec<MemberInfo>), NodeError> {
-        let (reply, rx) = oneshot::channel();
-        self.events_tx
-            .send(Ev::MemberAdd { name: name.into(), peer_urls, client_urls, is_learner, reply })
-            .await
-            .map_err(|_| NodeError::Stopped)?;
-        rx.await.map_err(|_| NodeError::Stopped)?
+        let name = name.into();
+        self.call(|reply| Ev::MemberAdd { name, peer_urls, client_urls, is_learner, reply }).await
     }
 
     /// Promotes a caught-up non-voting learner/observer to a full voting member.
@@ -220,12 +209,7 @@ impl NodeHandle {
     /// Returns [`NodeError`] if the member does not exist, is already a voter, has not yet caught
     /// up with the cluster log, or consensus rejects the reconfiguration.
     pub async fn member_promote(&self, wire_id: u64) -> Result<(i64, Vec<MemberInfo>), NodeError> {
-        let (reply, rx) = oneshot::channel();
-        self.events_tx
-            .send(Ev::MemberPromote { wire_id, reply })
-            .await
-            .map_err(|_| NodeError::Stopped)?;
-        rx.await.map_err(|_| NodeError::Stopped)?
+        self.call(|reply| Ev::MemberPromote { wire_id, reply }).await
     }
 
     /// Removes a cluster member by wire member ID.
@@ -234,12 +218,7 @@ impl NodeHandle {
     ///
     /// Returns [`NodeError`] if the member does not exist, is the last member, or consensus fails.
     pub async fn member_remove(&self, wire_id: u64) -> Result<(i64, Vec<MemberInfo>), NodeError> {
-        let (reply, rx) = oneshot::channel();
-        self.events_tx
-            .send(Ev::MemberRemove { wire_id, reply })
-            .await
-            .map_err(|_| NodeError::Stopped)?;
-        rx.await.map_err(|_| NodeError::Stopped)?
+        self.call(|reply| Ev::MemberRemove { wire_id, reply }).await
     }
 
     /// Updates a cluster member's peer (and optionally client) URLs.
@@ -253,12 +232,7 @@ impl NodeHandle {
         peer_urls: Vec<String>,
         client_urls: Vec<String>,
     ) -> Result<(i64, Vec<MemberInfo>), NodeError> {
-        let (reply, rx) = oneshot::channel();
-        self.events_tx
-            .send(Ev::MemberUpdate { wire_id, peer_urls, client_urls, reply })
-            .await
-            .map_err(|_| NodeError::Stopped)?;
-        rx.await.map_err(|_| NodeError::Stopped)?
+        self.call(|reply| Ev::MemberUpdate { wire_id, peer_urls, client_urls, reply }).await
     }
 
     /// Computes a linearizable deterministic `Maintenance.HashKV` over MVCC history up to `revision`.
@@ -267,12 +241,11 @@ impl NodeHandle {
     ///
     /// Returns [`NodeError`] on read-barrier failure, MVCC revision bounds error, or shutdown.
     pub async fn hash_kv(&self, revision: i64) -> Result<HashKvResp, NodeError> {
-        let (reply, rx) = oneshot::channel();
-        self.events_tx
-            .send(Ev::HashKv { revision, reply })
-            .await
-            .map_err(|_| NodeError::Stopped)?;
-        rx.await.map_err(|_| NodeError::Stopped)?
+        self.call(|reply| Ev::Read {
+            task: ReadTask::HashKv { revision, reply },
+            serializable: false,
+        })
+        .await
     }
 
     /// Triggers a local snapshot & log compaction (`Maintenance.Defragment`).
@@ -281,8 +254,6 @@ impl NodeHandle {
     ///
     /// Returns [`NodeError::Stopped`] if the node is shutting down.
     pub async fn trigger_snapshot(&self) -> Result<i64, NodeError> {
-        let (reply, rx) = oneshot::channel();
-        self.events_tx.send(Ev::TriggerSnapshot { reply }).await.map_err(|_| NodeError::Stopped)?;
-        rx.await.map_err(|_| NodeError::Stopped)?
+        self.call(|reply| Ev::TriggerSnapshot { reply }).await
     }
 }

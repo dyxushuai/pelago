@@ -23,8 +23,8 @@ pub use command::{
 };
 pub use lease::{LeaseInfo, MAX_LEASE_TTL};
 pub use snapshot::{
-    SNAPSHOT_MAGIC, SnapshotError, StoreSnapshot, decode_snapshot, encode_snapshot,
-    encode_snapshot_view,
+    SNAPSHOT_MAGIC, SnapshotError, StoreSnapshot, decode_snapshot, decode_snapshot_body,
+    encode_snapshot, encode_snapshot_body_into, encode_snapshot_view,
 };
 pub use store::Store;
 pub use types::{Error, EventKind, KeyRange, KeyValue, MvccEvent, Revision};

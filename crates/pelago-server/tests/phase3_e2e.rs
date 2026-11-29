@@ -1,202 +1,20 @@
 //! Phase 3 e2e tests: partition chaos, TLS/mTLS (client + peer), Maintenance.Alarm,
 //! Maintenance.Snapshot, slow-consumer StreamError, and HTTP /health /livez /readyz.
 
-use std::collections::HashMap;
-use std::net::{SocketAddr, TcpListener as StdTcpListener};
+mod common;
+
 use std::time::Duration;
 
+use common::{ClusterOpts, TestCluster, generate_certs, http_chunked_request, watch_req};
 use pelago_client::{ClientTlsOptions, PelagoClient};
 use pelago_mvcc::{RangeReq, decode_snapshot};
-use pelago_node::{
-    ClusterNode, FaultController, NodeConfig, NodeError, PeerTlsConfig, wire_member_id,
-};
-use pelago_proto::etcdserverpb::{
-    AlarmRequest, AlarmType, SnapshotRequest, WatchCreateRequest, WatchRequest, alarm_request,
-    watch_request,
-};
-use pelago_server::{PelagoServer, ServerTlsOptions, serve_health_incoming};
-use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, SanType};
-use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use pelago_node::{PeerTlsConfig, wire_member_id};
+use pelago_proto::etcdserverpb::{AlarmRequest, AlarmType, SnapshotRequest, alarm_request};
+use pelago_server::ServerTlsOptions;
+use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
-
-fn pick_free_port() -> SocketAddr {
-    StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral port").local_addr().unwrap()
-}
-
-struct TestCerts {
-    ca_pem: Vec<u8>,
-    server_cert: Vec<u8>,
-    server_key: Vec<u8>,
-    client_cert: Vec<u8>,
-    client_key: Vec<u8>,
-    untrusted_cert: Vec<u8>,
-    untrusted_key: Vec<u8>,
-}
-
-fn generate_certs() -> TestCerts {
-    let mut ca_params = CertificateParams::default();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params.distinguished_name.push(DnType::CommonName, "pelago-e2e-ca");
-    let ca_key = KeyPair::generate().unwrap();
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-    let ca_issuer = Issuer::new(ca_params, ca_key);
-
-    let sign_leaf = |cn: &str, issuer: &Issuer<'_, KeyPair>| -> (Vec<u8>, Vec<u8>) {
-        let mut p = CertificateParams::default();
-        p.distinguished_name.push(DnType::CommonName, cn);
-        p.subject_alt_names.push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
-        p.subject_alt_names.push(SanType::DnsName("localhost".try_into().unwrap()));
-        let key = KeyPair::generate().unwrap();
-        let cert = p.signed_by(&key, issuer).unwrap();
-        (cert.pem().into_bytes(), key.serialize_pem().into_bytes())
-    };
-
-    let (server_cert, server_key) = sign_leaf("pelago-server", &ca_issuer);
-    let (client_cert, client_key) = sign_leaf("pelago-client", &ca_issuer);
-
-    let mut bad_ca_params = CertificateParams::default();
-    bad_ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let bad_ca_key = KeyPair::generate().unwrap();
-    let bad_issuer = Issuer::new(bad_ca_params, bad_ca_key);
-    let (untrusted_cert, untrusted_key) = sign_leaf("untrusted", &bad_issuer);
-
-    TestCerts {
-        ca_pem: ca_cert.pem().into_bytes(),
-        server_cert,
-        server_key,
-        client_cert,
-        client_key,
-        untrusted_cert,
-        untrusted_key,
-    }
-}
-
-async fn http_request(addr: SocketAddr, req: &str) -> String {
-    let mut stream = TcpStream::connect(addr).await.expect("connect health port");
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let mut out = Vec::new();
-    stream.read_to_end(&mut out).await.unwrap();
-    String::from_utf8(out).unwrap()
-}
-
-struct MiniNode {
-    node: ClusterNode,
-    client_addr: SocketAddr,
-    health_addr: SocketAddr,
-    sd_tx: oneshot::Sender<()>,
-    health_sd_tx: oneshot::Sender<()>,
-    grpc_task: JoinHandle<()>,
-    health_task: JoinHandle<()>,
-}
-
-impl MiniNode {
-    async fn stop(self) {
-        let _ = self.sd_tx.send(());
-        let _ = self.health_sd_tx.send(());
-        let _ = self.grpc_task.await;
-        let _ = self.health_task.await;
-        self.node.shutdown().await;
-    }
-
-    fn fault(&self) -> FaultController {
-        self.node.fault_controller()
-    }
-}
-
-async fn start_cluster(
-    size: u32,
-    snapshot_every: u64,
-    client_tls: Option<ServerTlsOptions>,
-    peer_tls: Option<PeerTlsConfig>,
-    max_live_watch_queue: usize,
-) -> (Vec<MiniNode>, Vec<TempDir>) {
-    let cluster_id = [0xA5; 16];
-    for attempt in 0..5 {
-        let mut peer_addrs = HashMap::new();
-        let mut dirs = Vec::new();
-        for id in 0..size {
-            peer_addrs.insert(id, pick_free_port());
-            dirs.push(tempfile::tempdir().unwrap());
-        }
-
-        let mut nodes = Vec::new();
-        let mut retry_addr = false;
-        for id in 0..size {
-            let grpc_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let client_addr = grpc_ln.local_addr().unwrap();
-            let health_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let health_addr = health_ln.local_addr().unwrap();
-
-            let mut cfg = NodeConfig::new(
-                cluster_id,
-                id,
-                peer_addrs[&id],
-                peer_addrs.clone(),
-                dirs[id as usize].path().to_path_buf(),
-            );
-            cfg.snapshot_every = snapshot_every;
-            cfg.peer_tls = peer_tls.clone();
-
-            let node = match ClusterNode::start(cfg, tokio::runtime::Handle::current()) {
-                Ok(n) => n,
-                Err(NodeError::Storage(msg))
-                    if msg.contains("Address already in use") && attempt < 4 =>
-                {
-                    retry_addr = true;
-                    break;
-                }
-                Err(e) => panic!("start cluster node {id}: {e}"),
-            };
-            let mut server =
-                PelagoServer::new(node.handle()).with_max_live_watch_queue(max_live_watch_queue);
-            if let Some(tls) = client_tls.clone() {
-                server = server.with_tls(tls);
-            }
-            let (sd_tx, sd_rx) = oneshot::channel();
-            let grpc_task = tokio::spawn(async move {
-                let _ = server
-                    .serve_incoming(grpc_ln, async move {
-                        let _ = sd_rx.await;
-                    })
-                    .await;
-            });
-
-            let (health_sd_tx, health_sd_rx) = oneshot::channel();
-            let h_handle = node.handle();
-            let health_task = tokio::spawn(async move {
-                let _ = serve_health_incoming(health_ln, h_handle, async move {
-                    let _ = health_sd_rx.await;
-                })
-                .await;
-            });
-
-            nodes.push(MiniNode {
-                node,
-                client_addr,
-                health_addr,
-                sd_tx,
-                health_sd_tx,
-                grpc_task,
-                health_task,
-            });
-        }
-        if retry_addr {
-            for n in nodes {
-                n.stop().await;
-            }
-            continue;
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        return (nodes, dirs);
-    }
-    unreachable!("exhausted start_cluster retries")
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mtls_three_node_cluster_alarm_snapshot_and_health_endpoints() {
@@ -214,7 +32,20 @@ async fn mtls_three_node_cluster_alarm_snapshot_and_health_endpoints() {
         server_name: None,
     };
 
-    let (nodes, _dirs) = start_cluster(3, 500, Some(server_tls), Some(peer_tls), 1024).await;
+    let cluster = TestCluster::start_with(
+        [0xA5; 16],
+        3,
+        ClusterOpts {
+            snapshot_every: 500,
+            max_live_watch_queue: 1024,
+            with_health: true,
+            client_tls: Some(server_tls),
+            peer_tls: Some(peer_tls),
+            ..Default::default()
+        },
+        |_, _| {},
+    )
+    .await;
 
     // 1. mTLS rejects client without valid certificate or with untrusted cert.
     let no_cert_tls = ClientTlsOptions {
@@ -223,9 +54,11 @@ async fn mtls_three_node_cluster_alarm_snapshot_and_health_endpoints() {
         key_pem: None,
         domain_name: Some("localhost".to_owned()),
     };
-    let mut bad_client =
-        PelagoClient::connect_with_tls(format!("https://{}", nodes[0].client_addr), &no_cert_tls)
-            .await;
+    let mut bad_client = PelagoClient::connect_with_tls(
+        format!("https://{}", cluster.member(0).client_addr),
+        &no_cert_tls,
+    )
+    .await;
     if let Ok(ref mut cli) = bad_client {
         assert!(cli.status().await.is_err(), "mTLS must reject client without cert");
     }
@@ -236,9 +69,11 @@ async fn mtls_three_node_cluster_alarm_snapshot_and_health_endpoints() {
         key_pem: Some(certs.untrusted_key.clone()),
         domain_name: Some("localhost".to_owned()),
     };
-    let mut bad_client2 =
-        PelagoClient::connect_with_tls(format!("https://{}", nodes[0].client_addr), &untrusted_tls)
-            .await;
+    let mut bad_client2 = PelagoClient::connect_with_tls(
+        format!("https://{}", cluster.member(0).client_addr),
+        &untrusted_tls,
+    )
+    .await;
     if let Ok(ref mut cli) = bad_client2 {
         assert!(cli.status().await.is_err(), "mTLS must reject untrusted client cert");
     }
@@ -250,21 +85,25 @@ async fn mtls_three_node_cluster_alarm_snapshot_and_health_endpoints() {
         key_pem: Some(certs.client_key.clone()),
         domain_name: Some("localhost".to_owned()),
     };
-    let mut c0 =
-        PelagoClient::connect_with_tls(format!("https://{}", nodes[0].client_addr), &good_tls)
-            .await
-            .unwrap();
-    let mut c1 =
-        PelagoClient::connect_with_tls(format!("https://{}", nodes[1].client_addr), &good_tls)
-            .await
-            .unwrap();
+    let mut c0 = PelagoClient::connect_with_tls(
+        format!("https://{}", cluster.member(0).client_addr),
+        &good_tls,
+    )
+    .await
+    .unwrap();
+    let mut c1 = PelagoClient::connect_with_tls(
+        format!("https://{}", cluster.member(1).client_addr),
+        &good_tls,
+    )
+    .await
+    .unwrap();
 
     // Write > 100 KiB of values to force multi-chunk Maintenance.Snapshot streaming.
     let big_val = vec![0x42u8; 40_000];
     for i in 0..4 {
         c0.put(format!("/snap/key-{i}"), big_val.clone(), 0).await.unwrap();
     }
-    assert_eq!(c1.get(b"/snap/key-3").await.unwrap().kvs[0].value, big_val);
+    assert_eq!(c1.get(b"/snap/key-3").await.unwrap().kvs[0].value.as_ref(), big_val.as_slice());
 
     // 3. Maintenance.Snapshot streams multiple chunks with decreasing remaining_bytes to 0.
     let mut snap_stream =
@@ -351,30 +190,37 @@ async fn mtls_three_node_cluster_alarm_snapshot_and_health_endpoints() {
     assert_eq!(bad_act.code(), Code::InvalidArgument);
 
     // 5. HTTP /health, /livez, /readyz endpoints.
-    let h_addr = nodes[0].health_addr;
-    let h = http_request(h_addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let h_addr = cluster.member(0).health_addr.unwrap();
+    let h =
+        http_chunked_request(h_addr, &[b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"]).await;
     assert!(h.starts_with("HTTP/1.1 200 OK") && h.contains(r#"{"health":"true","reason":""}"#));
-    let l = http_request(h_addr, "GET /livez HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let l =
+        http_chunked_request(h_addr, &[b"GET /livez HTTP/1.1\r\nHost: localhost\r\n\r\n"]).await;
     assert!(l.starts_with("HTTP/1.1 200 OK"));
-    let r = http_request(h_addr, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let r =
+        http_chunked_request(h_addr, &[b"GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n"]).await;
     assert!(r.starts_with("HTTP/1.1 200 OK"));
-    let nf = http_request(h_addr, "GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let nf =
+        http_chunked_request(h_addr, &[b"GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n"]).await;
     assert!(nf.starts_with("HTTP/1.1 404 Not Found"));
-    let ma = http_request(h_addr, "POST /health HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let ma =
+        http_chunked_request(h_addr, &[b"POST /health HTTP/1.1\r\nHost: localhost\r\n\r\n"]).await;
     assert!(ma.starts_with("HTTP/1.1 405 Method Not Allowed"));
 
     // Fencing node 2 makes its /health, /livez, /readyz return 503 Service Unavailable!
-    nodes[2].fault().fail_next_wal_persist();
-    let mut c2 =
-        PelagoClient::connect_with_tls(format!("https://{}", nodes[2].client_addr), &good_tls)
-            .await
-            .unwrap();
+    cluster.fault(2).fail_next_wal_persist();
+    let mut c2 = PelagoClient::connect_with_tls(
+        format!("https://{}", cluster.member(2).client_addr),
+        &good_tls,
+    )
+    .await
+    .unwrap();
     let _ = c2.put(b"/fence/health", b"1", 0).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
-        let resp = http_request(
-            nodes[2].health_addr,
-            "GET /health?serializable=true HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        let resp = http_chunked_request(
+            cluster.member(2).health_addr.unwrap(),
+            &[b"GET /health?serializable=true HTTP/1.1\r\nHost: localhost\r\n\r\n"],
         )
         .await;
         if resp.starts_with("HTTP/1.1 503") {
@@ -385,24 +231,29 @@ async fn mtls_three_node_cluster_alarm_snapshot_and_health_endpoints() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    for n in nodes {
-        n.stop().await;
-    }
+    cluster.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_consumer_watch_stream_returns_unavailable_never_zero_compact_cancel() {
-    let (nodes, _dirs) = start_cluster(1, 500, None, None, 4).await;
-    let mut c0 = PelagoClient::connect(format!("http://{}", nodes[0].client_addr)).await.unwrap();
+    let cluster = TestCluster::start_with(
+        [0xA5; 16],
+        1,
+        ClusterOpts { snapshot_every: 500, max_live_watch_queue: 4, ..Default::default() },
+        |_, _| {},
+    )
+    .await;
+    let mut c0 = cluster.client(0).await;
 
     let (wtx, wrx) = mpsc::channel(4);
-    wtx.send(WatchRequest {
-        request_union: Some(watch_request::RequestUnion::CreateRequest(WatchCreateRequest {
-            key: b"/slow/".to_vec(),
-            range_end: pelago_client::prefix_end(b"/slow/"),
-            ..Default::default()
-        })),
-    })
+    wtx.send(watch_req(
+        b"/slow/".as_slice(),
+        pelago_client::prefix_end(b"/slow/"),
+        0,
+        false,
+        false,
+        0,
+    ))
     .await
     .unwrap();
     let mut stream = c0.watch_mut().watch(ReceiverStream::new(wrx)).await.unwrap().into_inner();
@@ -439,24 +290,22 @@ async fn slow_consumer_watch_stream_returns_unavailable_never_zero_compact_cance
     assert!(saw_unavailable, "slow watch stream must terminate with Status::unavailable");
 
     drop(wtx);
-    for n in nodes {
-        n.stop().await;
-    }
+    cluster.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn network_partition_minority_isolation_quorum_failover_and_heal_catchup() {
-    let (nodes, _dirs) = start_cluster(3, 5, None, None, 1024).await;
-    let mut c0 = PelagoClient::connect(format!("http://{}", nodes[0].client_addr)).await.unwrap();
-    let mut c1 = PelagoClient::connect(format!("http://{}", nodes[1].client_addr)).await.unwrap();
-    let mut c2 = PelagoClient::connect(format!("http://{}", nodes[2].client_addr)).await.unwrap();
+    let cluster = TestCluster::start([0xA5; 16], 3, 5).await;
+    let mut c0 = cluster.client(0).await;
+    let mut c1 = cluster.client(1).await;
+    let mut c2 = cluster.client(2).await;
 
     c0.put(b"/part/pre", b"before", 0).await.unwrap();
-    assert_eq!(c1.get(b"/part/pre").await.unwrap().kvs[0].value, b"before");
+    assert_eq!(c1.get(b"/part/pre").await.unwrap().kvs[0].value.as_ref(), b"before");
 
-    nodes[0].fault().isolate_all();
-    nodes[1].fault().isolate_peer(0);
-    nodes[2].fault().isolate_peer(0);
+    cluster.fault(0).isolate_all();
+    cluster.fault(1).isolate_peer(0);
+    cluster.fault(2).isolate_peer(0);
 
     for i in 0..12 {
         let target = if i % 2 == 0 { &mut c1 } else { &mut c2 };
@@ -478,9 +327,9 @@ async fn network_partition_minority_isolation_quorum_failover_and_heal_catchup()
     let min_read = tokio::time::timeout(Duration::from_millis(400), c0.get(b"/part/pre")).await;
     assert!(min_read.is_err(), "isolated minority must not complete linearizable reads");
 
-    nodes[0].fault().heal_all();
-    nodes[1].fault().heal_peer(0);
-    nodes[2].fault().heal_peer(0);
+    cluster.fault(0).heal_all();
+    cluster.fault(1).heal_peer(0);
+    cluster.fault(2).heal_peer(0);
 
     c1.put(b"/part/after", b"healed", 0).await.unwrap();
 
@@ -496,11 +345,9 @@ async fn network_partition_minority_isolation_quorum_failover_and_heal_catchup()
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    assert_eq!(c0.get(b"/part/after").await.unwrap().kvs[0].value, b"healed");
+    assert_eq!(c0.get(b"/part/after").await.unwrap().kvs[0].value.as_ref(), b"healed");
     c0.put(b"/part/from0", b"back-online", 0).await.unwrap();
-    assert_eq!(c2.get(b"/part/from0").await.unwrap().kvs[0].value, b"back-online");
+    assert_eq!(c2.get(b"/part/from0").await.unwrap().kvs[0].value.as_ref(), b"back-online");
 
-    for n in nodes {
-        n.stop().await;
-    }
+    cluster.shutdown().await;
 }

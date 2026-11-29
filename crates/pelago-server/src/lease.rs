@@ -127,7 +127,7 @@ impl Lease for LeaseService {
                 id: li.id,
                 ttl: ttl.remaining_ttl_secs,
                 granted_ttl: li.ttl_secs,
-                keys: li.keys.into_iter().map(|k| k.to_vec()).collect(),
+                keys: li.keys,
             },
             None => LeaseTimeToLiveResponse {
                 header: header(&self.node, ttl.revision),

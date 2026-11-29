@@ -88,6 +88,23 @@ impl WatchReceiver {
         }
         Ok(msg)
     }
+
+    /// Polls for the next [`WatchMessage`] for stream adapters without spawning a forwarder task.
+    pub fn poll_recv(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<WatchMessage>> {
+        match self.rx.poll_recv(cx) {
+            std::task::Poll::Ready(Some((msg, is_live))) => {
+                if is_live {
+                    self.live_queued.fetch_sub(1, Ordering::AcqRel);
+                }
+                std::task::Poll::Ready(Some(msg))
+            }
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
 }
 
 /// Creates a paired [`WatchSink`] and [`WatchReceiver`] bounding live-event backlog to

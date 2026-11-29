@@ -10,22 +10,21 @@ use crate::transport::PeerFrame;
 use crate::wal::NodeSnapshot;
 use crate::{LeaseTtlReply, MemberInfo, NodeError, StatusInfo};
 
-/// Result returned by [`Ev::Alarms`] and [`ReadTask::Alarms`].
+/// Result returned by linearizable or fenced `Alarms` reads.
 pub(crate) type AlarmsReply = Result<(i64, Vec<(u64, u8)>), NodeError>;
 
 /// Result returned by [`Ev::MemberAdd`].
 pub(crate) type MemberAddReply = Result<(i64, MemberInfo, Vec<MemberInfo>), NodeError>;
 
-/// Result returned by [`Ev::Members`], [`Ev::MemberRemove`], [`Ev::MemberUpdate`], and
-/// [`Ev::MemberPromote`].
+/// Result returned by `Ev::Members`, `Ev::MemberRemove`, `Ev::MemberUpdate`, and
+/// `Ev::MemberPromote`.
 pub(crate) type MembersReply = Result<(i64, Vec<MemberInfo>), NodeError>;
 
 /// Pending consensus proposal waiting for commit notification.
 pub(crate) enum PendingWrite {
     Command(oneshot::Sender<Result<Applied, NodeError>>),
     MemberAddLearner(oneshot::Sender<MemberAddReply>),
-    MemberRemoveLearner(oneshot::Sender<MembersReply>),
-    MemberUpdate(oneshot::Sender<MembersReply>),
+    MembersReply(oneshot::Sender<MembersReply>),
     InternalAlarm,
     AutoCompact,
 }
@@ -46,17 +45,8 @@ pub(crate) enum Ev {
         reply: oneshot::Sender<Result<Applied, NodeError>>,
     },
     Read {
-        req: RangeReq,
+        task: ReadTask,
         serializable: bool,
-        reply: oneshot::Sender<Result<RangeResp, NodeError>>,
-    },
-    LeaseTtl {
-        id: i64,
-        include_keys: bool,
-        reply: oneshot::Sender<Result<LeaseTtlReply, NodeError>>,
-    },
-    LeaseList {
-        reply: oneshot::Sender<Result<(i64, Vec<LeaseInfo>), NodeError>>,
     },
     WatchCreate {
         stream_id: StreamId,
@@ -79,16 +69,8 @@ pub(crate) enum Ev {
     Status {
         reply: oneshot::Sender<StatusInfo>,
     },
-    Alarms {
-        linearizable: bool,
-        reply: oneshot::Sender<AlarmsReply>,
-    },
     ExportSnapshot {
         reply: oneshot::Sender<Result<(i64, Bytes), NodeError>>,
-    },
-    Members {
-        linearizable: bool,
-        reply: oneshot::Sender<MembersReply>,
     },
     MemberAdd {
         name: String,
@@ -110,10 +92,6 @@ pub(crate) enum Ev {
         peer_urls: Vec<String>,
         client_urls: Vec<String>,
         reply: oneshot::Sender<MembersReply>,
-    },
-    HashKv {
-        revision: i64,
-        reply: oneshot::Sender<Result<HashKvResp, NodeError>>,
     },
     TriggerSnapshot {
         reply: oneshot::Sender<Result<i64, NodeError>>,

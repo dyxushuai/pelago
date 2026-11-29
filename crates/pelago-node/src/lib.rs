@@ -11,6 +11,8 @@ mod lease_schedule;
 mod membership;
 mod peer_frame;
 mod peer_table;
+#[cfg(test)]
+mod perf_bench_tests;
 mod runtime;
 mod snapshot_worker;
 mod tls;

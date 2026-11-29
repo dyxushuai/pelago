@@ -1,11 +1,13 @@
 //! Read-only range query evaluation and sorting over [`Store`].
 
+use std::ops::Bound;
+
 use bytes::Bytes;
 
 use crate::command::{HashKvResp, RangeReq, RangeResp, SortOrder, SortTarget};
 use crate::key_index::VersionEntry;
 use crate::store::Store;
-use crate::types::{Error, KeyRange, KeyValue};
+use crate::types::{Error, KeyValue};
 
 impl Store {
     /// Evaluates a read-only [`RangeReq`] against latest or historical MVCC state.
@@ -29,53 +31,111 @@ impl Store {
             req.revision
         };
 
-        let range = KeyRange::new(req.key.clone(), req.range_end.clone());
-        let mut matched: Vec<KeyValue> = Vec::new();
-        if let Some(bounds) = range.btree_bounds() {
-            for (_, hist) in self.keys.range(bounds) {
-                let Some(kv) = hist.get_at(target_rev) else { continue };
-                if req.min_mod_revision > 0 && kv.mod_revision < req.min_mod_revision {
-                    continue;
+        if req.range_end.is_empty() {
+            let kv = self
+                .keys
+                .get(&req.key)
+                .and_then(|hist| hist.get_at(target_rev))
+                .filter(|kv| matches_filters(kv, req));
+            return match kv {
+                Some(kv) => Ok(RangeResp {
+                    revision: self.revision,
+                    kvs: if req.count_only {
+                        Vec::new()
+                    } else {
+                        vec![materialize_kv(kv, req.keys_only)]
+                    },
+                    more: false,
+                    count: 1,
+                }),
+                None => Ok(RangeResp {
+                    revision: self.revision,
+                    kvs: Vec::new(),
+                    more: false,
+                    count: 0,
+                }),
+            };
+        }
+
+        let Some(bounds) = range_bounds(&req.key, &req.range_end) else {
+            return Ok(RangeResp {
+                revision: self.revision,
+                kvs: Vec::new(),
+                more: false,
+                count: 0,
+            });
+        };
+
+        if req.count_only {
+            let mut total = 0i64;
+            for (_, hist) in self.keys.range::<[u8], _>(bounds) {
+                if let Some(kv) = hist.get_at(target_rev)
+                    && matches_filters(kv, req)
+                {
+                    total = total.saturating_add(1);
                 }
-                if req.max_mod_revision > 0 && kv.mod_revision > req.max_mod_revision {
-                    continue;
+            }
+            return Ok(RangeResp {
+                revision: self.revision,
+                kvs: Vec::new(),
+                more: false,
+                count: total,
+            });
+        }
+
+        let limit = if req.limit > 0 {
+            Some(usize::try_from(req.limit).unwrap_or(usize::MAX))
+        } else {
+            None
+        };
+
+        if let Some(lim) = limit {
+            match (req.sort_order, req.sort_target) {
+                (SortOrder::None, _) | (SortOrder::Ascend, SortTarget::Key) => {
+                    return Ok(collect_streaming(
+                        self.keys.range::<[u8], _>(bounds).map(|(_, hist)| hist),
+                        self.revision,
+                        target_rev,
+                        req,
+                        lim,
+                    ));
                 }
-                if req.min_create_revision > 0 && kv.create_revision < req.min_create_revision {
-                    continue;
+                (SortOrder::Descend, SortTarget::Key) => {
+                    return Ok(collect_streaming(
+                        self.keys.range::<[u8], _>(bounds).rev().map(|(_, hist)| hist),
+                        self.revision,
+                        target_rev,
+                        req,
+                        lim,
+                    ));
                 }
-                if req.max_create_revision > 0 && kv.create_revision > req.max_create_revision {
-                    continue;
-                }
-                matched.push(kv.clone());
+                _ => {}
+            }
+        }
+
+        let mut matched: Vec<&KeyValue> = Vec::new();
+        for (_, hist) in self.keys.range::<[u8], _>(bounds) {
+            if let Some(kv) = hist.get_at(target_rev)
+                && matches_filters(kv, req)
+            {
+                matched.push(kv);
             }
         }
 
         let count = i64::try_from(matched.len()).unwrap_or(i64::MAX);
-        if req.count_only {
-            return Ok(RangeResp { revision: self.revision, kvs: Vec::new(), more: false, count });
-        }
+        sort_kv_refs(&mut matched, req.sort_order, req.sort_target);
 
-        sort_kvs(&mut matched, req.sort_order, req.sort_target);
-
-        let more = if req.limit > 0 {
-            let limit = usize::try_from(req.limit).unwrap_or(usize::MAX);
-            if matched.len() > limit {
-                matched.truncate(limit);
-                true
-            } else {
-                false
-            }
+        let more = if let Some(lim) = limit
+            && matched.len() > lim
+        {
+            matched.truncate(lim);
+            true
         } else {
             false
         };
 
-        if req.keys_only {
-            for kv in &mut matched {
-                kv.value = Bytes::new();
-            }
-        }
-
-        Ok(RangeResp { revision: self.revision, kvs: matched, more, count })
+        let kvs = matched.into_iter().map(|kv| materialize_kv(kv, req.keys_only)).collect();
+        Ok(RangeResp { revision: self.revision, kvs, more, count })
     }
 
     /// Computes a deterministic CRC32 hash of MVCC key-value entries up to `rev`
@@ -134,7 +194,69 @@ impl Store {
     }
 }
 
-fn sort_kvs(kvs: &mut [KeyValue], order: SortOrder, target: SortTarget) {
+type KeyBounds<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);
+
+fn range_bounds<'a>(key: &'a Bytes, range_end: &'a Bytes) -> Option<KeyBounds<'a>> {
+    if range_end.as_ref() == b"\0" {
+        if key.as_ref() == b"\0" {
+            return Some((Bound::Unbounded, Bound::Unbounded));
+        }
+        return Some((Bound::Included(key.as_ref()), Bound::Unbounded));
+    }
+    if key.as_ref() >= range_end.as_ref() {
+        return None;
+    }
+    Some((Bound::Included(key.as_ref()), Bound::Excluded(range_end.as_ref())))
+}
+
+#[inline]
+fn matches_filters(kv: &KeyValue, req: &RangeReq) -> bool {
+    (req.min_mod_revision <= 0 || kv.mod_revision >= req.min_mod_revision)
+        && (req.max_mod_revision <= 0 || kv.mod_revision <= req.max_mod_revision)
+        && (req.min_create_revision <= 0 || kv.create_revision >= req.min_create_revision)
+        && (req.max_create_revision <= 0 || kv.create_revision <= req.max_create_revision)
+}
+
+#[inline]
+fn materialize_kv(kv: &KeyValue, keys_only: bool) -> KeyValue {
+    if keys_only {
+        KeyValue {
+            key: kv.key.clone(),
+            create_revision: kv.create_revision,
+            mod_revision: kv.mod_revision,
+            version: kv.version,
+            value: Bytes::new(),
+            lease: kv.lease,
+        }
+    } else {
+        kv.clone()
+    }
+}
+
+fn collect_streaming<'a>(
+    iter: impl Iterator<Item = &'a std::sync::Arc<crate::key_index::KeyHistory>>,
+    revision: i64,
+    target_rev: i64,
+    req: &RangeReq,
+    limit: usize,
+) -> RangeResp {
+    let mut kvs = Vec::with_capacity(limit.min(1024));
+    let mut total = 0usize;
+    for hist in iter {
+        let Some(kv) = hist.get_at(target_rev) else { continue };
+        if !matches_filters(kv, req) {
+            continue;
+        }
+        total += 1;
+        if kvs.len() < limit {
+            kvs.push(materialize_kv(kv, req.keys_only));
+        }
+    }
+    let count = i64::try_from(total).unwrap_or(i64::MAX);
+    RangeResp { revision, kvs, more: total > limit, count }
+}
+
+fn sort_kv_refs(kvs: &mut [&KeyValue], order: SortOrder, target: SortTarget) {
     if order == SortOrder::None {
         return;
     }

@@ -895,6 +895,7 @@ dependencies = [
 name = "pelago-client"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "pelago-proto",
  "rustls",
  "thiserror",
@@ -938,6 +939,7 @@ dependencies = [
 name = "pelago-proto"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "prost",
  "protox",
  "tonic",

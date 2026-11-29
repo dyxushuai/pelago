@@ -377,21 +377,15 @@ impl ReplicaRuntime {
         match ev {
             Ev::Peer(frame) => self.handle_peer_frame(frame),
             Ev::Propose { cmd, reply } => self.handle_propose(cmd, reply),
-            Ev::Read { req, serializable, reply } => {
-                if serializable {
-                    if self.fenced {
-                        let _ = reply.send(Err(NodeError::Fenced));
-                    } else {
-                        let _ = reply.send(self.store.range(&req).map_err(NodeError::Mvcc));
-                    }
-                } else {
-                    self.start_read_barrier(ReadTask::Range { req, reply });
+            Ev::Read { task, serializable } => match (&task, serializable, self.fenced) {
+                (ReadTask::Alarms { .. }, _, true)
+                | (ReadTask::Alarms { .. } | ReadTask::Members { .. }, true, _) => {
+                    self.exec_read_task(task);
                 }
-            }
-            Ev::LeaseTtl { id, include_keys, reply } => {
-                self.start_read_barrier(ReadTask::LeaseTtl { id, include_keys, reply });
-            }
-            Ev::LeaseList { reply } => self.start_read_barrier(ReadTask::LeaseList { reply }),
+                (_, true, true) => task.send_err(NodeError::Fenced),
+                (_, true, false) => self.exec_read_task(task),
+                (_, false, _) => self.start_read_barrier(task),
+            },
             Ev::WatchCreate { stream_id, spec, sink, reply } => {
                 if self.fenced {
                     WatchHub::send_stream_error(&sink, "replica is fenced after a storage failure");
@@ -431,13 +425,6 @@ impl ReplicaRuntime {
                     is_learner: !self.replica.is_member(),
                 });
             }
-            Ev::Alarms { linearizable, reply } => {
-                if self.fenced || !linearizable {
-                    let _ = reply.send(Ok((self.store.revision(), self.current_alarms())));
-                } else {
-                    self.start_read_barrier(ReadTask::Alarms { reply });
-                }
-            }
             Ev::ExportSnapshot { reply } => {
                 if self.fenced {
                     let _ = reply.send(Err(NodeError::Fenced));
@@ -449,13 +436,6 @@ impl ReplicaRuntime {
                     reply,
                 });
             }
-            Ev::Members { linearizable, reply } => {
-                if linearizable {
-                    self.start_read_barrier(ReadTask::Members { reply });
-                } else {
-                    let _ = reply.send(Ok((self.store.revision(), self.build_member_list())));
-                }
-            }
             Ev::MemberAdd { name, peer_urls, client_urls, is_learner, reply } => {
                 self.handle_member_add(name, peer_urls, client_urls, is_learner, reply);
             }
@@ -463,9 +443,6 @@ impl ReplicaRuntime {
             Ev::MemberRemove { wire_id, reply } => self.handle_member_remove(wire_id, reply),
             Ev::MemberUpdate { wire_id, peer_urls, client_urls, reply } => {
                 self.handle_member_update(wire_id, peer_urls, client_urls, reply);
-            }
-            Ev::HashKv { revision, reply } => {
-                self.start_read_barrier(ReadTask::HashKv { revision, reply });
             }
             Ev::TriggerSnapshot { reply } => {
                 if self.fenced {
