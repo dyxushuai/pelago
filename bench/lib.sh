@@ -8,6 +8,7 @@ NET_NAME="plg-bench"
 SUBNET="172.31.251.0/24"
 IP_PREFIX="172.31.251"
 DISK_SLOW_MS="${DISK_SLOW_MS:-6}"
+STORAGE_PROFILE="${STORAGE_PROFILE:-disk}"
 
 replica_ip() { echo "${IP_PREFIX}.$((10 + $1))"; }
 gen_ip() { echo "${IP_PREFIX}.$((20 + $1))"; }
@@ -41,6 +42,7 @@ ensure_network() {
 
 wipe_node_dirs() {
   local data_dir="$1" n="$2" i dirs=""
+  [[ "$STORAGE_PROFILE" == "tmpfs" ]] && return 0
   for i in $(seq 0 $((n - 1))); do
     dirs+=" /d/n$i"
   done
@@ -49,11 +51,19 @@ wipe_node_dirs() {
 
 check_host_disk() {
   local data_dir="$1"
+  if [[ "$STORAGE_PROFILE" == "tmpfs" ]]; then
+    echo "tmpfs"
+    return 0
+  fi
+  if [[ "$STORAGE_PROFILE" != "disk" ]]; then
+    echo "ERROR: STORAGE_PROFILE must be 'disk' or 'tmpfs' (got '$STORAGE_PROFILE')" >&2
+    exit 2
+  fi
   mkdir -p "$data_dir"
   local fs_type
   fs_type="$(df -T "$data_dir" | awk 'NR==2 {print $2}')"
   if [[ "$fs_type" == "tmpfs" ]]; then
-    echo "ERROR: $data_dir is on tmpfs; host ext4 disk is required for fair fsync benchmarking" >&2
+    echo "ERROR: $data_dir is on tmpfs; use STORAGE_PROFILE=tmpfs or point PELAGO_EVAL_DIR to ext4" >&2
     exit 1
   fi
   echo "$fs_type"
@@ -61,9 +71,11 @@ check_host_disk() {
 
 describe_host() {
   local root="$1" data_dir="$2" fs_type="$3" out_file="$4" extra="$5"
-  local fsync_us
-  fsync_us="$(docker run --rm -v "$data_dir:/d" "$PLG_IMAGE" sh -c \
-    'start=$(date +%s%N); for i in $(seq 200); do dd if=/dev/zero of=/d/fsync bs=512 count=1 oflag=append conv=notrunc,fsync 2>/dev/null; done; rm -f /d/fsync; echo $(( ($(date +%s%N) - start) / 200000 ))')"
+  local fsync_us="0 (tmpfs)"
+  if [[ "$STORAGE_PROFILE" == "disk" ]]; then
+    fsync_us="$(docker run --rm -v "$data_dir:/d" "$PLG_IMAGE" sh -c \
+      'start=$(date +%s%N); for i in $(seq 200); do dd if=/dev/zero of=/d/fsync bs=512 count=1 oflag=append conv=notrunc,fsync 2>/dev/null; done; rm -f /d/fsync; echo $(( ($(date +%s%N) - start) / 200000 ))')"
+  fi
   {
     echo "date: $(date -u +%FT%TZ)"
     echo "pelago_commit: $(git -C "$root" rev-parse HEAD)$(git -C "$root" diff --quiet HEAD || echo ' (dirty)')"
@@ -73,6 +85,7 @@ describe_host() {
     echo "docker: $(docker version --format '{{.Server.Version}}')"
     echo "plg_image: $(docker image inspect --format '{{.Id}}' "$PLG_IMAGE")"
     echo "etcd_image: $ETCD_IMAGE"
+    echo "storage_profile: $STORAGE_PROFILE"
     echo "data_dir: $data_dir ($fs_type)"
     echo "fsync_512b_us: $fsync_us (mean of 200)"
     echo "$extra"
@@ -93,6 +106,10 @@ sleep_until_ms() {
 # Measures one 512-byte O_SYNC append/sec on the host data disk during the measurement window.
 probe_disk_window() {
   local data_dir="$1" probe_cpus="$2" start_ms="$3" dur_s="$4" out_file="$5"
+  if [[ "$STORAGE_PROFILE" == "tmpfs" ]]; then
+    : > "$out_file"
+    return 0
+  fi
   docker run --rm --name plg-disk-probe --cpuset-cpus "$probe_cpus" -v "$data_dir:/d" "$PLG_IMAGE" sh -c \
     't0=$1; n=$2; k=0
      while [ "$k" -lt "$n" ]; do
@@ -115,6 +132,10 @@ probe_disk_window() {
 
 disk_probe_summary() {
   local probe_file="$1"
+  if [[ "$STORAGE_PROFILE" == "tmpfs" ]]; then
+    printf '{"storage_profile": "tmpfs", "disk_p50_ms": 0.0, "disk_max_ms": 0.0, "disk_regime": "tmpfs"}\n'
+    return 0
+  fi
   python3 - "$probe_file" "$DISK_SLOW_MS" <<'PY'
 import json, math, sys
 path, slow_ms = sys.argv[1], float(sys.argv[2])
@@ -125,14 +146,62 @@ with open(path) as f:
         if len(parts) == 2:
             vals.append(int(parts[1]))
 if not vals:
-    print(json.dumps({"disk_p50_ms": 0.0, "disk_max_ms": 0.0, "disk_regime": "unknown"}))
+    print(json.dumps({"storage_profile": "disk", "disk_p50_ms": 0.0, "disk_max_ms": 0.0, "disk_regime": "unknown"}))
     sys.exit(0)
 vals.sort()
 p50 = vals[max(0, math.ceil(0.5 * len(vals)) - 1)] / 1000.0
 mx = vals[-1] / 1000.0
 regime = "slow" if p50 >= slow_ms else "fast"
-print(json.dumps({"disk_p50_ms": round(p50, 2), "disk_max_ms": round(mx, 2), "disk_regime": regime}))
+print(json.dumps({"storage_profile": "disk", "disk_p50_ms": round(p50, 2), "disk_max_ms": round(mx, 2), "disk_regime": regime}))
 PY
+}
+
+sample_cluster_resources() {
+  local n="$1" data_dir="${2:-$DATA_DIR}" names=() i raw_mem raw_disk=-1
+  for i in $(seq 0 $((n - 1))); do
+    if [[ "$(docker inspect -f '{{.State.Running}}' "plg-n$i" 2>/dev/null || true)" == "true" ]]; then
+      names+=("plg-n$i")
+    fi
+  done
+  if [[ "$STORAGE_PROFILE" == "disk" && -d "$data_dir" ]]; then
+    raw_disk="$(docker run --rm -v "$data_dir:/d" "$PLG_IMAGE" sh -c \
+      'du -sb /d/n* 2>/dev/null | awk "{s+=\$1} END{print s+0}"' 2>/dev/null || echo 0)"
+    [[ "$raw_disk" =~ ^[0-9]+$ ]] || raw_disk=0
+  fi
+  raw_mem=""
+  if [[ ${#names[@]} -gt 0 ]]; then
+    raw_mem="$(docker stats --no-stream --format '{{.MemUsage}}' "${names[@]}" 2>/dev/null || true)"
+  fi
+  python3 - "$raw_mem" "$raw_disk" <<'PY'
+import json, re, sys
+raw_mem, disk_bytes = sys.argv[1], int(sys.argv[2])
+mibs = []
+for line in raw_mem.splitlines():
+    used = line.split("/")[0].strip()
+    m = re.match(r"([0-9.]+)\s*([KMG]?i?B)", used, re.I)
+    if not m:
+        continue
+    val, unit = float(m.group(1)), m.group(2).lower()
+    if unit.startswith("g"):
+        mibs.append(val * 1024.0)
+    elif unit.startswith("m"):
+        mibs.append(val)
+    elif unit.startswith("k"):
+        mibs.append(val / 1024.0)
+    else:
+        mibs.append(val / (1024.0 * 1024.0))
+print(json.dumps({
+    "rss_mib_max": round(max(mibs), 1) if mibs else 0.0,
+    "rss_mib_sum": round(sum(mibs), 1) if mibs else 0.0,
+    "disk_bytes_sum": disk_bytes,
+}))
+PY
+}
+
+wait_node_linearizable() {
+  local ep="$1"
+  docker run --rm --network "$NET_NAME" "$PLG_IMAGE" sh -c \
+    'ep="$1"; i=0; while [ "$i" -lt 600 ]; do pelagoctl --endpoint "$ep" get /bench/ready >/dev/null 2>&1 && exit 0; sleep 0.05; i=$((i + 1)); done; exit 1' _ "$ep"
 }
 
 pelago_wait_ready() {
