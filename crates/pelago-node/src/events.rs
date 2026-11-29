@@ -34,7 +34,8 @@ pub(crate) enum PendingWrite {
 pub(crate) enum DiskDone {
     Persisted { id: PersistId, ok: bool },
     LocalSnapshotDone { through: u64, core: Bytes, saved: bool },
-    PeerSnapshotDone { through: u64, snap: Option<Box<NodeSnapshot>>, saved: bool },
+    PeerSnapshotDecoded { through: u64, snap: Option<Box<NodeSnapshot>>, raw_bytes: Bytes },
+    SnapshotWriteFailed,
 }
 
 /// Events fed into the single-owner replica loop.

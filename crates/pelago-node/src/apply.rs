@@ -52,6 +52,12 @@ impl ReplicaRuntime {
         }
     }
 
+    fn fence_local(&mut self) {
+        self.fenced = true;
+        self.fenced_flag.store(true, Ordering::Release);
+        self.watch_hub.fail_all_streams("replica is fenced after a storage failure");
+    }
+
     pub(crate) fn handle_disk_done(&mut self, done: DiskDone) {
         match done {
             DiskDone::Persisted { id, ok } => {
@@ -59,9 +65,7 @@ impl ReplicaRuntime {
                 let input = if ok {
                     Input::Persisted(id)
                 } else {
-                    self.fenced = true;
-                    self.fenced_flag.store(true, Ordering::Release);
-                    self.watch_hub.fail_all_streams("replica is fenced after a storage failure");
+                    self.fence_local();
                     Input::StorageFailed(id)
                 };
                 if let Err(e) = self.replica.handle(now, input)
@@ -82,42 +86,48 @@ impl ReplicaRuntime {
                     self.drain_actions();
                 }
             }
-            DiskDone::PeerSnapshotDone { through, snap, saved } => {
+            DiskDone::PeerSnapshotDecoded { through, snap, raw_bytes } => {
                 if self.pending_peer_snap.is_some_and(|t| t <= through) {
                     self.pending_peer_snap = None;
                 }
                 let Some(snap) = snap else {
                     return;
                 };
-                if !saved || self.fenced {
+                if self.fenced || snap.through < self.applied {
                     return;
                 }
-                if snap.through + 1 > self.applied {
-                    let now = self.now_ts();
-                    match self.replica.install_snapshot(now, quepaxa::Slot(snap.through), snap.core)
-                    {
-                        Ok(true) => {
-                            self.store = snap.store;
-                            self.sync_peer_table_after_reconfig(&[]);
-                            self.watch_hub.on_snapshot(&self.store);
-                            self.lease_schedule.seed(&self.store.list_leases(), Instant::now());
-                            self.applied = snap.through + 1;
-                            self.last_snapshot = self.applied;
-                            self.has_snapshot = true;
-                            self.maybe_broadcast_learner_progress(true);
-                            self.drain_actions();
-                        }
-                        Ok(false) => {
-                            debug!(
-                                "node {}: peer snapshot at slot {} went stale in transit",
-                                self.cfg.id, snap.through
-                            );
-                        }
-                        Err(e) => {
-                            warn!("node {}: install_snapshot failed: {e}", self.cfg.id);
-                        }
+                let now = self.now_ts();
+                match self.replica.install_snapshot(now, quepaxa::Slot(snap.through), snap.core) {
+                    Ok(true) => {
+                        // Persist validated snapshot.bin strictly before drain_actions() can queue
+                        // `wal.replace`, ensuring crash recovery never loses both WAL and snapshot.
+                        let _ = self.disk_tx.send(DiskJob::SavePeerSnapshot {
+                            through: snap.through,
+                            bytes: raw_bytes,
+                        });
+                        self.store = snap.store;
+                        self.sync_peer_table_after_reconfig(&[]);
+                        self.watch_hub.on_snapshot(&self.store);
+                        self.lease_schedule.seed(&self.store.list_leases(), Instant::now());
+                        self.applied = snap.through + 1;
+                        self.last_snapshot = self.applied;
+                        self.has_snapshot = true;
+                        self.maybe_broadcast_learner_progress(true);
+                        self.drain_actions();
+                    }
+                    Ok(false) => {
+                        debug!(
+                            "node {}: peer snapshot at slot {} went stale in transit",
+                            self.cfg.id, snap.through
+                        );
+                    }
+                    Err(e) => {
+                        warn!("node {}: install_snapshot failed: {e}", self.cfg.id);
                     }
                 }
+            }
+            DiskDone::SnapshotWriteFailed => {
+                self.fence_local();
             }
         }
     }
@@ -160,7 +170,7 @@ impl ReplicaRuntime {
                 if through + 1 > self.applied && self.pending_peer_snap.is_none_or(|t| through > t)
                 {
                     self.pending_peer_snap = Some(through);
-                    let _ = self.snap_tx.send(SnapJob::DecodeAndSavePeer { through, bytes: data });
+                    let _ = self.snap_tx.send(SnapJob::DecodePeer { through, bytes: data });
                 }
             }
             PeerFrame::LearnerProgress { from, applied } => {

@@ -116,9 +116,12 @@ impl ReplicaRuntime {
         let snap_done_tx = disk_done_tx.clone();
         let self_id = cfg.id;
 
+        let writer_snaps = snapshots.clone();
         let writer_handle = thread::Builder::new()
             .name(format!("pelago-wal-{self_id}"))
-            .spawn(move || run_disk_writer(wal, disk_rx, writer_peers, disk_done_tx, fault))
+            .spawn(move || {
+                run_disk_writer(wal, writer_snaps, disk_rx, writer_peers, disk_done_tx, fault)
+            })
             .map_err(|e| NodeError::Storage(format!("spawn wal writer thread: {e}")))?;
 
         let snap_handle = thread::Builder::new()
@@ -177,7 +180,7 @@ impl ReplicaRuntime {
         Timestamp(self.start.elapsed().as_nanos() as u64)
     }
 
-    fn stop_workers(&mut self) {
+    pub(crate) fn stop_workers(&mut self) {
         self.flush_pending_disk();
         self.peers.shutdown_all();
         let _ = self.disk_tx.send(DiskJob::Stop);

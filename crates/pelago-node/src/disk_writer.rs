@@ -11,9 +11,10 @@ use tracing::error;
 use crate::events::DiskDone;
 use crate::fault::FaultState;
 use crate::peer_table::PeerTable;
-use crate::wal::Wal;
+use crate::wal::{SnapshotStore, Wal};
 
 pub(crate) enum DiskJob {
+    SavePeerSnapshot { through: u64, bytes: Bytes },
     Persist { id: PersistId, records: Vec<Bytes>, then: Vec<Outbound>, replace: bool },
     Stop,
 }
@@ -22,6 +23,7 @@ pub(crate) enum DiskJob {
 /// `sync_data()` on a dedicated OS thread without ever waiting on snapshot I/O.
 pub(crate) fn run_disk_writer(
     mut wal: Wal,
+    snapshots: SnapshotStore,
     rx: std_mpsc::Receiver<DiskJob>,
     peers: PeerTable,
     disk_done_tx: mpsc::UnboundedSender<DiskDone>,
@@ -36,12 +38,22 @@ pub(crate) fn run_disk_writer(
         let mut appends: Vec<Bytes> = Vec::new();
         let mut then_msgs: Vec<Outbound> = Vec::new();
         let mut last_persist: Option<PersistId> = None;
-        let has_persist = batch.iter().any(|j| matches!(j, DiskJob::Persist { .. }));
-        let mut ok = !(has_persist && fault.take_wal_failure());
+        let has_disk_write = batch
+            .iter()
+            .any(|j| matches!(j, DiskJob::Persist { .. } | DiskJob::SavePeerSnapshot { .. }));
+        let mut ok = !(has_disk_write && fault.take_wal_failure());
+        let mut saw_snap_save = false;
         let mut stop = false;
 
         for job in batch {
             match job {
+                DiskJob::SavePeerSnapshot { through, bytes } => {
+                    saw_snap_save = true;
+                    if ok && let Err(e) = snapshots.save(through, &bytes) {
+                        error!("peer snapshot save failed at slot {through}: {e}");
+                        ok = false;
+                    }
+                }
                 DiskJob::Persist { id, records, then, replace } => {
                     if ok {
                         if replace {
@@ -71,6 +83,9 @@ pub(crate) fn run_disk_writer(
             if disk_done_tx.send(DiskDone::Persisted { id, ok }).is_err() || !ok {
                 return;
             }
+        } else if saw_snap_save && !ok {
+            let _ = disk_done_tx.send(DiskDone::SnapshotWriteFailed);
+            return;
         }
 
         if stop {

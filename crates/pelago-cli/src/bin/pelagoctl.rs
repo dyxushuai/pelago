@@ -101,7 +101,7 @@ enum Cmd {
     },
     /// Save a point-in-time MVCC snapshot to a file.
     Snapshot { output: PathBuf },
-    /// Restore a saved snapshot (`PLGSNAP` v4) into an offline node's data directory.
+    /// Restore a saved snapshot (`PLGSNAP` v5) into an offline node's data directory.
     SnapshotRestore {
         input: PathBuf,
         #[arg(long)]

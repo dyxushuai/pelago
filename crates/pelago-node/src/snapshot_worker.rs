@@ -10,7 +10,7 @@ use bytes::Bytes;
 use pelago_mvcc::{StoreSnapshot, encode_snapshot_view};
 use quepaxa::OutboundClass;
 use tokio::sync::{mpsc, oneshot};
-use tracing::{error, warn};
+use tracing::warn;
 
 use crate::NodeError;
 use crate::events::DiskDone;
@@ -24,7 +24,7 @@ pub(crate) enum SnapJob {
         core: Bytes,
         snapshot: StoreSnapshot,
     },
-    DecodeAndSavePeer {
+    DecodePeer {
         through: u64,
         bytes: Bytes,
     },
@@ -62,31 +62,25 @@ pub(crate) fn run_snapshot_worker(
                     return;
                 }
             }
-            SnapJob::DecodeAndSavePeer { through, bytes } => {
-                let (snap, saved) = match decode_node_snapshot(&bytes) {
+            SnapJob::DecodePeer { through, bytes } => {
+                let snap = match decode_node_snapshot(&bytes) {
                     Ok(snap) if snap.through != through => {
                         warn!(
                             "node {self_id}: peer snapshot header through {through} != payload {}",
                             snap.through
                         );
-                        (None, false)
+                        None
                     }
-                    Ok(snap) => match snapshots.save(snap.through, &bytes) {
-                        Ok(_) => (Some(Box::new(snap)), true),
-                        Err(e) => {
-                            error!(
-                                "node {self_id}: peer snapshot save failed at slot {}; refusing to install: {e}",
-                                snap.through
-                            );
-                            (None, false)
-                        }
-                    },
+                    Ok(snap) => Some(Box::new(snap)),
                     Err(e) => {
                         warn!("node {self_id}: ignoring invalid peer snapshot: {e}");
-                        (None, false)
+                        None
                     }
                 };
-                if disk_done_tx.send(DiskDone::PeerSnapshotDone { through, snap, saved }).is_err() {
+                if disk_done_tx
+                    .send(DiskDone::PeerSnapshotDecoded { through, snap, raw_bytes: bytes })
+                    .is_err()
+                {
                     return;
                 }
             }
