@@ -8,6 +8,8 @@ use std::fmt;
 use std::io;
 use std::path::Path;
 
+use bytes::Bytes;
+
 use pelago_proto::etcdserverpb::cluster_client::ClusterClient;
 use pelago_proto::etcdserverpb::kv_client::KvClient;
 use pelago_proto::etcdserverpb::lease_client::LeaseClient;
@@ -205,8 +207,8 @@ impl PelagoClient {
         let resp = self
             .kv
             .put(PutRequest {
-                key: key.into(),
-                value: value.into(),
+                key: Bytes::from(key.into()),
+                value: Bytes::from(value.into()),
                 lease: lease_id,
                 ..Default::default()
             })
@@ -220,7 +222,10 @@ impl PelagoClient {
     ///
     /// Returns [`ClientError::Grpc`] on server error.
     pub async fn get(&mut self, key: impl Into<Vec<u8>>) -> Result<RangeResponse, ClientError> {
-        let resp = self.kv.range(RangeRequest { key: key.into(), ..Default::default() }).await?;
+        let resp = self
+            .kv
+            .range(RangeRequest { key: Bytes::from(key.into()), ..Default::default() })
+            .await?;
         Ok(resp.into_inner())
     }
 
@@ -235,7 +240,14 @@ impl PelagoClient {
     ) -> Result<RangeResponse, ClientError> {
         let key = prefix.into();
         let range_end = prefix_end(&key);
-        let resp = self.kv.range(RangeRequest { key, range_end, ..Default::default() }).await?;
+        let resp = self
+            .kv
+            .range(RangeRequest {
+                key: Bytes::from(key),
+                range_end: Bytes::from(range_end),
+                ..Default::default()
+            })
+            .await?;
         Ok(resp.into_inner())
     }
 
@@ -250,7 +262,7 @@ impl PelagoClient {
     ) -> Result<DeleteRangeResponse, ClientError> {
         let resp = self
             .kv
-            .delete_range(DeleteRangeRequest { key: key.into(), ..Default::default() })
+            .delete_range(DeleteRangeRequest { key: Bytes::from(key.into()), ..Default::default() })
             .await?;
         Ok(resp.into_inner())
     }

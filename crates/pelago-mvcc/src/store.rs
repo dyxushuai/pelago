@@ -1,6 +1,7 @@
 //! Core MVCC [`Store`] implementation: reads, mutations, compaction, leases, and event replay.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -411,24 +412,8 @@ impl Store {
 
         for prev in &to_delete {
             self.leases.detach(prev.lease, &prev.key);
-            if let Some(hist) = self.keys.get_mut(&prev.key) {
-                Arc::make_mut(hist).push_delete(Revision::new(main_rev, *sub_rev));
-                self.approx_bytes = self.approx_bytes.saturating_add(48);
-            }
+            events.push(self.record_delete(prev.clone(), main_rev, *sub_rev));
             *sub_rev += 1;
-            self.rev_index.entry(main_rev).or_default().push(prev.key.clone());
-            events.push(MvccEvent {
-                kind: EventKind::Delete,
-                kv: KeyValue {
-                    key: prev.key.clone(),
-                    create_revision: 0,
-                    mod_revision: main_rev,
-                    version: 0,
-                    value: Bytes::new(),
-                    lease: 0,
-                },
-                prev_kv: Some(prev.clone()),
-            });
             if req.prev_kv {
                 prev_kvs.push(prev.clone());
             }
@@ -436,6 +421,23 @@ impl Store {
 
         let deleted = i64::try_from(to_delete.len()).unwrap_or(i64::MAX);
         Ok((DeleteRangeResp { revision: main_rev, deleted, prev_kvs }, events))
+    }
+
+    fn record_delete(&mut self, prev: KeyValue, main_rev: i64, sub: i64) -> MvccEvent {
+        if let Some(hist) = self.keys.get_mut(&prev.key) {
+            Arc::make_mut(hist).push_delete(Revision::new(main_rev, sub));
+            self.approx_bytes = self.approx_bytes.saturating_add(48);
+        }
+        self.rev_index.entry(main_rev).or_default().push(prev.key.clone());
+        let kv = KeyValue {
+            key: prev.key.clone(),
+            create_revision: 0,
+            mod_revision: main_rev,
+            version: 0,
+            value: Bytes::new(),
+            lease: 0,
+        };
+        MvccEvent { kind: EventKind::Delete, kv, prev_kv: Some(prev) }
     }
 
     fn delete_attached_keys(&mut self, attached: Vec<Bytes>) -> Vec<MvccEvent> {
@@ -448,23 +450,7 @@ impl Store {
         let mut events = Vec::with_capacity(live.len());
         for (idx, prev) in live.into_iter().enumerate() {
             let sub = i64::try_from(idx).unwrap_or(i64::MAX);
-            if let Some(hist) = self.keys.get_mut(&prev.key) {
-                Arc::make_mut(hist).push_delete(Revision::new(next_rev, sub));
-                self.approx_bytes = self.approx_bytes.saturating_add(48);
-            }
-            self.rev_index.entry(next_rev).or_default().push(prev.key.clone());
-            events.push(MvccEvent {
-                kind: EventKind::Delete,
-                kv: KeyValue {
-                    key: prev.key.clone(),
-                    create_revision: 0,
-                    mod_revision: next_rev,
-                    version: 0,
-                    value: Bytes::new(),
-                    lease: 0,
-                },
-                prev_kv: Some(prev),
-            });
+            events.push(self.record_delete(prev, next_rev, sub));
         }
         self.revision = next_rev;
         events
@@ -478,21 +464,24 @@ impl Store {
             return Err(Error::Compacted { compacted_rev: self.compacted_rev });
         }
         self.compacted_rev = rev;
-        self.rev_index = self.rev_index.split_off(&rev);
+        let kept = self.rev_index.split_off(&rev);
+        let evicted = std::mem::replace(&mut self.rev_index, kept);
+        let touched: HashSet<Bytes> = evicted.into_values().flatten().collect();
         let mut reclaimed = 0usize;
-        self.keys.retain(|k, hist| {
-            if !hist.needs_compact(rev) {
-                return true;
+        for key in touched {
+            let Entry::Occupied(mut entry) = self.keys.entry(key) else { continue };
+            if !entry.get().needs_compact(rev) {
+                continue;
             }
-            let before = hist.entries_approx_bytes();
-            let empty = Arc::make_mut(hist).compact(rev);
-            let after = hist.entries_approx_bytes();
-            reclaimed = reclaimed.saturating_add(before.saturating_sub(after));
+            let before = entry.get().entries_approx_bytes();
+            let empty = Arc::make_mut(entry.get_mut()).compact(rev);
+            reclaimed =
+                reclaimed.saturating_add(before.saturating_sub(entry.get().entries_approx_bytes()));
             if empty {
-                reclaimed = reclaimed.saturating_add(k.len());
+                reclaimed = reclaimed.saturating_add(entry.key().len());
+                entry.remove();
             }
-            !empty
-        });
+        }
         self.approx_bytes = self.approx_bytes.saturating_sub(reclaimed);
         Ok(())
     }

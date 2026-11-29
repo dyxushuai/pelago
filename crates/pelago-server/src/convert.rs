@@ -76,7 +76,7 @@ pub(crate) fn mvcc_err(err: MvccError) -> Status {
     }
 }
 
-pub(crate) fn to_range_req(r: &RangeRequest) -> Result<RangeReq, Status> {
+pub(crate) fn to_range_req(r: RangeRequest) -> Result<RangeReq, Status> {
     if r.key.is_empty() {
         return Err(Status::invalid_argument("etcdserver: key is not provided"));
     }
@@ -95,8 +95,8 @@ pub(crate) fn to_range_req(r: &RangeRequest) -> Result<RangeReq, Status> {
         Err(_) => return Err(Status::invalid_argument("invalid sort_target")),
     };
     Ok(RangeReq {
-        key: Bytes::copy_from_slice(&r.key),
-        range_end: Bytes::copy_from_slice(&r.range_end),
+        key: r.key,
+        range_end: r.range_end,
         limit: r.limit,
         revision: r.revision,
         sort_order,
@@ -110,7 +110,7 @@ pub(crate) fn to_range_req(r: &RangeRequest) -> Result<RangeReq, Status> {
     })
 }
 
-pub(crate) fn to_put_req(r: &PutRequest) -> Result<PutReq, Status> {
+pub(crate) fn to_put_req(r: PutRequest) -> Result<PutReq, Status> {
     if r.key.is_empty() {
         return Err(Status::invalid_argument("etcdserver: key is not provided"));
     }
@@ -121,8 +121,8 @@ pub(crate) fn to_put_req(r: &PutRequest) -> Result<PutReq, Status> {
         return Err(Status::invalid_argument("etcdserver: lease is provided"));
     }
     Ok(PutReq {
-        key: Bytes::copy_from_slice(&r.key),
-        value: Bytes::copy_from_slice(&r.value),
+        key: r.key,
+        value: r.value,
         lease: r.lease,
         prev_kv: r.prev_kv,
         ignore_value: r.ignore_value,
@@ -130,18 +130,14 @@ pub(crate) fn to_put_req(r: &PutRequest) -> Result<PutReq, Status> {
     })
 }
 
-pub(crate) fn to_delete_req(r: &DeleteRangeRequest) -> Result<DeleteRangeReq, Status> {
+pub(crate) fn to_delete_req(r: DeleteRangeRequest) -> Result<DeleteRangeReq, Status> {
     if r.key.is_empty() {
         return Err(Status::invalid_argument("etcdserver: key is not provided"));
     }
-    Ok(DeleteRangeReq {
-        key: Bytes::copy_from_slice(&r.key),
-        range_end: Bytes::copy_from_slice(&r.range_end),
-        prev_kv: r.prev_kv,
-    })
+    Ok(DeleteRangeReq { key: r.key, range_end: r.range_end, prev_kv: r.prev_kv })
 }
 
-pub(crate) fn to_compare(c: &pb::Compare) -> Result<Compare, Status> {
+pub(crate) fn to_compare(c: pb::Compare) -> Result<Compare, Status> {
     if c.key.is_empty() {
         return Err(Status::invalid_argument("etcdserver: key is not provided"));
     }
@@ -152,12 +148,12 @@ pub(crate) fn to_compare(c: &pb::Compare) -> Result<Compare, Status> {
         Ok(compare::CompareResult::NotEqual) => CompareOp::NotEqual,
         Err(_) => return Err(Status::invalid_argument("invalid compare result")),
     };
-    let target = match &c.target_union {
-        Some(compare::TargetUnion::Version(v)) => CompareTarget::Version(*v),
-        Some(compare::TargetUnion::CreateRevision(v)) => CompareTarget::CreateRevision(*v),
-        Some(compare::TargetUnion::ModRevision(v)) => CompareTarget::ModRevision(*v),
-        Some(compare::TargetUnion::Value(v)) => CompareTarget::Value(Bytes::copy_from_slice(v)),
-        Some(compare::TargetUnion::Lease(v)) => CompareTarget::Lease(*v),
+    let target = match c.target_union {
+        Some(compare::TargetUnion::Version(v)) => CompareTarget::Version(v),
+        Some(compare::TargetUnion::CreateRevision(v)) => CompareTarget::CreateRevision(v),
+        Some(compare::TargetUnion::ModRevision(v)) => CompareTarget::ModRevision(v),
+        Some(compare::TargetUnion::Value(v)) => CompareTarget::Value(v),
+        Some(compare::TargetUnion::Lease(v)) => CompareTarget::Lease(v),
         None => match compare::CompareTarget::try_from(c.target) {
             Ok(compare::CompareTarget::Version) => CompareTarget::Version(0),
             Ok(compare::CompareTarget::Create) => CompareTarget::CreateRevision(0),
@@ -167,16 +163,11 @@ pub(crate) fn to_compare(c: &pb::Compare) -> Result<Compare, Status> {
             Err(_) => return Err(Status::invalid_argument("invalid compare target")),
         },
     };
-    Ok(Compare {
-        op,
-        key: Bytes::copy_from_slice(&c.key),
-        range_end: Bytes::copy_from_slice(&c.range_end),
-        target,
-    })
+    Ok(Compare { op, key: c.key, range_end: c.range_end, target })
 }
 
-pub(crate) fn to_txn_op(op: &RequestOp) -> Result<TxnOp, Status> {
-    match &op.request {
+pub(crate) fn to_txn_op(op: RequestOp) -> Result<TxnOp, Status> {
+    match op.request {
         Some(request_op::Request::RequestRange(r)) => Ok(TxnOp::Range(to_range_req(r)?)),
         Some(request_op::Request::RequestPut(p)) => Ok(TxnOp::Put(to_put_req(p)?)),
         Some(request_op::Request::RequestDeleteRange(d)) => {
@@ -187,21 +178,21 @@ pub(crate) fn to_txn_op(op: &RequestOp) -> Result<TxnOp, Status> {
     }
 }
 
-pub(crate) fn to_txn_req(t: &TxnRequest) -> Result<TxnReq, Status> {
+pub(crate) fn to_txn_req(t: TxnRequest) -> Result<TxnReq, Status> {
     Ok(TxnReq {
-        compare: t.compare.iter().map(to_compare).collect::<Result<Vec<_>, _>>()?,
-        success: t.success.iter().map(to_txn_op).collect::<Result<Vec<_>, _>>()?,
-        failure: t.failure.iter().map(to_txn_op).collect::<Result<Vec<_>, _>>()?,
+        compare: t.compare.into_iter().map(to_compare).collect::<Result<Vec<_>, _>>()?,
+        success: t.success.into_iter().map(to_txn_op).collect::<Result<Vec<_>, _>>()?,
+        failure: t.failure.into_iter().map(to_txn_op).collect::<Result<Vec<_>, _>>()?,
     })
 }
 
 pub(crate) fn from_kv(kv: KeyValue) -> mvccpb::KeyValue {
     mvccpb::KeyValue {
-        key: kv.key.to_vec(),
+        key: kv.key,
         create_revision: kv.create_revision,
         mod_revision: kv.mod_revision,
         version: kv.version,
-        value: kv.value.to_vec(),
+        value: kv.value,
         lease: kv.lease,
     }
 }

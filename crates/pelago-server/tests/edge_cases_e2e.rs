@@ -1,51 +1,26 @@
 //! Edge-case gRPC integration tests: compacted Watch cancel, LeaseRevoke propagation,
 //! `ignore_value`/`ignore_lease`, `LeaseLeases`, `Defragment`, and empty-key validation.
 
-use std::collections::HashMap;
-use std::net::TcpListener as StdTcpListener;
+mod common;
+
 use std::time::Duration;
 
-use pelago_client::PelagoClient;
+use bytes::Bytes;
+use common::{TestCluster, pick_free_port, watch_req};
 use pelago_node::{ClusterNode, NodeConfig};
 use pelago_proto::etcdserverpb::{
-    HashKvRequest, LeaseGrantRequest, PutRequest, WatchCreateRequest, WatchRequest, watch_request,
+    HashKvRequest, LeaseGrantRequest, PutRequest, RangeRequest, WatchRequest, watch_request,
 };
 use pelago_proto::mvccpb::event::EventType;
-use pelago_server::PelagoServer;
-use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 
-async fn start_single_node()
--> (ClusterNode, oneshot::Sender<()>, tokio::task::JoinHandle<()>, tempfile::TempDir, PelagoClient)
-{
-    let dir = tempfile::tempdir().unwrap();
-    let peer_addr = StdTcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let mut peers = HashMap::new();
-    peers.insert(0, peer_addr);
-    let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client_addr = grpc_listener.local_addr().unwrap();
-
-    let cfg = NodeConfig::new([0x77; 16], 0, peer_addr, peers, dir.path().to_path_buf());
-    let node = ClusterNode::start(cfg, tokio::runtime::Handle::current()).unwrap();
-    let server = PelagoServer::new(node.handle());
-    let (tx, rx) = oneshot::channel();
-    let task = tokio::spawn(async move {
-        let _ = server
-            .serve_incoming(grpc_listener, async move {
-                let _ = rx.await;
-            })
-            .await;
-    });
-    let client = PelagoClient::connect(format!("http://{client_addr}")).await.unwrap();
-    (node, tx, task, dir, client)
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compacted_watch_cancel_lease_revoke_and_put_flags() {
-    let (node, sd_tx, grpc_task, _dir, mut client) = start_single_node().await;
+    let cluster = TestCluster::start([0x77; 16], 1, 500).await;
+    let mut client = cluster.client(0).await;
 
     // Empty key is rejected with InvalidArgument.
     let empty_err = client.put(Vec::new(), b"x", 0).await.unwrap_err();
@@ -59,20 +34,7 @@ async fn compacted_watch_cancel_lease_revoke_and_put_flags() {
 
     // Watch starting at r1 (< compacted_rev r2) receives Created then Canceled with compact_revision.
     let (wtx, wrx) = mpsc::channel(4);
-    wtx.send(WatchRequest {
-        request_union: Some(watch_request::RequestUnion::CreateRequest(WatchCreateRequest {
-            key: b"/k".to_vec(),
-            range_end: Vec::new(),
-            start_revision: r1,
-            progress_notify: false,
-            filters: Vec::new(),
-            prev_kv: false,
-            watch_id: 0,
-            fragment: false,
-        })),
-    })
-    .await
-    .unwrap();
+    wtx.send(watch_req(b"/k".as_slice(), &b""[..], r1, false, false, 0)).await.unwrap();
     let mut stream = client.watch_mut().watch(ReceiverStream::new(wrx)).await.unwrap().into_inner();
     let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
         .await
@@ -93,7 +55,7 @@ async fn compacted_watch_cancel_lease_revoke_and_put_flags() {
     let missing_err = client
         .kv_mut()
         .put(PutRequest {
-            key: b"/does-not-exist".to_vec(),
+            key: Bytes::from_static(b"/does-not-exist"),
             ignore_value: true,
             ..Default::default()
         })
@@ -107,7 +69,7 @@ async fn compacted_watch_cancel_lease_revoke_and_put_flags() {
     client
         .kv_mut()
         .put(PutRequest {
-            key: b"/k".to_vec(),
+            key: Bytes::from_static(b"/k"),
             lease: lease_id,
             ignore_value: true,
             ..Default::default()
@@ -115,25 +77,12 @@ async fn compacted_watch_cancel_lease_revoke_and_put_flags() {
         .await
         .unwrap();
     let got = client.get(b"/k").await.unwrap();
-    assert_eq!(got.kvs[0].value, b"v2");
+    assert_eq!(got.kvs[0].value.as_ref(), b"v2");
     assert_eq!(got.kvs[0].lease, lease_id);
 
     // Watch /k, revoke lease -> DELETE event delivered and key disappears.
     let (wtx2, wrx2) = mpsc::channel(4);
-    wtx2.send(WatchRequest {
-        request_union: Some(watch_request::RequestUnion::CreateRequest(WatchCreateRequest {
-            key: b"/k".to_vec(),
-            range_end: Vec::new(),
-            start_revision: 0,
-            progress_notify: false,
-            filters: Vec::new(),
-            prev_kv: true,
-            watch_id: 0,
-            fragment: false,
-        })),
-    })
-    .await
-    .unwrap();
+    wtx2.send(watch_req(b"/k".as_slice(), &b""[..], 0, true, false, 0)).await.unwrap();
     let mut stream2 =
         client.watch_mut().watch(ReceiverStream::new(wrx2)).await.unwrap().into_inner();
     let _created = stream2.next().await.unwrap().unwrap();
@@ -145,18 +94,17 @@ async fn compacted_watch_cancel_lease_revoke_and_put_flags() {
         .unwrap()
         .unwrap();
     assert_eq!(ev_msg.events[0].r#type, EventType::Delete as i32);
-    assert_eq!(ev_msg.events[0].prev_kv.as_ref().unwrap().value, b"v2");
+    assert_eq!(ev_msg.events[0].prev_kv.as_ref().unwrap().value.as_ref(), b"v2");
     assert!(client.get(b"/k").await.unwrap().kvs.is_empty());
     assert!(client.lease_list().await.unwrap().leases.is_empty());
 
-    let _ = sd_tx.send(());
-    let _ = grpc_task.await;
-    node.shutdown().await;
+    cluster.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watch_large_historical_catchup_cross_stream_isolation_and_empty_key() {
-    let (node, sd_tx, grpc_task, _dir, mut client) = start_single_node().await;
+    let cluster = TestCluster::start([0x77; 16], 1, 500).await;
+    let mut client = cluster.client(0).await;
 
     // Create 300 historical revisions (> 256 Watch channel buffer).
     let first = client.put(b"/bulk/000", b"v0", 0).await.unwrap().header.unwrap().revision;
@@ -167,9 +115,9 @@ async fn watch_large_historical_catchup_cross_stream_isolation_and_empty_key() {
     // Inverted range against a NON-EMPTY store must return empty Ok, never panic the server.
     let inv = client
         .kv_mut()
-        .range(pelago_proto::etcdserverpb::RangeRequest {
-            key: b"z".to_vec(),
-            range_end: b"a".to_vec(),
+        .range(RangeRequest {
+            key: Bytes::from_static(b"z"),
+            range_end: Bytes::from_static(b"a"),
             ..Default::default()
         })
         .await
@@ -179,18 +127,14 @@ async fn watch_large_historical_catchup_cross_stream_isolation_and_empty_key() {
 
     // Open Watch from `first`: MUST deliver all 300 historical events AND stay live for event 301!
     let (wtx, wrx) = mpsc::channel(8);
-    wtx.send(WatchRequest {
-        request_union: Some(watch_request::RequestUnion::CreateRequest(WatchCreateRequest {
-            key: b"/bulk/".to_vec(),
-            range_end: pelago_client::prefix_end(b"/bulk/"),
-            start_revision: first,
-            progress_notify: false,
-            filters: Vec::new(),
-            prev_kv: false,
-            watch_id: 0,
-            fragment: false,
-        })),
-    })
+    wtx.send(watch_req(
+        b"/bulk/".as_slice(),
+        pelago_client::prefix_end(b"/bulk/"),
+        first,
+        false,
+        false,
+        0,
+    ))
     .await
     .unwrap();
     let mut stream_a =
@@ -231,21 +175,7 @@ async fn watch_large_historical_catchup_cross_stream_isolation_and_empty_key() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Empty key WatchCreateRequest on Stream B must be rejected cleanly with canceled=true.
-    wtx_b
-        .send(WatchRequest {
-            request_union: Some(watch_request::RequestUnion::CreateRequest(WatchCreateRequest {
-                key: Vec::new(),
-                range_end: Vec::new(),
-                start_revision: 0,
-                progress_notify: false,
-                filters: Vec::new(),
-                prev_kv: false,
-                watch_id: 0,
-                fragment: false,
-            })),
-        })
-        .await
-        .unwrap();
+    wtx_b.send(watch_req(&b""[..], &b""[..], 0, false, false, 0)).await.unwrap();
     let rej = tokio::time::timeout(Duration::from_secs(2), stream_b.next())
         .await
         .expect("empty key watch rejection timed out")
@@ -262,18 +192,17 @@ async fn watch_large_historical_catchup_cross_stream_isolation_and_empty_key() {
         .unwrap()
         .unwrap();
     assert!(!live.canceled);
-    assert_eq!(live.events[0].kv.as_ref().unwrap().key, b"/bulk/300");
+    assert_eq!(live.events[0].kv.as_ref().unwrap().key.as_ref(), b"/bulk/300");
 
     drop(wtx);
     drop(wtx_b);
-    let _ = sd_tx.send(());
-    let _ = grpc_task.await;
-    node.shutdown().await;
+    cluster.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lease_ttl_bounds_hash_kv_monotonic_replay_and_wal_corruption_refusal() {
-    let (node, sd_tx, grpc_task, dir, mut client) = start_single_node().await;
+    let mut cluster = TestCluster::start([0x77; 16], 1, 500).await;
+    let mut client = cluster.client(0).await;
 
     // 1. Oversized Lease TTL (i64::MAX / > 9_000_000_000) must return OutOfRange, never panic!
     for bad_ttl in [9_000_000_001i64, i64::MAX] {
@@ -296,18 +225,14 @@ async fn lease_ttl_bounds_hash_kv_monotonic_replay_and_wal_corruption_refusal() 
     assert!(rev1 < rev2 && rev2 < rev3);
 
     let (wtx, wrx) = mpsc::channel(8);
-    wtx.send(WatchRequest {
-        request_union: Some(watch_request::RequestUnion::CreateRequest(WatchCreateRequest {
-            key: b"/mono/".to_vec(),
-            range_end: pelago_client::prefix_end(b"/mono/"),
-            start_revision: rev1,
-            progress_notify: false,
-            filters: Vec::new(),
-            prev_kv: true,
-            watch_id: 0,
-            fragment: false,
-        })),
-    })
+    wtx.send(watch_req(
+        b"/mono/".as_slice(),
+        pelago_client::prefix_end(b"/mono/"),
+        rev1,
+        true,
+        false,
+        0,
+    ))
     .await
     .unwrap();
     let mut stream = client.watch_mut().watch(ReceiverStream::new(wrx)).await.unwrap().into_inner();
@@ -356,21 +281,19 @@ async fn lease_ttl_bounds_hash_kv_monotonic_replay_and_wal_corruption_refusal() 
     assert_eq!(h_future.code(), Code::OutOfRange);
 
     // 4. Mid-log WAL CRC corruption must cause restart to fail rather than silently truncate.
-    let _ = sd_tx.send(());
-    let _ = grpc_task.await;
-    node.shutdown().await;
+    cluster.stop_member(0).await;
 
-    let wal_path = dir.path().join("records.log");
+    let wal_path = cluster.dirs[&0].path().join("records.log");
     let mut bytes = std::fs::read(&wal_path).expect("read WAL");
     assert!(bytes.len() > 16, "WAL must have persisted records");
     // Flip a bit in the first record's payload/header CRC (mid-log, not a zeroed torn tail).
     bytes[5] ^= 0xff;
     std::fs::write(&wal_path, &bytes).expect("write corrupted WAL");
 
-    let peer_addr = StdTcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let mut peers = HashMap::new();
-    peers.insert(0, peer_addr);
-    let cfg = NodeConfig::new([0x77; 16], 0, peer_addr, peers, dir.path().to_path_buf());
+    let peer_addr = pick_free_port();
+    let peers = std::collections::HashMap::from([(0u32, peer_addr)]);
+    let cfg =
+        NodeConfig::new([0x77; 16], 0, peer_addr, peers, cluster.dirs[&0].path().to_path_buf());
     let restart = ClusterNode::start(cfg, tokio::runtime::Handle::current());
     assert!(restart.is_err(), "corrupted WAL must refuse startup rather than silently truncating");
 }

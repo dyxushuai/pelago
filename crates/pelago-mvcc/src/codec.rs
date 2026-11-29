@@ -257,16 +257,16 @@ fn put_txn(buf: &mut BytesMut, t: &TxnReq) {
     }
 }
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     buf: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
+    pub(crate) fn new(buf: &'a [u8]) -> Self {
         Self { buf }
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }
 
@@ -279,7 +279,7 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
 
-    fn u8(&mut self) -> Result<u8, Error> {
+    pub(crate) fn u8(&mut self) -> Result<u8, Error> {
         Ok(self.take(1)?[0])
     }
 
@@ -291,27 +291,27 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn u32(&mut self) -> Result<u32, Error> {
+    pub(crate) fn u32(&mut self) -> Result<u32, Error> {
         let b: [u8; 4] = self.take(4)?.try_into().expect("slice len 4");
         Ok(u32::from_le_bytes(b))
     }
 
-    fn u64(&mut self) -> Result<u64, Error> {
+    pub(crate) fn u64(&mut self) -> Result<u64, Error> {
         let b: [u8; 8] = self.take(8)?.try_into().expect("slice len 8");
         Ok(u64::from_le_bytes(b))
     }
 
-    fn i64(&mut self) -> Result<i64, Error> {
+    pub(crate) fn i64(&mut self) -> Result<i64, Error> {
         let b: [u8; 8] = self.take(8)?.try_into().expect("slice len 8");
         Ok(i64::from_le_bytes(b))
     }
 
-    fn bytes(&mut self) -> Result<Bytes, Error> {
+    pub(crate) fn bytes(&mut self) -> Result<Bytes, Error> {
         let len = self.u32()? as usize;
         Ok(Bytes::copy_from_slice(self.take(len)?))
     }
 
-    fn str(&mut self) -> Result<String, Error> {
+    pub(crate) fn str(&mut self) -> Result<String, Error> {
         let len = self.u32()? as usize;
         let slice = self.take(len)?;
         std::str::from_utf8(slice)
@@ -319,7 +319,7 @@ impl<'a> Reader<'a> {
             .map_err(|_| Error::InvalidCommand("invalid utf-8 in command"))
     }
 
-    fn str_vec(&mut self) -> Result<Vec<String>, Error> {
+    pub(crate) fn str_vec(&mut self) -> Result<Vec<String>, Error> {
         let count = self.u32()? as usize;
         let mut out = Vec::with_capacity(count.min(64));
         for _ in 0..count {

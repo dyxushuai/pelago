@@ -1,157 +1,31 @@
 //! Phase 2 wire-compatibility, `StorageFailed` fencing, and network-partition chaos tests.
 
-use std::collections::HashMap;
-use std::net::{SocketAddr, TcpListener as StdTcpListener};
-use std::path::PathBuf;
+mod common;
+
 use std::time::Duration;
 
-use pelago_client::PelagoClient;
-use pelago_node::{ClusterNode, FaultController, NodeConfig, wire_member_id};
+use bytes::Bytes;
+use common::{ClusterOpts, TestCluster, watch_req};
+use pelago_node::wire_member_id;
 use pelago_proto::etcdserverpb::{
     AlarmRequest, AlarmType, CompactionRequest, DefragmentRequest, MemberListRequest, PutRequest,
-    RangeRequest, WatchCancelRequest, WatchCreateRequest, WatchRequest, alarm_request,
-    watch_request,
+    RangeRequest, WatchCancelRequest, WatchRequest, alarm_request, watch_request,
 };
 use pelago_proto::mvccpb::event::EventType;
-use pelago_server::PelagoServer;
-use tempfile::TempDir;
-use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 
-struct RunningMember {
-    node: ClusterNode,
-    client_addr: SocketAddr,
-    grpc_shutdown: Option<oneshot::Sender<()>>,
-    grpc_task: Option<JoinHandle<()>>,
-}
-
-impl RunningMember {
-    async fn stop(mut self) {
-        if let Some(tx) = self.grpc_shutdown.take() {
-            let _ = tx.send(());
-        }
-        if let Some(t) = self.grpc_task.take() {
-            let _ = t.await;
-        }
-        self.node.shutdown().await;
-    }
-
-    fn fault(&self) -> FaultController {
-        self.node.fault_controller()
-    }
-
-    async fn client(&self) -> PelagoClient {
-        PelagoClient::connect(format!("http://{}", self.client_addr))
-            .await
-            .expect("connect to test pelago server")
-    }
-}
-
-struct ChaosCluster {
-    cluster_id: [u8; 16],
-    peer_addrs: HashMap<u32, SocketAddr>,
-    client_addrs: HashMap<u32, SocketAddr>,
-    dirs: HashMap<u32, TempDir>,
-    members: Vec<Option<RunningMember>>,
-    snapshot_every: u64,
-}
-
-fn pick_free_port() -> SocketAddr {
-    let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr")
-}
-
-impl ChaosCluster {
-    async fn start(size: u32, snapshot_every: u64) -> Self {
-        let cluster_id = [0x99; 16];
-        let mut peer_addrs = HashMap::new();
-        let mut client_addrs = HashMap::new();
-        let mut dirs = HashMap::new();
-        for id in 0..size {
-            peer_addrs.insert(id, pick_free_port());
-            client_addrs.insert(id, pick_free_port());
-            dirs.insert(id, tempfile::tempdir().expect("tempdir"));
-        }
-
-        let mut cluster = Self {
-            cluster_id,
-            peer_addrs,
-            client_addrs,
-            dirs,
-            members: (0..size).map(|_| None).collect(),
-            snapshot_every,
-        };
-        for id in 0..size {
-            cluster.start_member(id).await;
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        cluster
-    }
-
-    async fn start_member(&mut self, id: u32) {
-        let peer_addr = self.peer_addrs[&id];
-        let client_addr = self.client_addrs[&id];
-        let data_dir: PathBuf = self.dirs[&id].path().to_path_buf();
-        let grpc_listener = TcpListener::bind(client_addr).await.expect("bind grpc port");
-
-        let mut cfg =
-            NodeConfig::new(self.cluster_id, id, peer_addr, self.peer_addrs.clone(), data_dir);
-        cfg.snapshot_every = self.snapshot_every;
-        cfg.progress_notify_interval = Duration::from_secs(5);
-        for (&mid, &addr) in &self.client_addrs {
-            cfg.client_urls.insert(mid, format!("http://{addr}"));
-        }
-
-        let node =
-            ClusterNode::start(cfg, tokio::runtime::Handle::current()).expect("start cluster node");
-        let server = PelagoServer::new(node.handle());
-        let (tx, rx) = oneshot::channel();
-        let grpc_task = tokio::spawn(async move {
-            let _ = server
-                .serve_incoming(grpc_listener, async move {
-                    let _ = rx.await;
-                })
-                .await;
-        });
-
-        self.members[id as usize] = Some(RunningMember {
-            node,
-            client_addr,
-            grpc_shutdown: Some(tx),
-            grpc_task: Some(grpc_task),
-        });
-    }
-
-    async fn stop_member(&mut self, id: u32) {
-        if let Some(m) = self.members[id as usize].take() {
-            m.stop().await;
-        }
-    }
-
-    fn fault(&self, id: u32) -> FaultController {
-        self.members[id as usize].as_ref().expect("member running").fault()
-    }
-
-    async fn client(&self, id: u32) -> PelagoClient {
-        self.members[id as usize].as_ref().expect("member running").client().await
-    }
-
-    async fn shutdown(mut self) {
-        for slot in &mut self.members {
-            if let Some(m) = slot.take() {
-                m.stop().await;
-            }
-        }
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nonzero_member_id_leader_and_per_stream_watch_namespaces() {
-    let cluster = ChaosCluster::start(3, 500).await;
+    let cluster = TestCluster::start_with(
+        [0x99; 16],
+        3,
+        ClusterOpts { fixed_client_ports: true, ..Default::default() },
+        |_, cfg| cfg.progress_notify_interval = Duration::from_secs(5),
+    )
+    .await;
     let mut c0 = cluster.client(0).await;
     let mut c1 = cluster.client(1).await;
     let mut c2 = cluster.client(2).await;
@@ -187,18 +61,8 @@ async fn nonzero_member_id_leader_and_per_stream_watch_namespaces() {
     let mut stream_a = c0.watch_mut().watch(ReceiverStream::new(rx_a)).await.unwrap().into_inner();
     let mut stream_b = c0.watch_mut().watch(ReceiverStream::new(rx_b)).await.unwrap().into_inner();
 
-    let create_req = |key: &[u8], watch_id: i64| WatchRequest {
-        request_union: Some(watch_request::RequestUnion::CreateRequest(WatchCreateRequest {
-            key: key.to_vec(),
-            range_end: Vec::new(),
-            start_revision: 0,
-            progress_notify: false,
-            filters: Vec::new(),
-            prev_kv: false,
-            watch_id,
-            fragment: false,
-        })),
-    };
+    let create_req =
+        |key: &'static [u8], watch_id: i64| watch_req(key, &b""[..], 0, false, false, watch_id);
 
     tx_a.send(create_req(b"/ns/a", 77)).await.unwrap();
     tx_b.send(create_req(b"/ns/b", 77)).await.unwrap();
@@ -264,14 +128,14 @@ async fn nonzero_member_id_leader_and_per_stream_watch_namespaces() {
         .unwrap();
     assert_eq!(a_ev.watch_id, 77);
     assert_eq!(a_ev.events[0].r#type, EventType::Put as i32);
-    assert_eq!(a_ev.events[0].kv.as_ref().unwrap().value, b"still-watched");
+    assert_eq!(a_ev.events[0].kv.as_ref().unwrap().value.as_ref(), b"still-watched");
 
     // 3. etcd v3 Put ignore_value/ignore_lease validation & Compact(0) validation.
     let err_val = c0
         .kv_mut()
         .put(PutRequest {
-            key: b"/ns/a".to_vec(),
-            value: b"nonempty".to_vec(),
+            key: Bytes::from_static(b"/ns/a"),
+            value: Bytes::from_static(b"nonempty"),
             ignore_value: true,
             ..Default::default()
         })
@@ -283,7 +147,7 @@ async fn nonzero_member_id_leader_and_per_stream_watch_namespaces() {
     let err_lease = c0
         .kv_mut()
         .put(PutRequest {
-            key: b"/ns/a".to_vec(),
+            key: Bytes::from_static(b"/ns/a"),
             lease: 123,
             ignore_lease: true,
             ..Default::default()
@@ -304,28 +168,30 @@ async fn nonzero_member_id_leader_and_per_stream_watch_namespaces() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn storage_failed_fencing_cancels_watches_reports_alarm_and_surviving_quorum_continues() {
-    let mut cluster = ChaosCluster::start(3, 500).await;
+    let mut cluster = TestCluster::start_with(
+        [0x99; 16],
+        3,
+        ClusterOpts { fixed_client_ports: true, ..Default::default() },
+        |_, cfg| cfg.progress_notify_interval = Duration::from_secs(5),
+    )
+    .await;
     let mut c0 = cluster.client(0).await;
     let mut c1 = cluster.client(1).await;
     let mut c2 = cluster.client(2).await;
 
     c0.put(b"/fence/init", b"v0", 0).await.unwrap();
-    assert_eq!(c2.get(b"/fence/init").await.unwrap().kvs[0].value, b"v0");
+    assert_eq!(c2.get(b"/fence/init").await.unwrap().kvs[0].value.as_ref(), b"v0");
 
     // Open an active Watch on node 2 before injecting WAL failure.
     let (wtx, wrx) = mpsc::channel(8);
-    wtx.send(WatchRequest {
-        request_union: Some(watch_request::RequestUnion::CreateRequest(WatchCreateRequest {
-            key: b"/fence/".to_vec(),
-            range_end: pelago_client::prefix_end(b"/fence/"),
-            start_revision: 0,
-            progress_notify: false,
-            filters: Vec::new(),
-            prev_kv: false,
-            watch_id: 0,
-            fragment: false,
-        })),
-    })
+    wtx.send(watch_req(
+        b"/fence/".as_slice(),
+        pelago_client::prefix_end(b"/fence/"),
+        0,
+        false,
+        false,
+        0,
+    ))
     .await
     .unwrap();
     let mut wstream = c2.watch_mut().watch(ReceiverStream::new(wrx)).await.unwrap().into_inner();
@@ -397,7 +263,7 @@ async fn storage_failed_fencing_cancels_watches_reports_alarm_and_surviving_quor
     let ser_err = c2
         .kv_mut()
         .range(RangeRequest {
-            key: b"/fence/init".to_vec(),
+            key: Bytes::from_static(b"/fence/init"),
             serializable: true,
             ..Default::default()
         })
@@ -425,7 +291,7 @@ async fn storage_failed_fencing_cancels_watches_reports_alarm_and_surviving_quor
 
     // Restart node 2 with healthy storage -> fencing clears and node 2 catches up completely.
     cluster.stop_member(2).await;
-    cluster.start_member(2).await;
+    cluster.start_member(2, |cfg| cfg.progress_notify_interval = Duration::from_secs(5)).await;
     let mut c2_re = cluster.client(2).await;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

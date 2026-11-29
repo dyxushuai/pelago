@@ -2,6 +2,7 @@
 //! optional TLS/mTLS, and dedicated reliable latest-wins peer snapshot delivery.
 
 use std::collections::HashMap;
+use std::io::IoSlice;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,7 +10,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use quepaxa::{Outbound, OutboundClass};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_rustls::client::TlsStream as ClientTlsStream;
@@ -245,13 +246,6 @@ impl OutboundConn {
         }
     }
 
-    async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
-        match self {
-            Self::Plain(s) => s.write_all(buf).await,
-            Self::Tls(s) => s.write_all(buf).await,
-        }
-    }
-
     async fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::Plain(s) => s.flush().await,
@@ -264,14 +258,66 @@ impl OutboundConn {
         timeout: Duration,
     ) -> std::io::Result<()> {
         tokio::time::timeout(timeout, async {
-            for f in frames {
-                self.write_all(f).await?;
+            match self {
+                Self::Plain(stream) => write_all_vectored(stream, frames).await?,
+                Self::Tls(stream) => {
+                    if frames.len() == 1 {
+                        stream.write_all(&frames[0]).await?;
+                    } else {
+                        let total: usize = frames.iter().map(Bytes::len).sum();
+                        let mut buf = Vec::with_capacity(total);
+                        for f in frames {
+                            buf.extend_from_slice(f);
+                        }
+                        stream.write_all(&buf).await?;
+                    }
+                }
             }
             self.flush().await
         })
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "peer write timeout"))?
     }
+}
+
+async fn write_all_vectored(stream: &mut TcpStream, frames: &[Bytes]) -> std::io::Result<()> {
+    const MAX_IOV: usize = 64;
+    let mut idx = 0;
+    let mut offset = 0;
+    while idx < frames.len() {
+        let end = (idx + MAX_IOV).min(frames.len());
+        let mut slices: [IoSlice<'_>; MAX_IOV] = [IoSlice::new(&[]); MAX_IOV];
+        let mut count = 0;
+        for f in &frames[idx..end] {
+            let slice = if count == 0 { &f[offset..] } else { &f[..] };
+            if !slice.is_empty() {
+                slices[count] = IoSlice::new(slice);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            idx += 1;
+            offset = 0;
+            continue;
+        }
+        let n = stream.write_vectored(&slices[..count]).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "short vectored write"));
+        }
+        let mut remaining = n;
+        while remaining > 0 && idx < frames.len() {
+            let avail = frames[idx].len() - offset;
+            if remaining < avail {
+                offset += remaining;
+                remaining = 0;
+            } else {
+                remaining -= avail;
+                idx += 1;
+                offset = 0;
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
@@ -408,11 +454,12 @@ async fn snapshot_writer_loop(
 }
 
 async fn reader_loop<S: AsyncRead + Unpin>(
-    mut stream: S,
+    stream: S,
     tx: mpsc::Sender<PeerFrame>,
     mut shutdown: watch::Receiver<bool>,
     fault: FaultState,
 ) {
+    let mut stream = BufReader::with_capacity(64 * 1024, stream);
     let mut len_buf = [0u8; 4];
     loop {
         let read_res = tokio::select! {

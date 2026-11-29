@@ -6,11 +6,12 @@ use std::sync::Arc;
 use bytes::{BufMut, Bytes, BytesMut};
 use thiserror::Error;
 
+use crate::codec::Reader;
 use crate::command::MemberMeta;
 use crate::key_index::{KeyHistory, VersionEntry};
 use crate::lease::{LeaseRecord, LeaseTable};
 use crate::store::Store;
-use crate::types::{KeyValue, Revision};
+use crate::types::{Error, KeyValue, Revision};
 
 /// Snapshot format magic prefix and version byte (`PLGSNAP` + version `5`).
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"PLGSNAP\x05";
@@ -62,6 +63,15 @@ pub enum SnapshotError {
     Corrupt(&'static str),
 }
 
+impl From<Error> for SnapshotError {
+    fn from(e: Error) -> Self {
+        match e {
+            Error::InvalidCommand(msg) => Self::Corrupt(msg),
+            _ => Self::Corrupt("malformed snapshot field"),
+        }
+    }
+}
+
 /// Encodes the full MVCC store (history, compaction point, leases, and membership) with a CRC32 trailer.
 #[must_use]
 pub fn encode_snapshot(store: &Store) -> Bytes {
@@ -73,6 +83,14 @@ pub fn encode_snapshot(store: &Store) -> Bytes {
 pub fn encode_snapshot_view(snap: &StoreSnapshot) -> Bytes {
     let mut buf = BytesMut::with_capacity(256);
     buf.put_slice(SNAPSHOT_MAGIC);
+    encode_snapshot_body_into(snap, &mut buf);
+    let crc = crc32fast::hash(&buf);
+    buf.put_u32_le(crc);
+    buf.freeze()
+}
+
+/// Appends the unframed [`StoreSnapshot`] body into `buf` for outer-framed callers such as node snapshots.
+pub fn encode_snapshot_body_into(snap: &StoreSnapshot, buf: &mut BytesMut) {
     buf.put_i64_le(snap.revision);
     buf.put_i64_le(snap.compacted_rev);
 
@@ -87,14 +105,14 @@ pub fn encode_snapshot_view(snap: &StoreSnapshot) -> Bytes {
         buf.put_u64_le(rec.epoch);
         buf.put_u32_le(u32::try_from(rec.keys.len()).expect("too many lease keys"));
         for k in &rec.keys {
-            put_bytes(&mut buf, k);
+            put_bytes(buf, k);
         }
     }
 
     // Keys + MVCC histories
     buf.put_u32_le(u32::try_from(snap.keys.len()).expect("too many keys"));
     for (key, hist) in &snap.keys {
-        put_bytes(&mut buf, key);
+        put_bytes(buf, key);
         let entries = hist.entries();
         buf.put_u32_le(u32::try_from(entries.len()).expect("too many history entries"));
         for (rev, entry) in entries {
@@ -107,7 +125,7 @@ pub fn encode_snapshot_view(snap: &StoreSnapshot) -> Bytes {
                     buf.put_i64_le(kv.mod_revision);
                     buf.put_i64_le(kv.version);
                     buf.put_i64_le(kv.lease);
-                    put_bytes(&mut buf, &kv.value);
+                    put_bytes(buf, &kv.value);
                 }
                 VersionEntry::Delete { mod_revision } => {
                     buf.put_u8(2);
@@ -131,9 +149,9 @@ pub fn encode_snapshot_view(snap: &StoreSnapshot) -> Bytes {
     );
     for (&id, meta) in &snap.member_meta {
         buf.put_u32_le(id);
-        put_str(&mut buf, &meta.name);
-        put_str_vec(&mut buf, &meta.peer_urls);
-        put_str_vec(&mut buf, &meta.client_urls);
+        put_str(buf, &meta.name);
+        put_str_vec(buf, &meta.peer_urls);
+        put_str_vec(buf, &meta.client_urls);
         buf.put_u8(u8::from(meta.is_learner));
     }
     buf.put_u32_le(
@@ -146,10 +164,6 @@ pub fn encode_snapshot_view(snap: &StoreSnapshot) -> Bytes {
             buf.put_u32_le(id);
         }
     }
-
-    let crc = crc32fast::hash(&buf);
-    buf.put_u32_le(crc);
-    buf.freeze()
 }
 
 /// Decodes and verifies a snapshot produced by [`encode_snapshot`].
@@ -170,7 +184,16 @@ pub fn decode_snapshot(input: &[u8]) -> Result<Store, SnapshotError> {
         return Err(SnapshotError::BadChecksum);
     }
 
-    let mut r = SnapReader::new(&body[SNAPSHOT_MAGIC.len()..]);
+    decode_snapshot_body(&body[SNAPSHOT_MAGIC.len()..])
+}
+
+/// Decodes an unframed [`StoreSnapshot`] body encoded by [`encode_snapshot_body_into`].
+///
+/// # Errors
+///
+/// Returns [`SnapshotError::Corrupt`] if the payload is truncated or violates invariants.
+pub fn decode_snapshot_body(body: &[u8]) -> Result<Store, SnapshotError> {
+    let mut r = Reader::new(body);
     let revision = r.i64()?;
     let compacted_rev = r.i64()?;
     if revision < 1 || compacted_rev < 0 || compacted_rev > revision {
@@ -201,7 +224,7 @@ pub fn decode_snapshot(input: &[u8]) -> Result<Store, SnapshotError> {
 
     let key_count = r.u32()? as usize;
     let mut keys = BTreeMap::new();
-    let mut rev_entries: BTreeMap<Revision, Bytes> = BTreeMap::new();
+    let mut rev_entries: Vec<(Revision, Bytes)> = Vec::with_capacity(key_count.min(4096));
     let mut approx_bytes = 0usize;
     for _ in 0..key_count {
         let key = r.bytes()?;
@@ -237,7 +260,7 @@ pub fn decode_snapshot(input: &[u8]) -> Result<Store, SnapshotError> {
                 _ => return Err(SnapshotError::Corrupt("unknown entry tag")),
             };
             if main >= compacted_rev {
-                rev_entries.insert(rev, key.clone());
+                rev_entries.push((rev, key.clone()));
             }
             entries.push((rev, entry));
         }
@@ -285,6 +308,7 @@ pub fn decode_snapshot(input: &[u8]) -> Result<Store, SnapshotError> {
     }
 
     // Reconstruct rev_index in exact (main, sub) order.
+    rev_entries.sort_unstable_by_key(|(rev, _)| *rev);
     let mut rev_index: BTreeMap<i64, Vec<Bytes>> = BTreeMap::new();
     for (rev, key) in rev_entries {
         rev_index.entry(rev.main).or_default().push(key);
@@ -317,69 +341,5 @@ fn put_str_vec(buf: &mut BytesMut, items: &[String]) {
     buf.put_u32_le(u32::try_from(items.len()).expect("snapshot list exceeds u32::MAX"));
     for item in items {
         put_str(buf, item);
-    }
-}
-
-struct SnapReader<'a> {
-    buf: &'a [u8],
-}
-
-impl<'a> SnapReader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
-
-    fn take(&mut self, n: usize) -> Result<&'a [u8], SnapshotError> {
-        if self.buf.len() < n {
-            return Err(SnapshotError::Corrupt("unexpected EOF"));
-        }
-        let (h, t) = self.buf.split_at(n);
-        self.buf = t;
-        Ok(h)
-    }
-
-    fn u8(&mut self) -> Result<u8, SnapshotError> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u32(&mut self) -> Result<u32, SnapshotError> {
-        let b: [u8; 4] = self.take(4)?.try_into().expect("4 bytes");
-        Ok(u32::from_le_bytes(b))
-    }
-
-    fn u64(&mut self) -> Result<u64, SnapshotError> {
-        let b: [u8; 8] = self.take(8)?.try_into().expect("8 bytes");
-        Ok(u64::from_le_bytes(b))
-    }
-
-    fn i64(&mut self) -> Result<i64, SnapshotError> {
-        let b: [u8; 8] = self.take(8)?.try_into().expect("8 bytes");
-        Ok(i64::from_le_bytes(b))
-    }
-
-    fn bytes(&mut self) -> Result<Bytes, SnapshotError> {
-        let len = self.u32()? as usize;
-        Ok(Bytes::copy_from_slice(self.take(len)?))
-    }
-
-    fn str(&mut self) -> Result<String, SnapshotError> {
-        let len = self.u32()? as usize;
-        let slice = self.take(len)?;
-        std::str::from_utf8(slice)
-            .map(ToOwned::to_owned)
-            .map_err(|_| SnapshotError::Corrupt("invalid utf-8 in snapshot"))
-    }
-
-    fn str_vec(&mut self) -> Result<Vec<String>, SnapshotError> {
-        let count = self.u32()? as usize;
-        let mut out = Vec::with_capacity(count.min(64));
-        for _ in 0..count {
-            out.push(self.str()?);
-        }
-        Ok(out)
     }
 }

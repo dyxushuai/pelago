@@ -1,5 +1,6 @@
 //! `etcdserverpb.Cluster` and `etcdserverpb.Maintenance` gRPC services.
 
+use bytes::Bytes;
 use pelago_mvcc::{Command, Reply};
 use pelago_node::{MemberInfo, NodeHandle};
 use pelago_proto::etcdserverpb::cluster_server::Cluster;
@@ -278,7 +279,7 @@ impl Maintenance for MaintenanceService {
                     .send(Ok(SnapshotResponse {
                         header: hdr,
                         remaining_bytes: 0,
-                        blob: Vec::new(),
+                        blob: Bytes::new(),
                     }))
                     .await;
                 return;
@@ -291,7 +292,7 @@ impl Maintenance for MaintenanceService {
                 let resp = SnapshotResponse {
                     header: if first { hdr } else { None },
                     remaining_bytes: remaining,
-                    blob: bytes[offset..end].to_vec(),
+                    blob: bytes.slice(offset..end),
                 };
                 first = false;
                 if tx.send(Ok(resp)).await.is_err() {

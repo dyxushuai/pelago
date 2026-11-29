@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+bytes.workspace = true
 pelago-proto.workspace = true
 rustls.workspace = true
 thiserror.workspace = true

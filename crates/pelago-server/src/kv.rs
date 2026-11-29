@@ -32,13 +32,14 @@ impl Kv for KvService {
         request: Request<RangeRequest>,
     ) -> Result<Response<RangeResponse>, Status> {
         let proto = request.into_inner();
-        let req = to_range_req(&proto)?;
-        let resp = self.node.range(req, proto.serializable).await.map_err(node_err)?;
+        let serializable = proto.serializable;
+        let req = to_range_req(proto)?;
+        let resp = self.node.range(req, serializable).await.map_err(node_err)?;
         Ok(Response::new(from_range_resp(&self.node, resp)))
     }
 
     async fn put(&self, request: Request<PutRequest>) -> Result<Response<PutResponse>, Status> {
-        let req = to_put_req(&request.into_inner())?;
+        let req = to_put_req(request.into_inner())?;
         let applied = self.node.propose(Command::Put(req)).await.map_err(node_err)?;
         match applied.reply {
             Reply::Put(r) => Ok(Response::new(from_put_resp(&self.node, r))),
@@ -50,7 +51,7 @@ impl Kv for KvService {
         &self,
         request: Request<DeleteRangeRequest>,
     ) -> Result<Response<DeleteRangeResponse>, Status> {
-        let req = to_delete_req(&request.into_inner())?;
+        let req = to_delete_req(request.into_inner())?;
         let applied = self.node.propose(Command::DeleteRange(req)).await.map_err(node_err)?;
         match applied.reply {
             Reply::DeleteRange(r) => Ok(Response::new(from_delete_resp(&self.node, r))),
@@ -59,7 +60,7 @@ impl Kv for KvService {
     }
 
     async fn txn(&self, request: Request<TxnRequest>) -> Result<Response<TxnResponse>, Status> {
-        let req = to_txn_req(&request.into_inner())?;
+        let req = to_txn_req(request.into_inner())?;
         let applied = self.node.propose(Command::Txn(req)).await.map_err(node_err)?;
         match applied.reply {
             Reply::Txn(r) => Ok(Response::new(from_txn_resp(&self.node, r))),

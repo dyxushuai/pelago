@@ -306,27 +306,11 @@ impl ReplicaRuntime {
                             self.sync_peer_table_after_reconfig(&removed);
                         }
                     }
-                    Action::Committed { id, slot } => match self.pending_writes.remove(&id) {
-                        Some(PendingWrite::Command(tx)) => {
-                            let _ = tx.send(Err(NodeError::UnknownOutcome));
-                        }
-                        Some(PendingWrite::MemberAddLearner(tx)) => {
-                            let _ = tx.send(Err(NodeError::UnknownOutcome));
-                        }
-                        Some(PendingWrite::MemberRemoveLearner(tx))
-                        | Some(PendingWrite::MemberUpdate(tx)) => {
-                            let _ = tx.send(Err(NodeError::UnknownOutcome));
-                        }
-                        Some(PendingWrite::InternalAlarm) => {
-                            self.nospace_alarm_pending = false;
-                        }
-                        Some(PendingWrite::AutoCompact) => {
-                            self.auto_compactor.on_finished();
-                        }
-                        None => {
+                    Action::Committed { id, slot } => {
+                        if !self.fail_pending_write(id, NodeError::UnknownOutcome) {
                             self.on_reconfig_action_committed(id, slot);
                         }
-                    },
+                    }
                     Action::ReadReady { id, .. } => {
                         if let Some(task) = self.pending_reads.remove(&id) {
                             self.exec_read_task(task);
@@ -341,26 +325,8 @@ impl ReplicaRuntime {
                     }
                     Action::Dropped { id, reason } => {
                         let err = map_drop_reason(reason);
-                        match self.pending_writes.remove(&id) {
-                            Some(PendingWrite::Command(tx)) => {
-                                let _ = tx.send(Err(err.clone()));
-                            }
-                            Some(PendingWrite::MemberAddLearner(tx)) => {
-                                let _ = tx.send(Err(err.clone()));
-                            }
-                            Some(PendingWrite::MemberRemoveLearner(tx))
-                            | Some(PendingWrite::MemberUpdate(tx)) => {
-                                let _ = tx.send(Err(err.clone()));
-                            }
-                            Some(PendingWrite::InternalAlarm) => {
-                                self.nospace_alarm_pending = false;
-                            }
-                            Some(PendingWrite::AutoCompact) => {
-                                self.auto_compactor.on_finished();
-                            }
-                            None => {
-                                self.on_reconfig_dropped(id, reason);
-                            }
+                        if !self.fail_pending_write(id, err.clone()) {
+                            self.on_reconfig_dropped(id, reason);
                         }
                         if let Some(task) = self.pending_reads.remove(&id) {
                             task.send_err(err);
@@ -410,6 +376,24 @@ impl ReplicaRuntime {
         }
     }
 
+    fn fail_pending_write(&mut self, id: quepaxa::ProposalId, err: NodeError) -> bool {
+        match self.pending_writes.remove(&id) {
+            Some(PendingWrite::Command(tx)) => {
+                let _ = tx.send(Err(err));
+            }
+            Some(PendingWrite::MemberAddLearner(tx)) => {
+                let _ = tx.send(Err(err));
+            }
+            Some(PendingWrite::MembersReply(tx)) => {
+                let _ = tx.send(Err(err));
+            }
+            Some(PendingWrite::InternalAlarm) => self.nospace_alarm_pending = false,
+            Some(PendingWrite::AutoCompact) => self.auto_compactor.on_finished(),
+            None => return false,
+        }
+        true
+    }
+
     fn resolve_pending_write(
         &mut self,
         id: quepaxa::ProposalId,
@@ -420,7 +404,7 @@ impl ReplicaRuntime {
                 let _ = tx.send(res);
             }
             Some(PendingWrite::MemberAddLearner(tx)) => {
-                let out = res.and_then(|a| {
+                let _ = tx.send(res.and_then(|a| {
                     let Reply::MemberAdd { revision, id: new_id, .. } = a.reply else {
                         return Err(NodeError::Consensus(
                             "unexpected reply for MemberAdd".to_owned(),
@@ -429,27 +413,18 @@ impl ReplicaRuntime {
                     let members = self.build_member_list();
                     let wire_id = wire_member_id(new_id);
                     let added = members
-                        .iter()
+                        .into_iter()
                         .find(|m| m.id == wire_id)
-                        .cloned()
                         .ok_or(NodeError::MemberNotFound(wire_id))?;
-                    Ok((revision, added, members))
-                });
-                let _ = tx.send(out);
+                    Ok((revision, added, self.build_member_list()))
+                }));
             }
-            Some(PendingWrite::MemberRemoveLearner(tx)) | Some(PendingWrite::MemberUpdate(tx)) => {
-                let out = res.map(|a| (a.revision, self.build_member_list()));
-                let _ = tx.send(out);
+            Some(PendingWrite::MembersReply(tx)) => {
+                let _ = tx.send(res.map(|a| (a.revision, self.build_member_list())));
             }
-            Some(PendingWrite::InternalAlarm) => {
-                self.nospace_alarm_pending = false;
-            }
-            Some(PendingWrite::AutoCompact) => {
-                self.auto_compactor.on_finished();
-            }
-            None => {
-                self.on_reconfig_proposal_committed(id, res);
-            }
+            Some(PendingWrite::InternalAlarm) => self.nospace_alarm_pending = false,
+            Some(PendingWrite::AutoCompact) => self.auto_compactor.on_finished(),
+            None => self.on_reconfig_proposal_committed(id, res),
         }
     }
 

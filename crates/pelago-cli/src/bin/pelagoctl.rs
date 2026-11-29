@@ -181,8 +181,8 @@ async fn main() -> Result<()> {
                 .send(WatchRequest {
                     request_union: Some(watch_request::RequestUnion::CreateRequest(
                         WatchCreateRequest {
-                            key: key_bytes,
-                            range_end,
+                            key: key_bytes.into(),
+                            range_end: range_end.into(),
                             start_revision: rev,
                             progress_notify: true,
                             filters: Vec::new(),
