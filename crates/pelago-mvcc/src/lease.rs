@@ -34,22 +34,37 @@ pub(crate) struct LeaseRecord {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LeaseTable {
     next_id: i64,
+    next_epoch: u64,
     leases: BTreeMap<i64, LeaseRecord>,
 }
 
 impl Default for LeaseTable {
     fn default() -> Self {
-        Self { next_id: 1, leases: BTreeMap::new() }
+        Self { next_id: 1, next_epoch: 1, leases: BTreeMap::new() }
     }
 }
 
 impl LeaseTable {
-    pub(crate) fn from_raw(next_id: i64, leases: BTreeMap<i64, LeaseRecord>) -> Self {
-        Self { next_id, leases }
+    pub(crate) fn from_raw(
+        next_id: i64,
+        next_epoch: u64,
+        leases: BTreeMap<i64, LeaseRecord>,
+    ) -> Self {
+        Self { next_id, next_epoch: next_epoch.max(1), leases }
     }
 
     pub(crate) fn next_id(&self) -> i64 {
         self.next_id
+    }
+
+    pub(crate) fn next_epoch(&self) -> u64 {
+        self.next_epoch
+    }
+
+    fn alloc_epoch(&mut self) -> u64 {
+        let ep = self.next_epoch.max(1);
+        self.next_epoch = ep.saturating_add(1);
+        ep
     }
 
     pub(crate) fn raw_leases(&self) -> &BTreeMap<i64, LeaseRecord> {
@@ -87,14 +102,19 @@ impl LeaseTable {
             }
             requested_id
         };
-        self.leases.insert(id, LeaseRecord { id, ttl_secs, epoch: 1, keys: BTreeSet::new() });
-        Ok((id, 1))
+        let epoch = self.alloc_epoch();
+        self.leases.insert(id, LeaseRecord { id, ttl_secs, epoch, keys: BTreeSet::new() });
+        Ok((id, epoch))
     }
 
-    /// Renews a lease and advances its fencing epoch.
+    /// Renews a lease and advances its monotonic fencing epoch.
     pub(crate) fn keep_alive(&mut self, id: i64) -> Option<(i64, u64)> {
+        if !self.leases.contains_key(&id) {
+            return None;
+        }
+        let next_epoch = self.alloc_epoch();
         let rec = self.leases.get_mut(&id)?;
-        rec.epoch = rec.epoch.saturating_add(1);
+        rec.epoch = next_epoch;
         Some((rec.ttl_secs, rec.epoch))
     }
 

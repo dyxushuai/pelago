@@ -922,6 +922,7 @@ dependencies = [
  "getrandom 0.4.3",
  "pelago-mvcc",
  "pelago-watch",
+ "proptest",
  "quepaxa",
  "rcgen",
  "rustls",

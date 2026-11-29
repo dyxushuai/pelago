@@ -12,8 +12,8 @@ use crate::lease::{LeaseRecord, LeaseTable};
 use crate::store::Store;
 use crate::types::{KeyValue, Revision};
 
-/// Snapshot format magic prefix and version byte (`PLGSNAP` + version `4`).
-pub const SNAPSHOT_MAGIC: &[u8; 8] = b"PLGSNAP\x04";
+/// Snapshot format magic prefix and version byte (`PLGSNAP` + version `5`).
+pub const SNAPSHOT_MAGIC: &[u8; 8] = b"PLGSNAP\x05";
 
 /// Lightweight, `Send`-able point-in-time view of [`Store`] for off-thread snapshot encoding.
 #[derive(Clone, Debug)]
@@ -78,6 +78,7 @@ pub fn encode_snapshot_view(snap: &StoreSnapshot) -> Bytes {
 
     // Leases
     buf.put_i64_le(snap.leases.next_id());
+    buf.put_u64_le(snap.leases.next_epoch());
     let raw_leases = snap.leases.raw_leases();
     buf.put_u32_le(u32::try_from(raw_leases.len()).expect("too many leases"));
     for rec in raw_leases.values() {
@@ -177,12 +178,19 @@ pub fn decode_snapshot(input: &[u8]) -> Result<Store, SnapshotError> {
     }
 
     let next_id = r.i64()?;
+    let next_epoch = r.u64()?;
+    if next_epoch < 1 {
+        return Err(SnapshotError::Corrupt("invalid lease next_epoch"));
+    }
     let lease_count = r.u32()? as usize;
     let mut raw_leases = BTreeMap::new();
     for _ in 0..lease_count {
         let id = r.i64()?;
         let ttl_secs = r.i64()?;
         let epoch = r.u64()?;
+        if epoch == 0 || (epoch >= next_epoch && next_epoch < u64::MAX) {
+            return Err(SnapshotError::Corrupt("invalid lease epoch"));
+        }
         let key_count = r.u32()? as usize;
         let mut keys = BTreeSet::new();
         for _ in 0..key_count {
@@ -287,7 +295,7 @@ pub fn decode_snapshot(input: &[u8]) -> Result<Store, SnapshotError> {
         compacted_rev,
         keys,
         rev_index,
-        leases: LeaseTable::from_raw(next_id, raw_leases),
+        leases: LeaseTable::from_raw(next_id, next_epoch, raw_leases),
         alarms,
         member_meta,
         next_member_id,

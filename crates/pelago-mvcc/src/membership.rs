@@ -54,6 +54,12 @@ impl Store {
         }
     }
 
+    /// Returns whether `id` is part of any pending scheduled reconfiguration voter set.
+    #[must_use]
+    pub fn is_pending_voter(&self, id: u32) -> bool {
+        self.pending_reconfigs.iter().any(|(_, voters)| voters.contains(&id))
+    }
+
     /// Records a committed consensus reconfiguration that will take effect at slot `from_slot`.
     ///
     /// Persisted in snapshots so every replica (including restarted or snapshot-installed nodes)

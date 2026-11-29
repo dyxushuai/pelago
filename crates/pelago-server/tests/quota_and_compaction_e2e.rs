@@ -244,8 +244,8 @@ async fn off_loop_snapshot_export_produces_valid_v4_snapshot() {
         c0.put(format!("/snap/{i:02}"), vec![b'a'; 1024], 0).await.unwrap();
     }
     let raw = c0.snapshot().await.expect("export snapshot");
-    assert!(raw.starts_with(SNAPSHOT_MAGIC), "expected PLGSNAP v4 header");
-    let store = decode_snapshot(&raw).expect("decode v4 snapshot");
+    assert!(raw.starts_with(SNAPSHOT_MAGIC), "expected PLGSNAP v5 header");
+    let store = decode_snapshot(&raw).expect("decode v5 snapshot");
     assert_eq!(store.revision(), 21);
     for n in nodes {
         n.stop().await;
