@@ -15,8 +15,6 @@ import (
 	"time"
 
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 )
 
 type result struct {
@@ -40,41 +38,32 @@ type result struct {
 	MaxUs        int64   `json:"max_us"`
 	LongestGapMs int64   `json:"longest_gap_ms"`
 	DegradedMs   int64   `json:"degraded_ms"`
+	WatchEvents  int64   `json:"watch_events,omitempty"`
+	WatchErrors  int64   `json:"watch_errors,omitempty"`
+	WatchP50Us   int64   `json:"watch_p50_us,omitempty"`
+	WatchP95Us   int64   `json:"watch_p95_us,omitempty"`
+	WatchP99Us   int64   `json:"watch_p99_us,omitempty"`
+	WatchP999Us  int64   `json:"watch_p999_us,omitempty"`
 }
 
-func dialPool(endpoints []string, conns int) ([]*grpc.ClientConn, []pb.KVClient, error) {
-	if conns < len(endpoints) {
-		conns = len(endpoints)
-	}
-	cc := make([]*grpc.ClientConn, 0, conns)
-	kvs := make([]pb.KVClient, 0, conns)
-	for i := 0; i < conns; i++ {
-		ep := endpoints[i%len(endpoints)]
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		conn, err := grpc.DialContext(
-			ctx,
-			ep,
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
-			grpc.WithBlock(),
-		)
-		cancel()
-		if err != nil {
-			for _, existing := range cc {
-				_ = existing.Close()
-			}
-			return nil, nil, fmt.Errorf("dial %s: %w", ep, err)
-		}
-		cc = append(cc, conn)
-		kvs = append(kvs, pb.NewKVClient(conn))
-	}
-	return cc, kvs, nil
-}
-
-func doOp(ctx context.Context, kv pb.KVClient, op string, key, val []byte) error {
+func doOp(
+	ctx context.Context,
+	kv pb.KVClient,
+	lease pb.LeaseClient,
+	churn *leaseChurner,
+	op string,
+	key, val []byte,
+	rng *rand.Rand,
+) error {
 	switch op {
 	case "put":
 		_, err := kv.Put(ctx, &pb.PutRequest{Key: key, Value: val})
 		return err
+	case "watch-fanout":
+		_, err := kv.Put(ctx, &pb.PutRequest{Key: key, Value: val})
+		return err
+	case "lease-churn":
+		return churn.doOp(ctx, kv, lease, key, val, rng)
 	case "range":
 		_, err := kv.Range(ctx, &pb.RangeRequest{Key: key})
 		return err
@@ -196,14 +185,17 @@ func main() {
 	repeat := flag.Int("repeat", 1, "repeat number")
 	endpointsFlag := flag.String("endpoints", "127.0.0.1:2379", "comma-separated host:port endpoints")
 	mode := flag.String("mode", "steady", "steady or open")
-	op := flag.String("op", "put", "put, range, txn-put, or mixed")
+	op := flag.String("op", "put", "put, range, txn-put, mixed, watch-fanout, or lease-churn")
 	readRatio := flag.Float64("read-ratio", 0.0, "fraction of range ops when op=mixed")
 	conns := flag.Int("conns", 16, "gRPC TCP connections")
 	clients := flag.Int("clients", 64, "concurrent closed-loop workers (steady mode)")
 	rate := flag.Int("rate", 5000, "offered ops/s (open mode)")
 	maxInFlight := flag.Int("max-in-flight", 4096, "max concurrent requests in open mode")
 	keySpace := flag.Int("key-space", 1024, "number of distinct keys")
+	prefillKeys := flag.Int("prefill-keys", 0, "keys to populate before warmup (defaults to key-space for range/mixed)")
 	valSize := flag.Int("val-size", 256, "value size in bytes")
+	watchers := flag.Int("watchers", 200, "concurrent watch streams when op=watch-fanout")
+	leaseTTL := flag.Int64("lease-ttl", 4, "lease TTL seconds when op=lease-churn")
 	warmup := flag.Duration("warmup", 2*time.Second, "warmup duration")
 	duration := flag.Duration("duration", 10*time.Second, "measurement duration")
 	reqTimeout := flag.Duration("req-timeout", 5*time.Second, "per-request timeout")
@@ -213,16 +205,15 @@ func main() {
 	flag.Parse()
 
 	endpoints := strings.Split(*endpointsFlag, ",")
-	cc, kvs, err := dialPool(endpoints, *conns)
+	pool, err := dialPool(endpoints, *conns)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "dial error: %v\n", err)
 		os.Exit(1)
 	}
-	defer func() {
-		for _, c := range cc {
-			_ = c.Close()
-		}
-	}()
+	defer pool.close()
+	kvs := pool.kvs
+	leases := pool.leases
+	churn := newLeaseChurner(64, *leaseTTL)
 
 	val := make([]byte, *valSize)
 	for i := range val {
@@ -233,8 +224,12 @@ func main() {
 		keys[i] = []byte(fmt.Sprintf("/bench/k/%06d", i))
 	}
 
-	if *op == "range" || *op == "mixed" {
-		if err := preloadKeys(kvs, *keySpace, val); err != nil {
+	preCount := *prefillKeys
+	if preCount == 0 && (*op == "range" || *op == "mixed") {
+		preCount = *keySpace
+	}
+	if preCount > 0 {
+		if err := preloadKeys(kvs, preCount, val); err != nil {
 			fmt.Fprintf(os.Stderr, "preload error: %v\n", err)
 			os.Exit(1)
 		}
@@ -246,20 +241,33 @@ func main() {
 		}
 	}
 
+	var wf *watchFanout
+	start := time.Now()
+	measureStart := start.Add(*warmup)
+	stopAt := measureStart.Add(*duration)
+	if *op == "watch-fanout" {
+		wf, err = startWatchFanout(pool, *watchers, measureStart, stopAt)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "watch-fanout error: %v\n", err)
+			os.Exit(1)
+		}
+		start = time.Now()
+		measureStart = start.Add(*warmup)
+		stopAt = measureStart.Add(*duration)
+	}
+
 	var (
-		latMu        sync.Mutex
-		latencies    = make([]int64, 0, 200000)
-		compOffsets  = make([]int64, 0, 200000)
-		completed    atomic.Int64
-		errCount     atomic.Int64
-		unanswered   atomic.Int64
-		elapsed      time.Duration
-		measureStart time.Time
+		latMu       sync.Mutex
+		latencies   = make([]int64, 0, 200000)
+		compOffsets = make([]int64, 0, 200000)
+		completed   atomic.Int64
+		errCount    atomic.Int64
+		unanswered  atomic.Int64
+		watchSeq    atomic.Uint64
+		elapsed     time.Duration
 	)
 
 	if *mode == "steady" {
-		measureStart = time.Now().Add(*warmup)
-		stopAt := measureStart.Add(*duration)
 		var wg sync.WaitGroup
 		for w := 0; w < *clients; w++ {
 			wg.Add(1)
@@ -267,6 +275,7 @@ func main() {
 				defer wg.Done()
 				rng := rand.New(rand.NewSource(*seed + int64(id+1)))
 				cli := kvs[id%len(kvs)]
+				leaseCli := leases[id%len(leases)]
 				localLats := make([]int64, 0, 4096)
 				for {
 					now := time.Now()
@@ -274,8 +283,11 @@ func main() {
 						break
 					}
 					k := keys[rng.Intn(*keySpace)]
+					payload := val
 					curOp := *op
-					if curOp == "mixed" {
+					if curOp == "watch-fanout" {
+						k, payload = watchKeyAndPayload(val, watchSeq.Add(1))
+					} else if curOp == "mixed" {
 						if rng.Float64() < *readRatio {
 							curOp = "range"
 						} else {
@@ -284,7 +296,7 @@ func main() {
 					}
 					t0 := time.Now()
 					ctx, cancel := context.WithTimeout(context.Background(), *reqTimeout)
-					err := doOp(ctx, cli, curOp, k, val)
+					err := doOp(ctx, cli, leaseCli, churn, curOp, k, payload, rng)
 					cancel()
 					t1 := time.Now()
 					if !t0.Before(measureStart) && t0.Before(stopAt) {
@@ -308,9 +320,6 @@ func main() {
 		totalReqs := int(float64(*rate) * totalDur.Seconds())
 		intervalNs := 1e9 / float64(*rate)
 		sem := make(chan struct{}, *maxInFlight)
-		start := time.Now()
-		measureStart = start.Add(*warmup)
-		stopAt := measureStart.Add(*duration)
 
 		var wg sync.WaitGroup
 		rng := rand.New(rand.NewSource(*seed))
@@ -330,9 +339,13 @@ func main() {
 			}
 
 			cli := kvs[i%len(kvs)]
+			leaseCli := leases[i%len(leases)]
 			k := keys[rng.Intn(*keySpace)]
+			payload := val
 			curOp := *op
-			if curOp == "mixed" {
+			if curOp == "watch-fanout" {
+				k, payload = watchKeyAndPayload(val, watchSeq.Add(1))
+			} else if curOp == "mixed" {
 				if rng.Float64() < *readRatio {
 					curOp = "range"
 				} else {
@@ -341,11 +354,11 @@ func main() {
 			}
 
 			wg.Add(1)
-			go func(scheduled time.Time, record bool, c pb.KVClient, opName string, key []byte) {
+			go func(scheduled time.Time, record bool, c pb.KVClient, l pb.LeaseClient, opName string, key, body []byte, r *rand.Rand) {
 				defer wg.Done()
 				defer func() { <-sem }()
 				ctx, cancel := context.WithTimeout(context.Background(), *reqTimeout)
-				err := doOp(ctx, c, opName, key, val)
+				err := doOp(ctx, c, l, churn, opName, key, body, r)
 				cancel()
 				done := time.Now()
 				latUs := done.Sub(scheduled).Microseconds()
@@ -363,10 +376,21 @@ func main() {
 						latMu.Unlock()
 					}
 				}
-			}(sched, inWindow, cli, curOp, k)
+			}(sched, inWindow, cli, leaseCli, curOp, k, payload, rng)
 		}
 		wg.Wait()
 		elapsed = *duration
+	}
+
+	var watchEvents, watchErrors, watchP50, watchP95, watchP99, watchP999 int64
+	if wf != nil {
+		var watchLats []int64
+		watchLats, watchEvents, watchErrors = wf.stop()
+		sort.Slice(watchLats, func(i, j int) bool { return watchLats[i] < watchLats[j] })
+		watchP50 = percentile(watchLats, 50)
+		watchP95 = percentile(watchLats, 95)
+		watchP99 = percentile(watchLats, 99)
+		watchP999 = percentile(watchLats, 99.9)
 	}
 
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
@@ -409,6 +433,12 @@ func main() {
 		MaxUs:        maxUs,
 		LongestGapMs: longestGapMs,
 		DegradedMs:   degradedMs,
+		WatchEvents:  watchEvents,
+		WatchErrors:  watchErrors,
+		WatchP50Us:   watchP50,
+		WatchP95Us:   watchP95,
+		WatchP99Us:   watchP99,
+		WatchP999Us:  watchP999,
 	}
 	if *mode == "steady" {
 		res.OfferedRate = 0

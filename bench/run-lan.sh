@@ -3,13 +3,14 @@
 #
 # Usage:
 #   bench/run-lan.sh [--smoke] [scenario...]
-#     scenarios: steady mixed load faults (default: all four)
+#     scenarios: steady mixed load large watch lease faults (default: all)
 # Environment overrides:
-#   SYSTEMS="pelago etcd etcd-tuned"   REPEATS=3 (smoke: 1)   INTERLEAVE=1
-#   DURATION_S=10   WARMUP_S=2   FAULT_DURATION_S=30   FAULT_S=6   HEAL_S=18
-#   CONNS=16   CLIENTS=64   VAL_SIZE=256   KEY_SPACE=1024   SNAPSHOT_EVERY=100000
-#   LOAD_RATES="2000 5000 10000 20000 40000"   MIXED_RATES="5000 15000 30000"
-#   FAULT_RATE=5000   FAR_MS=50
+#   SYSTEMS="pelago etcd etcd-tuned"   STORAGE_PROFILE=disk|tmpfs   REPEATS=5 (smoke: 1)
+#   DURATION_S=60   WARMUP_S=10   FAULT_DURATION_S=30   FAULT_S=6   HEAL_S=18
+#   CONNS=16   CLIENTS=64   VAL_SIZE=256   KEY_SPACE=1024   SNAPSHOT_EVERY=10000
+#   AUTO_COMPACT=10s   LOAD_RATES="2000 5000 10000 20000 40000"   MIXED_RATES="5000 15000 30000"
+#   LARGE_VAL_SIZE=4096   LARGE_PREFILL=10000 (smoke: 500)   WATCHERS=200   WATCH_RATE=1000
+#   LEASE_RATE=500   LEASE_TTL=4   FAULT_RATE=5000   FAR_MS=50
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,11 +23,11 @@ SCENARIOS=()
 for arg in "$@"; do
   case "$arg" in
     --smoke) SMOKE=1 ;;
-    steady | mixed | load | faults) SCENARIOS+=("$arg") ;;
+    steady | mixed | load | large | watch | lease | faults) SCENARIOS+=("$arg") ;;
     *) echo "unknown arg: $arg" >&2; exit 2 ;;
   esac
 done
-[[ ${#SCENARIOS[@]} -gt 0 ]] || SCENARIOS=(steady mixed load faults)
+[[ ${#SCENARIOS[@]} -gt 0 ]] || SCENARIOS=(steady mixed load large watch lease faults)
 
 ensure_heavy_lock "$0" "$@"
 
@@ -37,16 +38,18 @@ PROBE_CPUS="${PROBE_CPUS:-$GEN_CPUS}"
 EVAL_ROOT="${PELAGO_EVAL_DIR:-$HOME/.local/share/pelago-eval}"
 DATA_DIR="$EVAL_ROOT/data"
 STAMP="$(date +%Y%m%d-%H%M%S)"
-OUT_DIR="${OUT_DIR:-$EVAL_ROOT/lan-$STAMP}"
+OUT_DIR="${OUT_DIR:-$EVAL_ROOT/lan-${STORAGE_PROFILE}-$STAMP}"
 
 read -r -a SYSTEMS <<< "${SYSTEMS:-pelago etcd etcd-tuned}"
-REPEATS="${REPEATS:-$([[ "$SMOKE" == "1" ]] && echo 1 || echo 3)}"
+REPEATS="${REPEATS:-$([[ "$SMOKE" == "1" ]] && echo 1 || echo 5)}"
 INTERLEAVE="${INTERLEAVE:-1}"
 CONNS="${CONNS:-16}"
 CLIENTS="${CLIENTS:-64}"
 VAL_SIZE="${VAL_SIZE:-256}"
 KEY_SPACE="${KEY_SPACE:-1024}"
-SNAPSHOT_EVERY="${SNAPSHOT_EVERY:-100000}"
+SNAPSHOT_EVERY="${SNAPSHOT_EVERY:-10000}"
+LARGE_VAL_SIZE="${LARGE_VAL_SIZE:-4096}"
+LEASE_TTL="${LEASE_TTL:-4}"
 FAULT_RATE="${FAULT_RATE:-5000}"
 FAR_MS="${FAR_MS:-50}"
 
@@ -56,14 +59,24 @@ if [[ "$SMOKE" == "1" ]]; then
   FAULT_DURATION_S="${FAULT_DURATION_S:-12}"
   FAULT_S="${FAULT_S:-3}"
   HEAL_S="${HEAL_S:-7}"
+  AUTO_COMPACT="${AUTO_COMPACT:-2s}"
+  LARGE_PREFILL="${LARGE_PREFILL:-500}"
+  WATCHERS="${WATCHERS:-20}"
+  WATCH_RATE="${WATCH_RATE:-200}"
+  LEASE_RATE="${LEASE_RATE:-100}"
   read -r -a LOAD_RATES <<< "${LOAD_RATES:-2000 5000}"
   read -r -a MIXED_RATES <<< "${MIXED_RATES:-5000 15000}"
 else
-  DURATION_S="${DURATION_S:-10}"
-  WARMUP_S="${WARMUP_S:-2}"
+  DURATION_S="${DURATION_S:-60}"
+  WARMUP_S="${WARMUP_S:-10}"
   FAULT_DURATION_S="${FAULT_DURATION_S:-30}"
   FAULT_S="${FAULT_S:-6}"
   HEAL_S="${HEAL_S:-18}"
+  AUTO_COMPACT="${AUTO_COMPACT:-10s}"
+  LARGE_PREFILL="${LARGE_PREFILL:-10000}"
+  WATCHERS="${WATCHERS:-200}"
+  WATCH_RATE="${WATCH_RATE:-1000}"
+  LEASE_RATE="${LEASE_RATE:-500}"
   read -r -a LOAD_RATES <<< "${LOAD_RATES:-2000 5000 10000 20000 40000}"
   read -r -a MIXED_RATES <<< "${MIXED_RATES:-5000 15000 30000}"
 fi
@@ -81,20 +94,31 @@ echo "==> Building $PLG_IMAGE"
 docker build -f "$HERE/Dockerfile" -t "$PLG_IMAGE" "$ROOT" >/dev/null
 ensure_network
 
-EXTRA_ENV="node_cpus: ${NODE_CPUS[*]} | gen_cpus: $GEN_CPUS | repeats: $REPEATS | interleave: $INTERLEAVE | conns: $CONNS | clients: $CLIENTS | val_size: $VAL_SIZE | warmup: ${WARMUP_S}s | duration: ${DURATION_S}s | fault_dur: ${FAULT_DURATION_S}s | snapshot_every: $SNAPSHOT_EVERY"
+EXTRA_ENV="node_cpus: ${NODE_CPUS[*]} | gen_cpus: $GEN_CPUS | storage: $STORAGE_PROFILE | repeats: $REPEATS | interleave: $INTERLEAVE | conns: $CONNS | clients: $CLIENTS | val_size: $VAL_SIZE | warmup: ${WARMUP_S}s | duration: ${DURATION_S}s | fault_dur: ${FAULT_DURATION_S}s | snapshot_every: $SNAPSHOT_EVERY | auto_compact: $AUTO_COMPACT"
 describe_host "$ROOT" "$DATA_DIR" "$FS_TYPE" "$OUT_DIR/env.txt" "$EXTRA_ENV"
 
-start_pelago() {
-  cleanup_all_bench_containers
-  wipe_node_dirs "$DATA_DIR" 3
-  local peers="0=${IP_PREFIX}.10:2380,1=${IP_PREFIX}.11:2380,2=${IP_PREFIX}.12:2380"
-  local curls="0=http://${IP_PREFIX}.10:2379,1=http://${IP_PREFIX}.11:2379,2=http://${IP_PREFIX}.12:2379"
-  for i in 0 1 2; do
+start_lan_node() {
+  local sys="$1" i="$2"
+  local ip
+  ip="$(replica_ip "$i")"
+  local -a mount_args
+  if [[ "$STORAGE_PROFILE" == "tmpfs" ]]; then
+    mount_args=(--tmpfs "/data:rw,noexec,nosuid,size=4g")
+  else
+    mount_args=(-v "$DATA_DIR/n$i:/data")
+  fi
+  local -a compact_args=()
+  if [[ -n "$AUTO_COMPACT" && "$AUTO_COMPACT" != "0" ]]; then
+    compact_args=(--auto-compaction-mode periodic --auto-compaction-retention "$AUTO_COMPACT")
+  fi
+  if [[ "$sys" == "pelago" ]]; then
+    local peers="0=${IP_PREFIX}.10:2380,1=${IP_PREFIX}.11:2380,2=${IP_PREFIX}.12:2380"
+    local curls="0=http://${IP_PREFIX}.10:2379,1=http://${IP_PREFIX}.11:2379,2=http://${IP_PREFIX}.12:2379"
     docker run -d --rm \
       --name "plg-n$i" \
-      --network "$NET_NAME" --ip "$(replica_ip "$i")" \
+      --network "$NET_NAME" --ip "$ip" \
       --cpuset-cpus "${NODE_CPUS[$i]}" \
-      -v "$DATA_DIR/n$i:/data" \
+      "${mount_args[@]}" \
       "$PLG_IMAGE" \
       pelagod \
         --id "$i" \
@@ -105,24 +129,17 @@ start_pelago() {
         --client-urls "$curls" \
         --data-dir /data \
         --leader-order "0,1,2" \
-        --snapshot-every "$SNAPSHOT_EVERY" >/dev/null
-  done
-  pelago_wait_ready 3
-}
-
-start_etcd() {
-  local hb="$1" elec="$2"
-  cleanup_all_bench_containers
-  wipe_node_dirs "$DATA_DIR" 3
-  local ic="n0=http://${IP_PREFIX}.10:2380,n1=http://${IP_PREFIX}.11:2380,n2=http://${IP_PREFIX}.12:2380"
-  for i in 0 1 2; do
-    local ip
-    ip="$(replica_ip "$i")"
+        --snapshot-every "$SNAPSHOT_EVERY" \
+        "${compact_args[@]}" >/dev/null
+  else
+    local hb=100 elec=1000
+    [[ "$sys" == "etcd-tuned" ]] && hb=10 && elec=100
+    local ic="n0=http://${IP_PREFIX}.10:2380,n1=http://${IP_PREFIX}.11:2380,n2=http://${IP_PREFIX}.12:2380"
     docker run -d --rm \
       --name "plg-n$i" \
       --network "$NET_NAME" --ip "$ip" \
       --cpuset-cpus "${NODE_CPUS[$i]}" \
-      -v "$DATA_DIR/n$i:/data" \
+      "${mount_args[@]}" \
       "$ETCD_IMAGE" \
       /usr/local/bin/etcd \
         --name "n$i" --data-dir /data \
@@ -133,9 +150,43 @@ start_etcd() {
         --initial-cluster "$ic" --initial-cluster-token "plg-etcd-bench" --initial-cluster-state new \
         --quota-backend-bytes 4294967296 \
         --heartbeat-interval "$hb" --election-timeout "$elec" \
-        --snapshot-count "$SNAPSHOT_EVERY" --log-level error >/dev/null
+        --snapshot-count "$SNAPSHOT_EVERY" "${compact_args[@]}" --log-level error >/dev/null
+  fi
+}
+
+start_pelago() {
+  cleanup_all_bench_containers
+  wipe_node_dirs "$DATA_DIR" 3
+  for i in 0 1 2; do
+    start_lan_node pelago "$i"
+  done
+  pelago_wait_ready 3
+}
+
+start_etcd() {
+  local sys_tag="etcd"
+  [[ "${1:-100}" == "10" ]] && sys_tag="etcd-tuned"
+  cleanup_all_bench_containers
+  wipe_node_dirs "$DATA_DIR" 3
+  for i in 0 1 2; do
+    start_lan_node "$sys_tag" "$i"
   done
   etcd_wait_ready 3
+}
+
+measure_lan_rto() {
+  local sys="$1" t0 t1
+  [[ "$STORAGE_PROFILE" == "disk" ]] || { echo "{}"; return 0; }
+  t0="$(date +%s%3N)"
+  docker kill plg-n0 >/dev/null 2>&1 || true
+  docker rm -f plg-n0 >/dev/null 2>&1 || true
+  start_lan_node "$sys" 0
+  if wait_node_linearizable "http://$(replica_ip 0):2379"; then
+    t1="$(date +%s%3N)"
+    printf '{"rto_ms": %d}\n' $((t1 - t0))
+  else
+    printf '{"rto_ms": -1}\n'
+  fi
 }
 
 start_sys() {
@@ -158,6 +209,12 @@ run_point() {
     leader_idx="$(etcd_leader_idx 3)"
   fi
 
+  local with_rto=0
+  if [[ "$inject_kind" == "rto" ]]; then
+    with_rto=1
+    inject_kind=""
+  fi
+  local line disk_json res_json rto_json="{}"
   local targets="$eps"
   if [[ -n "$inject_kind" ]]; then
     ensure_sidecar "$leader_idx"
@@ -205,11 +262,15 @@ run_point() {
 
   wait "$gen_pid"
   wait "$probe_pid" || true
+  res_json="$(sample_cluster_resources 3)"
+  if [[ "$with_rto" == "1" ]]; then
+    rto_json="$(measure_lan_rto "$sys")"
+  fi
 
-  local line disk_json
   line="$(cat "$line_file")"
   disk_json="$(disk_probe_summary "$probe_file")"
-  python3 -c 'import json,sys; a=json.loads(sys.argv[1]); b=json.loads(sys.argv[2]); a.update(b); print(json.dumps(a))' "$line" "$disk_json" | tee -a "$RESULTS_FILE"
+  python3 -c 'import json,sys; a=json.loads(sys.argv[1]); [a.update(json.loads(s)) for s in sys.argv[2:]]; print(json.dumps(a))' \
+    "$line" "$disk_json" "$res_json" "$rto_json" | tee -a "$RESULTS_FILE"
 }
 
 has_scenario() {
@@ -251,6 +312,35 @@ for rep in $(seq 1 "$REPEATS"); do
         echo "--> [rep $rep/$REPEATS][$sys] load put @ ${r}/s"
         run_point "$sys" "$rep" "$DURATION_S" "$eps_all" "" "" --scenario "load-put" --mode open --op put --rate "$r"
       done
+    done
+  fi
+
+  if has_scenario large; then
+    for op in put range; do
+      rto_tag=""
+      [[ "$op" == "put" ]] && rto_tag="rto"
+      for sys in "${non_fault_systems[@]}"; do
+        echo "--> [rep $rep/$REPEATS][$sys] large ${op} (${LARGE_VAL_SIZE}B, prefill=${LARGE_PREFILL})"
+        run_point "$sys" "$rep" "$DURATION_S" "$eps_all" "" "$rto_tag" \
+          --scenario "steady-large-$op" --mode steady --op "$op" --clients "$CLIENTS" \
+          --val-size "$LARGE_VAL_SIZE" --key-space "$LARGE_PREFILL" --prefill-keys "$LARGE_PREFILL" --req-timeout 15s
+      done
+    done
+  fi
+
+  if has_scenario watch; then
+    for sys in "${non_fault_systems[@]}"; do
+      echo "--> [rep $rep/$REPEATS][$sys] watch-fanout (${WATCHERS} streams @ ${WATCH_RATE}/s)"
+      run_point "$sys" "$rep" "$DURATION_S" "$eps_all" "" "" \
+        --scenario "watch-fanout" --mode open --op watch-fanout --watchers "$WATCHERS" --rate "$WATCH_RATE" --req-timeout 10s
+    done
+  fi
+
+  if has_scenario lease; then
+    for sys in "${non_fault_systems[@]}"; do
+      echo "--> [rep $rep/$REPEATS][$sys] lease-churn (${LEASE_TTL}s TTL @ ${LEASE_RATE}/s)"
+      run_point "$sys" "$rep" "$DURATION_S" "$eps_all" "" "" \
+        --scenario "lease-churn" --mode open --op lease-churn --lease-ttl "$LEASE_TTL" --rate "$LEASE_RATE" --req-timeout 8s
     done
   fi
 

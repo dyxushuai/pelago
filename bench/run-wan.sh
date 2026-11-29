@@ -3,10 +3,11 @@
 #
 # Usage:
 #   bench/run-wan.sh [--smoke] [scenario...]
-#     scenarios: calm calm-best crash partition slow jitter (default: all)
+#     scenarios: calm calm-best crash partition slow jitter large-wan (default: all)
 # Environment overrides:
-#   SYSTEMS="pelago etcd etcd-tuned"   REPEATS=3 (smoke: 1)   RATE=1000   CONNS=4
-#   VAL_SIZE=17   SNAPSHOT_EVERY=1000000000000   SLOW_MS=100   JITTER_MS=50   LOSS=1
+#   SYSTEMS="pelago etcd etcd-tuned"   STORAGE_PROFILE=disk|tmpfs   REPEATS=5 (smoke: 1)
+#   RATE=1000   CONNS=4   VAL_SIZE=17   SNAPSHOT_EVERY=10000   AUTO_COMPACT=10s
+#   LARGE_WAN_RATE=500 (smoke: 400)   SLOW_MS=100   JITTER_MS=50   LOSS=1
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,11 +20,11 @@ SCENARIOS=()
 for arg in "$@"; do
   case "$arg" in
     --smoke) SMOKE=1 ;;
-    calm | calm-best | crash | partition | slow | jitter) SCENARIOS+=("$arg") ;;
+    calm | calm-best | crash | partition | slow | jitter | large-wan) SCENARIOS+=("$arg") ;;
     *) echo "unknown arg: $arg" >&2; exit 2 ;;
   esac
 done
-[[ ${#SCENARIOS[@]} -gt 0 ]] || SCENARIOS=(calm calm-best crash partition slow jitter)
+[[ ${#SCENARIOS[@]} -gt 0 ]] || SCENARIOS=(calm calm-best crash partition slow jitter large-wan)
 
 ensure_heavy_lock "$0" "$@"
 
@@ -46,15 +47,15 @@ rtt_of() {
 EVAL_ROOT="${PELAGO_EVAL_DIR:-$HOME/.local/share/pelago-eval}"
 DATA_DIR="$EVAL_ROOT/data"
 STAMP="$(date +%Y%m%d-%H%M%S)"
-OUT_DIR="${OUT_DIR:-$EVAL_ROOT/wan-$STAMP}"
+OUT_DIR="${OUT_DIR:-$EVAL_ROOT/wan-${STORAGE_PROFILE}-$STAMP}"
 
 read -r -a SYSTEMS <<< "${SYSTEMS:-pelago etcd etcd-tuned}"
-REPEATS="${REPEATS:-$([[ "$SMOKE" == "1" ]] && echo 1 || echo 3)}"
+REPEATS="${REPEATS:-$([[ "$SMOKE" == "1" ]] && echo 1 || echo 5)}"
 RATE="${RATE:-1000}"
 CONNS="${CONNS:-4}"
 VAL_SIZE="${VAL_SIZE:-17}"
 KEY_SPACE="${KEY_SPACE:-1024}"
-SNAPSHOT_EVERY="${SNAPSHOT_EVERY:-1000000000000}"
+SNAPSHOT_EVERY="${SNAPSHOT_EVERY:-10000}"
 SLOW_MS="${SLOW_MS:-100}"
 JITTER_MS="${JITTER_MS:-50}"
 LOSS="${LOSS:-1}"
@@ -64,11 +65,15 @@ if [[ "$SMOKE" == "1" ]]; then
   WARMUP_S="${WARMUP_S:-2}"
   FAULT_S="${FAULT_S:-3}"
   HEAL_S="${HEAL_S:-6}"
+  AUTO_COMPACT="${AUTO_COMPACT:-0}"
+  LARGE_WAN_RATE="${LARGE_WAN_RATE:-400}"
 else
   DURATION_S="${DURATION_S:-40}"
   WARMUP_S="${WARMUP_S:-3}"
   FAULT_S="${FAULT_S:-10}"
   HEAL_S="${HEAL_S:-25}"
+  AUTO_COMPACT="${AUTO_COMPACT:-10s}"
+  LARGE_WAN_RATE="${LARGE_WAN_RATE:-500}"
 fi
 
 FS_TYPE="$(check_host_disk "$DATA_DIR")"
@@ -84,7 +89,7 @@ echo "==> Building $PLG_IMAGE"
 docker build -f "$HERE/Dockerfile" -t "$PLG_IMAGE" "$ROOT" >/dev/null
 ensure_network
 
-EXTRA_ENV="regions: ${REGIONS[*]} | far: ap-ne(3), best: us-east(0) | repeats: $REPEATS | rate: $RATE/s | conns: $CONNS | val_size: $VAL_SIZE | warmup: ${WARMUP_S}s | duration: ${DURATION_S}s | snapshot_every: $SNAPSHOT_EVERY"
+EXTRA_ENV="regions: ${REGIONS[*]} | storage: $STORAGE_PROFILE | far: ap-ne(3), best: us-east(0) | repeats: $REPEATS | rate: $RATE/s | conns: $CONNS | val_size: $VAL_SIZE | warmup: ${WARMUP_S}s | duration: ${DURATION_S}s | snapshot_every: $SNAPSHOT_EVERY | auto_compact: $AUTO_COMPACT"
 describe_host "$ROOT" "$DATA_DIR" "$FS_TYPE" "$OUT_DIR/env.txt" "$EXTRA_ENV"
 
 netem_cmd() {
@@ -131,6 +136,11 @@ start_wan_cluster() {
   local order="3,0,1,2,4"
   [[ "$pinned" == "0" ]] && order="0,1,2,4,3"
 
+  local -a compact_args=()
+  if [[ -n "$AUTO_COMPACT" && "$AUTO_COMPACT" != "0" ]]; then
+    compact_args=(--auto-compaction-mode periodic --auto-compaction-retention "$AUTO_COMPACT")
+  fi
+
   if [[ "$sys" == "pelago" ]]; then
     local peers="" curls="" i
     for i in 0 1 2 3 4; do
@@ -138,14 +148,20 @@ start_wan_cluster() {
       curls+="${curls:+,}$i=http://$(replica_ip "$i"):2379"
     done
     for i in 0 1 2 3 4; do
+      local -a mount_args
+      if [[ "$STORAGE_PROFILE" == "tmpfs" ]]; then
+        mount_args=(--tmpfs "/data:rw,noexec,nosuid,size=4g")
+      else
+        mount_args=(-v "$DATA_DIR/n$i:/data")
+      fi
       docker run -d --rm \
         --name "plg-n$i" --network "$NET_NAME" --ip "$(replica_ip "$i")" \
-        --cpuset-cpus "${REPLICA_CPUS[$i]}" -v "$DATA_DIR/n$i:/data" "$PLG_IMAGE" \
+        --cpuset-cpus "${REPLICA_CPUS[$i]}" "${mount_args[@]}" "$PLG_IMAGE" \
         pelagod --id "$i" --cluster "plg-wan-bench" \
           --listen-client 0.0.0.0:2379 --listen-peer 0.0.0.0:2380 \
           --peers "$peers" --client-urls "$curls" --data-dir /data \
           --retransmit-ms 400 --hedge-max-ms 3000 --leader-order "$order" \
-          --snapshot-every "$SNAPSHOT_EVERY" >/dev/null
+          --snapshot-every "$SNAPSHOT_EVERY" "${compact_args[@]}" >/dev/null
     done
     apply_wan_shaping
     pelago_wait_ready 5
@@ -157,16 +173,22 @@ start_wan_cluster() {
     for i in 0 1 2 3 4; do
       local ip
       ip="$(replica_ip "$i")"
+      local -a mount_args
+      if [[ "$STORAGE_PROFILE" == "tmpfs" ]]; then
+        mount_args=(--tmpfs "/data:rw,noexec,nosuid,size=4g")
+      else
+        mount_args=(-v "$DATA_DIR/n$i:/data")
+      fi
       docker run -d --rm \
         --name "plg-n$i" --network "$NET_NAME" --ip "$ip" \
-        --cpuset-cpus "${REPLICA_CPUS[$i]}" -v "$DATA_DIR/n$i:/data" "$ETCD_IMAGE" \
+        --cpuset-cpus "${REPLICA_CPUS[$i]}" "${mount_args[@]}" "$ETCD_IMAGE" \
         /usr/local/bin/etcd --name "n$i" --data-dir /data \
           --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls "http://${ip}:2379" \
           --listen-peer-urls http://0.0.0.0:2380 --initial-advertise-peer-urls "http://${ip}:2380" \
           --initial-cluster "$ic" --initial-cluster-token plg-etcd-wan --initial-cluster-state new \
           --quota-backend-bytes 4294967296 \
           --heartbeat-interval "$hb" --election-timeout "$elec" \
-          --snapshot-count "$SNAPSHOT_EVERY" --log-level error >/dev/null
+          --snapshot-count "$SNAPSHOT_EVERY" "${compact_args[@]}" --log-level error >/dev/null
     done
     apply_wan_shaping
     etcd_wait_ready 5
@@ -180,7 +202,7 @@ RESULTS_FILE="$OUT_DIR/results.jsonl"
 run_wan_case() {
   local sys="$1" scen="$2" rep="$3"
   local pinned=3
-  [[ "$scen" == "calm-best" ]] && pinned=0
+  [[ "$scen" == "calm-best" || "$scen" == "large-wan" ]] && pinned=0
   start_wan_cluster "$sys" "$pinned"
 
   local t0_ms
@@ -190,22 +212,27 @@ run_wan_case() {
   probe_disk_window "$DATA_DIR" "$PROBE_CPUS" "$probe_start_ms" "$DURATION_S" "$probe_file" &
   local probe_pid=$!
 
-  local per_region=$((RATE / 5))
+  local rate_use="$RATE" val_sz="$VAL_SIZE"
+  if [[ "$scen" == "large-wan" ]]; then
+    rate_use="$LARGE_WAN_RATE"
+    val_sz=4096
+  fi
+  local per_region=$((rate_use / 5))
   local pids=() i fault_flag=()
-  [[ "$scen" != "calm" && "$scen" != "calm-best" ]] && fault_flag=(--fault-at "${FAULT_S}s")
+  [[ "$scen" != "calm" && "$scen" != "calm-best" && "$scen" != "large-wan" ]] && fault_flag=(--fault-at "${FAULT_S}s")
 
   for i in 0 1 2 3 4; do
     docker run --rm --name "plg-g$i" --network "$NET_NAME" --ip "$(gen_ip "$i")" --cpuset-cpus "$GEN_CPUS" "$PLG_IMAGE" \
       plg-bench \
         --system "$sys" --scenario "$scen" --region "${REGIONS[$i]}" --repeat "$rep" \
         --endpoints "$(replica_ip "$i"):2379" --mode open --op put --rate "$per_region" \
-        --conns "$CONNS" --val-size "$VAL_SIZE" --key-space "$KEY_SPACE" \
+        --conns "$CONNS" --val-size "$val_sz" --key-space "$KEY_SPACE" \
         --warmup "${WARMUP_S}s" --duration "${DURATION_S}s" --start-at-ms "$t0_ms" \
         --req-timeout 15s --seed $((rep * 10 + i + 1)) "${fault_flag[@]}" > "$OUT_DIR/r-${sys}-${scen}-r${rep}-${i}.json" &
     pids+=($!)
   done
 
-  if [[ "$scen" != "calm" && "$scen" != "calm-best" ]]; then
+  if [[ "$scen" != "calm" && "$scen" != "calm-best" && "$scen" != "large-wan" ]]; then
     sleep_until_ms $((probe_start_ms + FAULT_S * 1000))
     case "$scen" in
       crash) docker kill "plg-n$pinned" >/dev/null ;;
@@ -241,12 +268,14 @@ run_wan_case() {
   for pid in "${pids[@]}"; do wait "$pid"; done
   wait "$probe_pid" || true
 
-  local disk_json
+  local disk_json res_json
   disk_json="$(disk_probe_summary "$probe_file")"
+  res_json="$(sample_cluster_resources 5)"
   for i in 0 1 2 3 4; do
     local line
     line="$(cat "$OUT_DIR/r-${sys}-${scen}-r${rep}-${i}.json")"
-    python3 -c 'import json,sys; a=json.loads(sys.argv[1]); b=json.loads(sys.argv[2]); a.update(b); print(json.dumps(a))' "$line" "$disk_json" | tee -a "$RESULTS_FILE"
+    python3 -c 'import json,sys; a=json.loads(sys.argv[1]); [a.update(json.loads(s)) for s in sys.argv[2:]]; print(json.dumps(a))' \
+      "$line" "$disk_json" "$res_json" | tee -a "$RESULTS_FILE"
   done
 }
 
