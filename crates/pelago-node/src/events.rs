@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 
 use crate::transport::PeerFrame;
 use crate::wal::NodeSnapshot;
-use crate::{LeaseTtlReply, MemberInfo, NodeError, StatusInfo};
+use crate::{LeaseTtlReply, MemberInfo, NodeError, NodeMetrics, StatusInfo};
 
 /// Result returned by linearizable or fenced `Alarms` reads.
 pub(crate) type AlarmsReply = Result<(i64, Vec<(u64, u8)>), NodeError>;
@@ -68,6 +68,9 @@ pub(crate) enum Ev {
     },
     Status {
         reply: oneshot::Sender<StatusInfo>,
+    },
+    Metrics {
+        reply: oneshot::Sender<NodeMetrics>,
     },
     ExportSnapshot {
         reply: oneshot::Sender<Result<(i64, Bytes), NodeError>>,

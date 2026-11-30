@@ -78,6 +78,12 @@ impl Store {
         self.alarms.iter().any(|&(_, alarm)| alarm == 1)
     }
 
+    /// Number of currently active leases (O(1)).
+    #[must_use]
+    pub fn lease_count(&self) -> usize {
+        self.leases.len()
+    }
+
     /// Applies one committed [`Command`] deterministically.
     ///
     /// # Errors

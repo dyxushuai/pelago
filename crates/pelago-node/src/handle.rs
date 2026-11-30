@@ -9,7 +9,7 @@ use pelago_watch::{StreamId, WatchSink, WatchSpec};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::events::{Ev, ReadTask};
-use crate::{LeaseTtlReply, MemberInfo, NodeError, StatusInfo};
+use crate::{LeaseTtlReply, MemberInfo, NodeError, NodeMetrics, StatusInfo};
 
 /// Cloneable async handle to a running [`crate::ClusterNode`].
 #[derive(Clone, Debug)]
@@ -143,6 +143,15 @@ impl NodeHandle {
     /// Returns [`NodeError::Stopped`] if the node is shutting down.
     pub async fn status(&self) -> Result<StatusInfo, NodeError> {
         self.call_infallible(|reply| Ev::Status { reply }).await
+    }
+
+    /// Returns a point-in-time snapshot of node, MVCC, watch, and consensus metrics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeError::Stopped`] if the node is shutting down.
+    pub async fn metrics(&self) -> Result<NodeMetrics, NodeError> {
+        self.call_infallible(|reply| Ev::Metrics { reply }).await
     }
 
     /// Returns current revision and active `(member_id, alarm_type)` alarms (including local fencing).

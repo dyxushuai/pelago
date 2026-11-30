@@ -25,7 +25,7 @@ use crate::peer_table::PeerTable;
 use crate::snapshot_worker::{SnapJob, run_snapshot_worker};
 use crate::transport::PeerFrame;
 use crate::wal::{SnapshotStore, Wal, decode_node_snapshot};
-use crate::{NodeError, StatusInfo};
+use crate::{NodeError, NodeMetrics, StatusInfo};
 
 pub(crate) struct RuntimeConfig {
     pub(crate) cluster_id: [u8; 16],
@@ -178,6 +178,20 @@ impl ReplicaRuntime {
 
     pub(crate) fn now_ts(&self) -> Timestamp {
         Timestamp(self.start.elapsed().as_nanos() as u64)
+    }
+
+    fn node_role(&self, members: &[quepaxa::MemberView]) -> (u64, u64, bool, bool) {
+        let member_id = wire_member_id(self.cfg.id);
+        let is_learner = !self.replica.is_member();
+        let leader_id = if self.fenced {
+            0
+        } else {
+            members
+                .first()
+                .map_or(if is_learner { 0 } else { member_id }, |m| wire_member_id(m.id.0))
+        };
+        let is_leader = !self.fenced && !is_learner && member_id == leader_id;
+        (member_id, leader_id, is_leader, is_learner)
     }
 
     pub(crate) fn stop_workers(&mut self) {
@@ -408,21 +422,43 @@ impl ReplicaRuntime {
             }
             Ev::Status { reply } => {
                 let members = self.replica.members();
-                let leader_id = if self.fenced {
-                    0
-                } else {
-                    wire_member_id(members.first().map_or(self.cfg.id, |m| m.id.0))
-                };
+                let (member_id, leader_id, _, is_learner) = self.node_role(&members);
                 let _ = reply.send(StatusInfo {
                     cluster_id: wire_cluster_id(self.cfg.cluster_id),
-                    member_id: wire_member_id(self.cfg.id),
+                    member_id,
                     revision: self.store.revision(),
                     leader_id,
                     commit_index: self.replica.commit_index(),
                     applied_index: self.applied,
                     db_size_bytes: self.store.approx_size_bytes(),
                     fenced: self.fenced,
-                    is_learner: !self.replica.is_member(),
+                    is_learner,
+                });
+            }
+            Ev::Metrics { reply } => {
+                let members = self.replica.members();
+                let (member_id, leader_id, is_leader, is_learner) = self.node_role(&members);
+                let _ = reply.send(NodeMetrics {
+                    cluster_id: wire_cluster_id(self.cfg.cluster_id),
+                    member_id,
+                    leader_id,
+                    is_leader,
+                    is_learner,
+                    fenced: self.fenced,
+                    member_count: members.len(),
+                    revision: self.store.revision(),
+                    compacted_revision: self.store.compacted_revision(),
+                    db_size_bytes: self.store.approx_size_bytes(),
+                    quota_backend_bytes: self.cfg.quota_backend_bytes,
+                    active_leases: self.store.lease_count(),
+                    active_watches: self.watch_hub.len(),
+                    active_alarms: self.current_alarms().len(),
+                    nospace_alarm: self.store.has_nospace_alarm(),
+                    pending_writes: self.pending_writes.len(),
+                    pending_reads: self.pending_reads.len(),
+                    commit_index: self.replica.commit_index(),
+                    applied_index: self.applied,
+                    consensus: self.replica.metrics().clone(),
                 });
             }
             Ev::ExportSnapshot { reply } => {

@@ -9,6 +9,7 @@ mod fault;
 mod handle;
 mod lease_schedule;
 mod membership;
+mod metrics;
 mod peer_frame;
 mod peer_table;
 #[cfg(test)]
@@ -39,6 +40,7 @@ pub use crate::events::{wire_cluster_id, wire_member_id};
 pub use crate::fault::FaultController;
 use crate::fault::FaultState;
 pub use crate::handle::NodeHandle;
+pub use crate::metrics::{ConsensusMetrics, NodeMetrics};
 use crate::peer_table::PeerTable;
 use crate::runtime::{ReplicaRuntime, RuntimeConfig};
 pub use crate::tls::PeerTlsConfig;

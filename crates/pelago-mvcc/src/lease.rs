@@ -61,6 +61,10 @@ impl LeaseTable {
         self.next_epoch
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.leases.len()
+    }
+
     fn alloc_epoch(&mut self) -> u64 {
         let ep = self.next_epoch.max(1);
         self.next_epoch = ep.saturating_add(1);
