@@ -1,11 +1,13 @@
 //! Wire-compatible etcd v3 gRPC server exposing `KV`, `Watch`, `Lease`, `Cluster`,
-//! and `Maintenance` over a [`pelago_node::NodeHandle`], plus optional TLS/mTLS and HTTP health.
+//! and `Maintenance` over a [`pelago_node::NodeHandle`], plus optional TLS/mTLS, HTTP health,
+//! and Prometheus `/metrics`.
 
 mod cluster;
 mod convert;
 mod health;
 mod kv;
 mod lease;
+mod metrics;
 mod tls;
 mod watch;
 

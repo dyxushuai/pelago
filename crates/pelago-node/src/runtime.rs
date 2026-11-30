@@ -25,7 +25,7 @@ use crate::peer_table::PeerTable;
 use crate::snapshot_worker::{SnapJob, run_snapshot_worker};
 use crate::transport::PeerFrame;
 use crate::wal::{SnapshotStore, Wal, decode_node_snapshot};
-use crate::{NodeError, StatusInfo};
+use crate::{NodeError, NodeMetrics, StatusInfo};
 
 pub(crate) struct RuntimeConfig {
     pub(crate) cluster_id: [u8; 16],
@@ -423,6 +423,37 @@ impl ReplicaRuntime {
                     db_size_bytes: self.store.approx_size_bytes(),
                     fenced: self.fenced,
                     is_learner: !self.replica.is_member(),
+                });
+            }
+            Ev::Metrics { reply } => {
+                let members = self.replica.members();
+                let member_id = wire_member_id(self.cfg.id);
+                let leader_id = if self.fenced {
+                    0
+                } else {
+                    wire_member_id(members.first().map_or(self.cfg.id, |m| m.id.0))
+                };
+                let _ = reply.send(NodeMetrics {
+                    cluster_id: wire_cluster_id(self.cfg.cluster_id),
+                    member_id,
+                    leader_id,
+                    is_leader: !self.fenced && member_id == leader_id,
+                    is_learner: !self.replica.is_member(),
+                    fenced: self.fenced,
+                    member_count: members.len(),
+                    revision: self.store.revision(),
+                    compacted_revision: self.store.compacted_revision(),
+                    db_size_bytes: self.store.approx_size_bytes(),
+                    quota_backend_bytes: self.cfg.quota_backend_bytes,
+                    active_leases: self.store.lease_count(),
+                    active_watches: self.watch_hub.len(),
+                    active_alarms: self.current_alarms().len(),
+                    nospace_alarm: self.store.has_nospace_alarm(),
+                    pending_writes: self.pending_writes.len(),
+                    pending_reads: self.pending_reads.len(),
+                    commit_index: self.replica.commit_index(),
+                    applied_index: self.applied,
+                    consensus: self.replica.metrics().clone(),
                 });
             }
             Ev::ExportSnapshot { reply } => {

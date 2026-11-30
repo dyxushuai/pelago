@@ -20,7 +20,7 @@ The harness (`tests/kube-apiserver/kube_apiserver_test.go`) generates a fresh EC
 |---|---|
 | Cluster bootstrap & `/readyz` | All 31 `kube-apiserver` `/readyz?verbose` checks pass: `[+]etcd ok`, `[+]etcd-readiness ok`, `[+]informer-sync ok`, RBAC bootstrap roles (`ClusterRole`, `ClusterRoleBinding`, `Role`, `RoleBinding`), Priority & Fairness, API extensions / CRD informers, identity lease controller, API aggregator, OpenAPI/v3. |
 | Transport security | Full client mTLS (`--etcd-cafile`, `--etcd-certfile`, `--etcd-keyfile`) and peer mTLS across all 3 `pelagod` nodes; clients without a valid CA-signed cert are rejected during TLS handshake. |
-| Health endpoints | `pelagod --listen-health` serves HTTP `/health`, `/health?serializable=true`, `/livez`, and `/readyz` (`200 OK` when healthy with quorum; `503 Service Unavailable` when fenced or without quorum). |
+| Health endpoints | `pelagod --listen-health` serves HTTP `/health`, `/health?serializable=true`, `/livez`, `/readyz` (`200 OK` when healthy with quorum; `503 Service Unavailable` when fenced or without quorum), and Prometheus `/metrics`. |
 | Object CRUD & CAS | `Namespace`, `ServiceAccount`, `ConfigMap`, `Secret`, `Pod`, `coordination.k8s.io/v1` `Lease`: Create, Get, Update, Merge Patch, Delete; stale `resourceVersion` updates cleanly return `409 Conflict` via etcd `KV.Txn` compare-and-swap. |
 | Paginated `LIST` | `GET /api/v1/namespaces/.../configmaps?limit=2&continue=...` traverses all pages using `RangeRequest` `limit`, `more`, `count`, and `revision`. |
 | `WATCH` & Bookmarks | `GET .../configmaps?watch=true&resourceVersion=...&allowWatchBookmarks=true` receives `ADDED` and `DELETED` events gap-free over `Watch` streams with `ProgressNotify`. |
@@ -30,7 +30,6 @@ The harness (`tests/kube-apiserver/kube_apiserver_test.go`) generates a fresh EC
 
 ## Known Remaining Gaps (Pre-GA / Open-Source Gate)
 
-- **Dynamic cluster membership (`Cluster.MemberPromote`)**: Learners are not used in QuePaxa clusters (`MemberAdd` with `isLearner=true` and `MemberPromote` return `UNIMPLEMENTED`); voting `MemberAdd`, `MemberRemove`, and `MemberUpdate` are supported.
 - **etcd `Auth` service**: Not implemented; production Kubernetes deployments rely on mTLS client certificates for etcd authentication, which is supported.
 - **`Maintenance.MoveLeader`**: Not implemented (QuePaxa has leaderless / adaptive-leader consensus without Raft leader transfer).
 - **Watch `fragment` splitting**: Large single-revision watch responses are sent unfragmented (up to `MAX_ENCODING_MSG_BYTES = 64 MiB`).

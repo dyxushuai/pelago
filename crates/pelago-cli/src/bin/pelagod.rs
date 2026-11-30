@@ -36,7 +36,7 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:2380")]
     listen_peer: SocketAddr,
 
-    /// Optional HTTP health probe listen address (`/health`, `/livez`, `/readyz`).
+    /// Optional HTTP health & metrics listen address (`/health`, `/livez`, `/readyz`, `/metrics`).
     #[arg(long)]
     listen_health: Option<SocketAddr>,
 

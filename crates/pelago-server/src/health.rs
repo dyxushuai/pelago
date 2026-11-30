@@ -1,4 +1,4 @@
-//! Lightweight HTTP/1.1 `/health`, `/livez`, and `/readyz` probe server for `pelagod`.
+//! Lightweight HTTP/1.1 `/health`, `/livez`, `/readyz`, and Prometheus `/metrics` server for `pelagod`.
 
 use std::future::Future;
 use std::io;
@@ -13,11 +13,13 @@ use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 use tracing::debug;
 
+use crate::metrics::{PROMETHEUS_CONTENT_TYPE, render_prometheus};
+
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_REQ_BYTES: usize = 8192;
 const MAX_CONCURRENT_PROBES: usize = 128;
 
-/// Serves HTTP `/health`, `/livez`, and `/readyz` on `addr` until `shutdown` resolves.
+/// Serves HTTP `/health`, `/livez`, `/readyz`, and `/metrics` on `addr` until `shutdown` resolves.
 ///
 /// # Errors
 ///
@@ -30,7 +32,7 @@ where
     serve_health_incoming(listener, node, shutdown).await
 }
 
-/// Serves HTTP `/health`, `/livez`, and `/readyz` on an already-bound [`TcpListener`].
+/// Serves HTTP `/health`, `/livez`, `/readyz`, and `/metrics` on an already-bound [`TcpListener`].
 ///
 /// # Errors
 ///
@@ -170,6 +172,7 @@ async fn handle_conn(mut stream: TcpStream, node: NodeHandle) -> io::Result<()> 
         "/livez" => check_livez(&node).await,
         "/readyz" => check_readyz(&node, query).await,
         "/health" => check_health(&node, query).await,
+        "/metrics" => check_metrics(&node).await,
         _ => ("404 Not Found", "text/plain", "not found\n".to_owned()),
     };
 
@@ -205,6 +208,13 @@ async fn check_livez(node: &NodeHandle) -> (&'static str, &'static str, String) 
     match tokio::time::timeout(PROBE_TIMEOUT, node.status()).await {
         Ok(Ok(st)) if !st.fenced => ("200 OK", "text/plain", "ok\n".to_owned()),
         Ok(Ok(_)) => ("503 Service Unavailable", "text/plain", "replica fenced\n".to_owned()),
+        _ => ("503 Service Unavailable", "text/plain", "node unavailable\n".to_owned()),
+    }
+}
+
+async fn check_metrics(node: &NodeHandle) -> (&'static str, &'static str, String) {
+    match tokio::time::timeout(PROBE_TIMEOUT, node.metrics()).await {
+        Ok(Ok(m)) => ("200 OK", PROMETHEUS_CONTENT_TYPE, render_prometheus(&m)),
         _ => ("503 Service Unavailable", "text/plain", "node unavailable\n".to_owned()),
     }
 }
