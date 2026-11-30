@@ -22,15 +22,21 @@ fn write_counter(out: &mut String, name: &str, help: &str, val: u64) {
 /// Renders `m` in Prometheus text exposition format (`0.0.4`).
 #[must_use]
 pub(crate) fn render_prometheus(m: &NodeMetrics) -> String {
-    let mut out = String::with_capacity(4096);
+    let mut out = String::with_capacity(8192);
 
     let _ = writeln!(out, "# HELP pelago_node_info Static cluster and member identifiers.");
     let _ = writeln!(out, "# TYPE pelago_node_info gauge");
     let _ = writeln!(
         out,
-        "pelago_node_info{{cluster_id=\"{:016x}\",member_id=\"{:016x}\",leader_id=\"{:016x}\"}} 1",
-        m.cluster_id, m.member_id, m.leader_id
+        "pelago_node_info{{cluster_id=\"{:016x}\",member_id=\"{:016x}\"}} 1",
+        m.cluster_id, m.member_id
     );
+    let _ = writeln!(
+        out,
+        "# HELP pelago_node_leader_info Current preferred consensus leader ID (0000000000000000 when fenced or unknown)."
+    );
+    let _ = writeln!(out, "# TYPE pelago_node_leader_info gauge");
+    let _ = writeln!(out, "pelago_node_leader_info{{leader_id=\"{:016x}\"}} 1", m.leader_id);
 
     write_gauge(
         &mut out,
@@ -283,7 +289,7 @@ pub(crate) fn render_prometheus(m: &NodeMetrics) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     use pelago_node::{ConsensusMetrics, NodeMetrics};
 
@@ -291,10 +297,37 @@ mod tests {
 
     #[test]
     fn renders_valid_unique_prometheus_exposition() {
+        let mut consensus = ConsensusMetrics::default();
+        consensus.messages_rejected = 1;
+        consensus.retransmits = 2;
+        consensus.catch_up_retries = 3;
+        consensus.slots_decided = 4;
+        consensus.fast_path_decisions = 5;
+        consensus.corrupt_batches = 6;
+        consensus.forwarded = 7;
+        consensus.hedged = 8;
+        consensus.hedges_at_bound = 9;
+        consensus.forward_resends = 10;
+        consensus.forward_resent_bytes = (1u64 << 63) + 11;
+        consensus.stepped_aside = 12;
+        consensus.retained_slots = 13;
+        consensus.live_registers = 14;
+        consensus.suspicions = 15;
+        consensus.placement_moves = 16;
+        consensus.epoch = 17;
+        consensus.leader_position = 18;
+        consensus.data_sent = 19;
+        consensus.fetches = 20;
+        consensus.fetch_retries = 21;
+        consensus.fetches_served = 22;
+        consensus.parked_requests = 23;
+        consensus.in_flight_slots = 24;
+        consensus.pipeline_adjustments = 25;
+
         let sample = NodeMetrics {
             cluster_id: 0x0123_4567_89ab_cdef,
             member_id: 0xfedc_ba98_7654_3210,
-            leader_id: 0xfedc_ba98_7654_3210,
+            leader_id: 0x0000_0000_0000_0007,
             is_leader: true,
             is_learner: false,
             fenced: false,
@@ -311,12 +344,14 @@ mod tests {
             pending_reads: 0,
             commit_index: 41,
             applied_index: 41,
-            consensus: ConsensusMetrics::default(),
+            consensus,
         };
 
         let body = render_prometheus(&sample);
+        assert!(body.ends_with('\n'), "exposition must end with trailing newline");
+
         let mut helps = HashSet::new();
-        let mut types = HashSet::new();
+        let mut types = HashMap::new();
         let mut samples = HashSet::new();
 
         for line in body.lines() {
@@ -328,23 +363,36 @@ mod tests {
                 let name = parts.next().expect("metric name");
                 let kind = parts.next().expect("metric type");
                 assert!(matches!(kind, "gauge" | "counter"), "unexpected type {kind}");
-                assert!(types.insert(name.to_owned()), "duplicate TYPE for {name}");
+                if kind == "counter" {
+                    assert!(name.ends_with("_total"), "counter {name} must end with _total");
+                } else {
+                    assert!(!name.ends_with("_total"), "gauge {name} must not end with _total");
+                }
+                assert!(
+                    types.insert(name.to_owned(), kind.to_owned()).is_none(),
+                    "duplicate TYPE for {name}"
+                );
             } else {
                 assert!(!line.is_empty(), "unexpected blank line");
                 let (lhs, val) = line.rsplit_once(' ').expect("metric value separator");
-                val.parse::<i64>().expect("numeric value");
+                let parsed: f64 = val.parse().expect("numeric Prometheus float value");
+                assert!(parsed.is_finite(), "metric value must be finite: {line}");
                 let name = lhs.split('{').next().expect("sample metric name");
                 assert!(samples.insert(name.to_owned()), "duplicate sample for {name}");
             }
         }
 
-        assert_eq!(helps, types);
-        assert_eq!(types, samples);
+        let type_names: HashSet<String> = types.keys().cloned().collect();
+        assert_eq!(helps, type_names);
+        assert_eq!(type_names, samples);
         assert!(body.contains(
-            "pelago_node_info{cluster_id=\"0123456789abcdef\",member_id=\"fedcba9876543210\",leader_id=\"fedcba9876543210\"} 1\n"
+            "pelago_node_info{cluster_id=\"0123456789abcdef\",member_id=\"fedcba9876543210\"} 1\n"
         ));
+        assert!(body.contains("pelago_node_leader_info{leader_id=\"0000000000000007\"} 1\n"));
         assert!(body.contains("pelago_mvcc_revision 42\n"));
         assert!(body.contains("pelago_watch_active_watchers 5\n"));
         assert!(body.contains("pelago_mvcc_active_leases 2\n"));
+        assert!(body.contains("pelago_consensus_forward_resent_bytes_total 9223372036854775819\n"));
+        assert!(body.contains("pelago_consensus_pipeline_adjustments_total 25\n"));
     }
 }

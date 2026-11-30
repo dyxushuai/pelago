@@ -156,10 +156,11 @@ async fn handle_conn(mut stream: TcpStream, node: NodeHandle) -> io::Result<()> 
     }
 
     if method != "GET" && method != "HEAD" {
-        return write_response(
+        return write_response_with_headers(
             &mut stream,
             "405 Method Not Allowed",
             "text/plain",
+            "Allow: GET, HEAD\r\n",
             "method not allowed\n",
             false,
         )
@@ -271,8 +272,19 @@ async fn write_response(
     body: &str,
     is_head: bool,
 ) -> io::Result<()> {
+    write_response_with_headers(stream, status, content_type, "", body, is_head).await
+}
+
+async fn write_response_with_headers(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    extra_headers: &str,
+    body: &str,
+    is_head: bool,
+) -> io::Result<()> {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\n{extra_headers}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     tokio::time::timeout(PROBE_TIMEOUT, async {

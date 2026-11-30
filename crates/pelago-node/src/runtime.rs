@@ -180,6 +180,20 @@ impl ReplicaRuntime {
         Timestamp(self.start.elapsed().as_nanos() as u64)
     }
 
+    fn node_role(&self, members: &[quepaxa::MemberView]) -> (u64, u64, bool, bool) {
+        let member_id = wire_member_id(self.cfg.id);
+        let is_learner = !self.replica.is_member();
+        let leader_id = if self.fenced {
+            0
+        } else {
+            members
+                .first()
+                .map_or(if is_learner { 0 } else { member_id }, |m| wire_member_id(m.id.0))
+        };
+        let is_leader = !self.fenced && !is_learner && member_id == leader_id;
+        (member_id, leader_id, is_leader, is_learner)
+    }
+
     pub(crate) fn stop_workers(&mut self) {
         self.flush_pending_disk();
         self.peers.shutdown_all();
@@ -408,37 +422,28 @@ impl ReplicaRuntime {
             }
             Ev::Status { reply } => {
                 let members = self.replica.members();
-                let leader_id = if self.fenced {
-                    0
-                } else {
-                    wire_member_id(members.first().map_or(self.cfg.id, |m| m.id.0))
-                };
+                let (member_id, leader_id, _, is_learner) = self.node_role(&members);
                 let _ = reply.send(StatusInfo {
                     cluster_id: wire_cluster_id(self.cfg.cluster_id),
-                    member_id: wire_member_id(self.cfg.id),
+                    member_id,
                     revision: self.store.revision(),
                     leader_id,
                     commit_index: self.replica.commit_index(),
                     applied_index: self.applied,
                     db_size_bytes: self.store.approx_size_bytes(),
                     fenced: self.fenced,
-                    is_learner: !self.replica.is_member(),
+                    is_learner,
                 });
             }
             Ev::Metrics { reply } => {
                 let members = self.replica.members();
-                let member_id = wire_member_id(self.cfg.id);
-                let leader_id = if self.fenced {
-                    0
-                } else {
-                    wire_member_id(members.first().map_or(self.cfg.id, |m| m.id.0))
-                };
+                let (member_id, leader_id, is_leader, is_learner) = self.node_role(&members);
                 let _ = reply.send(NodeMetrics {
                     cluster_id: wire_cluster_id(self.cfg.cluster_id),
                     member_id,
                     leader_id,
-                    is_leader: !self.fenced && member_id == leader_id,
-                    is_learner: !self.replica.is_member(),
+                    is_leader,
+                    is_learner,
                     fenced: self.fenced,
                     member_count: members.len(),
                     revision: self.store.revision(),
