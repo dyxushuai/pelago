@@ -245,19 +245,29 @@ Controlled `40k put/s` isolation runs (`2 s` warmup + `10 s` measured, `256 B` v
    - Consensus itself stayed on the fast path (`fast_path_decisions == slots_decided`, `stepped_aside == 0`, `hedged == 0` outside compaction bursts); decoupled `Body::Data` (`inline_batch_bytes = 1024`) caused minor follower `RecordRequest` parking (`43–783` over `18k–242k` slots) without driving 100 ms stalls.
    - Whenever any pause (snapshot CoW + `wal.replace()`, synchronous compaction, or shared host `ext4` writeback stall) exceeds `4,096 / 40,000 = 102.4 ms`, `plg-bench`'s open-loop semaphore fills and counts subsequent arrivals as `unanswered`.
 
-### Recommended Follow-Up Mitigations
+### Post-Fix Controlled Verification (Chunked `KeyHistory` + `RevKeys` + Adaptive `Store::compact()`)
 
-- Replace per-key `Arc<KeyHistory>` whole-vector CoW with an append-only chunked/persistent revision log (or snapshot by revision watermark without mutating existing history chunks) so `snapshot_view()` never triggers `Arc::make_mut` full-history clones on the hot path.
+After replacing whole-vector `Arc<KeyHistory>` CoW with 32-entry sealed chunks, inline single-key `RevKeys`, and adaptive compaction pruning (keeping the identical `--snapshot-every 10000` / `--auto-compaction 10s` flags and `2 s` warmup + `10 s` run parameters):
+
+| Post-Fix Controlled Case (`40,000 put/s`, 3-node LAN) | p50 | p95 | p99 | p99.9 | max | Unanswered | Errors | Baseline (`b8f8013`) p99 -> Now |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `tmpfs` + `--snapshot-every 10000` (snap only) | 2.26 ms | 9.42 ms | **13.57 ms** | **19.48 ms** | **42.50 ms** | **0** | 0 | `101.27` -> **`13.57 ms`** (**7.5×**, unans `2,145 -> 0`) |
+| `tmpfs` + `--auto-compaction 10s` (compact only) | 1.09 ms | 6.31 ms | **10.40 ms** | **17.43 ms** | **25.69 ms** | **0** | 0 | `16.13` -> **`10.40 ms`** (`max 68.16 -> 25.69 ms`) |
+| `tmpfs` + `--snapshot-every 10000` + `--auto-compaction 10s` | 2.09 ms | 10.00 ms | **21.18 ms** | 121.00 ms | 153.06 ms | **0** | 0 | `101.02` (5-rep) -> **`21.18 ms`** (**4.8×**) |
+| `disk` + `--snapshot-every 10000` + `--auto-compaction 10s` | 9.39 ms | 15.82 ms | **25.41 ms** | **40.75 ms** | **51.20 ms** | **0** | 0 | `35.88` -> **`25.41 ms`** (`max 77.16 -> 51.20 ms`) |
+
+Microbench `--release` (`compact_100_revs_10k_ms`) also dropped from `3.880 ms` to **`0.805 ms`** (`4.8×`). Notice `tmpfs` with overlapping snapshots + compaction still exhibits a `121.00 ms` p99.9 / `153.06 ms` max tail when snapshot/WAL replacement and compaction coincide under `40k/s`; the remaining architectural follow-ups are:
+
 - Trigger snapshots by **applied revisions / WAL bytes** (or floor with a minimum wall-clock interval) rather than raw consensus slot count alone, and rotate WAL segments atomically instead of blocking `disk_writer` on a full `wal.replace()`.
-- Bound per-tick `Store::compact()` work (incremental batched key pruning across event-loop ticks) so large compactions cannot pause the consensus loop for >10 ms.
+- Bound per-tick `Store::compact()` work (incremental batched key pruning across event-loop ticks) so overlapping compaction/snapshot bursts cannot spike p99.9 above `20 ms`.
 
 ---
 
 ## Key Takeaways
 
 1. **Multi-region WAN dominance (`0` errors on all surviving regions across all 7 scenarios × 5 repeats):** Across `calm`, `calm-best`, `crash`, `jitter`, `large-wan`, `partition`, and `slow`, `pelago` completed **100% of offered writes on every healthy region with zero errors**, cutting worst-region p99 by **1.5×–22.3×** vs `etcd` / `etcd-tuned` — most dramatically on **`large-wan` (4 KiB values)**: `337.4 ms` p99 / `0` errors vs `etcd` `6,934.3 ms` / `1,864` errors and `etcd-tuned` `7,520.7 ms` / `1,019` errors, while using **3× less disk** (`338 MiB` vs `1,007–1,016 MiB`).
-2. **LAN `disk` & `tmpfs` throughput and tail latency:** On `disk`, `pelago` beats `etcd v3.7.2` on steady `put` (`+43%`, `p99 -48%`), `range` (`+69%`), `txn-put` (`+47%`), `steady-large-put` (`+48%`, `p99 -78%`, Cold RTO `1.84 s` vs `2.33 s`), `steady-large-range` (`+44%`), `watch-fanout` (`Watch p99.9` `34.6 ms` vs `90.4 ms`), `lease-churn` (`p99` `27.5 ms` vs `313.6 ms`, `0` errors), and open-loop `put` across `2k–40k/s` (`10k`: `13.8 ms` vs `45.5 ms`; `20k`: `16.2 ms` vs `100.6 ms`; `40k`: `61.9 ms` vs `182.7 ms`).
+2. **LAN `disk` & `tmpfs` throughput and tail latency:** On `disk`, `pelago` beats `etcd v3.7.2` on steady `put` (`+43%`, `p99 -48%`), `range` (`+69%`), `txn-put` (`+47%`), `steady-large-put` (`+48%`, `p99 -78%`, Cold RTO `1.84 s` vs `2.33 s`), `steady-large-range` (`+44%`), `watch-fanout` (`Watch p99.9` `34.6 ms` vs `90.4 ms`), `lease-churn` (`p99` `27.5 ms` vs `313.6 ms`, `0` errors), and open-loop `put` across `2k–40k/s` (`10k`: `13.8 ms` vs `45.5 ms`; `20k`: `16.2 ms` vs `100.6 ms`; `40k`: `61.9 ms` vs `182.7 ms`, down to `25.4 ms` p99 in post-fix controlled `disk` verification).
 3. **Honest trade-offs to track:**
    - **Memory (`RSS Max`):** Because `pelago-mvcc` keeps MVCC history in memory until compacted, write-heavy workloads use higher RSS than `etcd`'s disk-backed `bbolt` (e.g., `load-put 40k/s` `disk`: `604.5 MiB` vs `126.9 MiB`; `steady-large-put` `disk`: `491.8 MiB` vs `130.4 MiB`), while using **35%–97% less disk space** across all disk benchmarks.
    - **LAN `partition` tail variance:** While `pelago` incurred `0` errors on LAN `partition` (vs `4,073` on `etcd` and `691` on `etcd-tuned`), median p99 was `600.41 ms` (range `12.49–2,151.56 ms`) during leader-partition/heal handover; `crash` (`15.92 ms` p99, `105 ms` gap, `0` errors) and `far-leader` (`117.80 ms` p99, `181 ms` gap, `0` errors) outperformed both `etcd` configs cleanly.
-   - **`40k put/s` snapshot CoW tail:** Eliminating the `Arc::make_mut` snapshot CoW storm and synchronous `compact()` burst identified in Part 4 is the clear next engineering target for sub-20 ms p99 at `40k+ put/s`.
+   - **`40k put/s` overlap tail:** Chunked `KeyHistory` + `RevKeys` cut `tmpfs` snap-only `40k put/s` p99 `7.5×` (`101.27 -> 13.57 ms`, `0` unanswered); bounded incremental compaction and WAL segment rotation remain the final step to eliminate the `121 ms` p99.9 spike when snapshots and compaction overlap.

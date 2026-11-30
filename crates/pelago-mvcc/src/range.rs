@@ -161,7 +161,7 @@ impl Store {
         hasher.update(b"pelago-mvcc-hashkv-v1");
         hasher.update(&self.compacted_rev.to_le_bytes());
         for (key, hist) in &self.keys {
-            for (r, entry) in hist.entries() {
+            for (r, entry) in hist.iter_entries() {
                 if r.main > target_rev {
                     break;
                 }
@@ -234,7 +234,7 @@ fn materialize_kv(kv: &KeyValue, keys_only: bool) -> KeyValue {
 }
 
 fn collect_streaming<'a>(
-    iter: impl Iterator<Item = &'a std::sync::Arc<crate::key_index::KeyHistory>>,
+    iter: impl Iterator<Item = &'a crate::key_index::KeyHistory>,
     revision: i64,
     target_rev: i64,
     req: &RangeReq,
