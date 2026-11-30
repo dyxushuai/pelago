@@ -1,8 +1,7 @@
 //! Core MVCC [`Store`] implementation: reads, mutations, compaction, leases, and event replay.
 
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 
@@ -10,7 +9,7 @@ use crate::command::{
     Applied, Command, CompactReq, DeleteRangeReq, DeleteRangeResp, LeaseChange, MemberMeta, PutReq,
     PutResp, Reply,
 };
-use crate::key_index::KeyHistory;
+use crate::key_index::{KeyHistory, RevKeys};
 use crate::lease::{LeaseInfo, LeaseTable};
 use crate::types::{Error, EventKind, KeyRange, KeyValue, MvccEvent, Revision};
 
@@ -19,9 +18,9 @@ use crate::types::{Error, EventKind, KeyRange, KeyValue, MvccEvent, Revision};
 pub struct Store {
     pub(crate) revision: i64,
     pub(crate) compacted_rev: i64,
-    pub(crate) keys: BTreeMap<Bytes, Arc<KeyHistory>>,
+    pub(crate) keys: BTreeMap<Bytes, KeyHistory>,
     /// Keys touched at each main revision `>= compacted_rev`, for fast historical watch replay.
-    pub(crate) rev_index: BTreeMap<i64, Vec<Bytes>>,
+    pub(crate) rev_index: BTreeMap<i64, RevKeys>,
     pub(crate) leases: LeaseTable,
     pub(crate) alarms: BTreeSet<(u64, u8)>,
     pub(crate) member_meta: BTreeMap<u32, MemberMeta>,
@@ -52,6 +51,10 @@ impl Store {
             pending_reconfigs: Vec::new(),
             approx_bytes: 0,
         }
+    }
+
+    fn ok_applied(revision: i64, reply: Reply, events: Vec<MvccEvent>) -> Applied {
+        Applied { revision, reply, events, lease_change: None, compacted_rev: None }
     }
 
     /// Current global revision (starts at `1`).
@@ -101,13 +104,7 @@ impl Store {
                 let next_rev = self.revision + 1;
                 let (resp, ev) = self.put_at(req, next_rev, 0)?;
                 self.revision = next_rev;
-                Ok(Applied {
-                    revision: self.revision,
-                    reply: Reply::Put(resp),
-                    events: vec![ev],
-                    lease_change: None,
-                    compacted_rev: None,
-                })
+                Ok(Self::ok_applied(self.revision, Reply::Put(resp), vec![ev]))
             }
             Command::DeleteRange(req) => {
                 if req.key.is_empty() {
@@ -115,39 +112,26 @@ impl Store {
                 }
                 let range = KeyRange::new(req.key.clone(), req.range_end.clone());
                 if self.live_kvs_in_range(&range).is_empty() {
-                    return Ok(Applied {
+                    let resp = DeleteRangeResp {
                         revision: self.revision,
-                        reply: Reply::DeleteRange(DeleteRangeResp {
-                            revision: self.revision,
-                            deleted: 0,
-                            prev_kvs: Vec::new(),
-                        }),
-                        events: Vec::new(),
-                        lease_change: None,
-                        compacted_rev: None,
-                    });
+                        deleted: 0,
+                        prev_kvs: Vec::new(),
+                    };
+                    return Ok(Self::ok_applied(
+                        self.revision,
+                        Reply::DeleteRange(resp),
+                        Vec::new(),
+                    ));
                 }
                 let next_rev = self.revision + 1;
                 let mut sub = 0;
                 let (resp, events) = self.delete_range_at(req, next_rev, &mut sub)?;
                 self.revision = next_rev;
-                Ok(Applied {
-                    revision: self.revision,
-                    reply: Reply::DeleteRange(resp),
-                    events,
-                    lease_change: None,
-                    compacted_rev: None,
-                })
+                Ok(Self::ok_applied(self.revision, Reply::DeleteRange(resp), events))
             }
             Command::Txn(req) => {
                 let (resp, events) = self.eval_txn(req)?;
-                Ok(Applied {
-                    revision: self.revision,
-                    reply: Reply::Txn(resp),
-                    events,
-                    lease_change: None,
-                    compacted_rev: None,
-                })
+                Ok(Self::ok_applied(self.revision, Reply::Txn(resp), events))
             }
             Command::Compact(CompactReq { revision }) => {
                 self.compact(*revision)?;
@@ -312,7 +296,7 @@ impl Store {
         let mut batches = Vec::new();
         for (&rev, keys) in self.rev_index.range(start_rev..=self.revision) {
             let mut rev_events = Vec::new();
-            for key in keys {
+            for key in keys.as_slice() {
                 if !range.matches(key) {
                     continue;
                 }
@@ -393,14 +377,25 @@ impl Store {
         let added_bytes = (if is_new_key { req.key.len() } else { 0 })
             .saturating_add(48)
             .saturating_add(kv.value.len());
-        Arc::make_mut(self.keys.entry(req.key.clone()).or_default())
+        self.keys
+            .entry(req.key.clone())
+            .or_default()
             .push_put(Revision::new(main_rev, sub_rev), kv.clone());
         self.approx_bytes = self.approx_bytes.saturating_add(added_bytes);
-        self.rev_index.entry(main_rev).or_default().push(req.key.clone());
+        self.record_rev_key(main_rev, req.key.clone());
 
         let event = MvccEvent { kind: EventKind::Put, kv, prev_kv: prev.clone() };
         let resp = PutResp { revision: main_rev, prev_kv: if req.prev_kv { prev } else { None } };
         Ok((resp, event))
+    }
+
+    fn record_rev_key(&mut self, main_rev: i64, key: Bytes) {
+        match self.rev_index.entry(main_rev) {
+            Entry::Vacant(v) => {
+                v.insert(RevKeys::One(key));
+            }
+            Entry::Occupied(mut o) => o.get_mut().push(key),
+        }
     }
 
     pub(crate) fn delete_range_at(
@@ -431,10 +426,10 @@ impl Store {
 
     fn record_delete(&mut self, prev: KeyValue, main_rev: i64, sub: i64) -> MvccEvent {
         if let Some(hist) = self.keys.get_mut(&prev.key) {
-            Arc::make_mut(hist).push_delete(Revision::new(main_rev, sub));
+            hist.push_delete(Revision::new(main_rev, sub));
             self.approx_bytes = self.approx_bytes.saturating_add(48);
         }
-        self.rev_index.entry(main_rev).or_default().push(prev.key.clone());
+        self.record_rev_key(main_rev, prev.key.clone());
         let kv = KeyValue {
             key: prev.key.clone(),
             create_revision: 0,
@@ -472,20 +467,17 @@ impl Store {
         self.compacted_rev = rev;
         let kept = self.rev_index.split_off(&rev);
         let evicted = std::mem::replace(&mut self.rev_index, kept);
-        let touched: HashSet<Bytes> = evicted.into_values().flatten().collect();
         let mut reclaimed = 0usize;
-        for key in touched {
-            let Entry::Occupied(mut entry) = self.keys.entry(key) else { continue };
-            if !entry.get().needs_compact(rev) {
-                continue;
-            }
-            let before = entry.get().entries_approx_bytes();
-            let empty = Arc::make_mut(entry.get_mut()).compact(rev);
-            reclaimed =
-                reclaimed.saturating_add(before.saturating_sub(entry.get().entries_approx_bytes()));
-            if empty {
-                reclaimed = reclaimed.saturating_add(entry.key().len());
-                entry.remove();
+        if evicted.len() * 2 >= self.keys.len() {
+            self.keys.retain(|k, h| h.compact_for_key(k.len(), rev, &mut reclaimed));
+        } else {
+            for key in RevKeys::collect_set(evicted.into_values()) {
+                if let Entry::Occupied(mut e) = self.keys.entry(key) {
+                    let klen = e.key().len();
+                    if !e.get_mut().compact_for_key(klen, rev, &mut reclaimed) {
+                        e.remove();
+                    }
+                }
             }
         }
         self.approx_bytes = self.approx_bytes.saturating_sub(reclaimed);

@@ -1,14 +1,13 @@
 //! Binary snapshot codec for [`Store`] with magic header and CRC32 integrity verification.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use thiserror::Error;
 
 use crate::codec::Reader;
 use crate::command::MemberMeta;
-use crate::key_index::{KeyHistory, VersionEntry};
+use crate::key_index::{KeyHistory, RevKeys, VersionEntry};
 use crate::lease::{LeaseRecord, LeaseTable};
 use crate::store::Store;
 use crate::types::{Error, KeyValue, Revision};
@@ -21,7 +20,7 @@ pub const SNAPSHOT_MAGIC: &[u8; 8] = b"PLGSNAP\x05";
 pub struct StoreSnapshot {
     pub(crate) revision: i64,
     pub(crate) compacted_rev: i64,
-    pub(crate) keys: BTreeMap<Bytes, Arc<KeyHistory>>,
+    pub(crate) keys: BTreeMap<Bytes, KeyHistory>,
     pub(crate) leases: LeaseTable,
     pub(crate) alarms: BTreeSet<(u64, u8)>,
     pub(crate) member_meta: BTreeMap<u32, MemberMeta>,
@@ -113,9 +112,8 @@ pub fn encode_snapshot_body_into(snap: &StoreSnapshot, buf: &mut BytesMut) {
     buf.put_u32_le(u32::try_from(snap.keys.len()).expect("too many keys"));
     for (key, hist) in &snap.keys {
         put_bytes(buf, key);
-        let entries = hist.entries();
-        buf.put_u32_le(u32::try_from(entries.len()).expect("too many history entries"));
-        for (rev, entry) in entries {
+        buf.put_u32_le(u32::try_from(hist.len()).expect("too many history entries"));
+        for (rev, entry) in hist.iter_entries() {
             buf.put_i64_le(rev.main);
             buf.put_i64_le(rev.sub);
             match entry {
@@ -267,7 +265,7 @@ pub fn decode_snapshot_body(body: &[u8]) -> Result<Store, SnapshotError> {
         let hist = KeyHistory::from_entries(entries);
         approx_bytes =
             approx_bytes.saturating_add(key.len()).saturating_add(hist.entries_approx_bytes());
-        keys.insert(key, Arc::new(hist));
+        keys.insert(key, hist);
     }
     let alarm_count = r.u32()? as usize;
     let mut alarms = BTreeSet::new();
@@ -309,9 +307,12 @@ pub fn decode_snapshot_body(body: &[u8]) -> Result<Store, SnapshotError> {
 
     // Reconstruct rev_index in exact (main, sub) order.
     rev_entries.sort_unstable_by_key(|(rev, _)| *rev);
-    let mut rev_index: BTreeMap<i64, Vec<Bytes>> = BTreeMap::new();
+    let mut rev_index: BTreeMap<i64, RevKeys> = BTreeMap::new();
     for (rev, key) in rev_entries {
-        rev_index.entry(rev.main).or_default().push(key);
+        rev_index
+            .entry(rev.main)
+            .and_modify(|rk| rk.push(key.clone()))
+            .or_insert(RevKeys::One(key));
     }
 
     Ok(Store {
