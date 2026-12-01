@@ -62,7 +62,7 @@ pub struct NodeConfig {
     pub client_urls: HashMap<u32, String>,
     /// Local TCP address for peer consensus traffic.
     pub listen_peer: SocketAddr,
-    /// Local data directory for `records.log` and `snapshot.bin`.
+    /// Local data directory for WAL segments (`wal-*.log`) and snapshots (`snapshot.bin`).
     pub data_dir: PathBuf,
     /// Take an application snapshot and compact the consensus log every N slots (`0` disables auto-snapshot).
     pub snapshot_every: u64,
