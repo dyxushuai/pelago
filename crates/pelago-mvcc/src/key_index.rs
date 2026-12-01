@@ -1,7 +1,6 @@
 //! Per-key chunked MVCC version history with CoW-free snapshot sealing, O(chunks) compaction,
 //! and historical point lookup.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -9,6 +8,8 @@ use bytes::Bytes;
 use crate::types::{EventKind, KeyValue, MvccEvent, Revision};
 
 const CHUNK_SIZE: usize = 32;
+
+pub(crate) type HistoryChunk = Arc<Vec<(Revision, VersionEntry)>>;
 
 /// Compact per-revision key list avoiding a heap `Vec` allocation for single-key revisions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,19 +34,6 @@ impl RevKeys {
             Self::One(key) => std::slice::from_ref(key),
             Self::Many(vec) => vec.as_slice(),
         }
-    }
-
-    pub(crate) fn collect_set(iter: impl Iterator<Item = Self>) -> HashSet<Bytes> {
-        let mut set = HashSet::new();
-        for keys in iter {
-            match keys {
-                Self::One(k) => {
-                    set.insert(k);
-                }
-                Self::Many(ks) => set.extend(ks),
-            }
-        }
-        set
     }
 }
 
@@ -269,12 +257,13 @@ impl KeyHistory {
         key_len: usize,
         rev: i64,
         reclaimed: &mut usize,
+        garbage: &mut Vec<HistoryChunk>,
     ) -> bool {
         if !self.needs_compact(rev) {
             return true;
         }
         let before = self.approx_bytes;
-        let empty = self.compact(rev);
+        let empty = self.compact(rev, garbage);
         *reclaimed = reclaimed.saturating_add(before.saturating_sub(self.approx_bytes));
         if empty {
             *reclaimed = reclaimed.saturating_add(key_len);
@@ -282,9 +271,9 @@ impl KeyHistory {
         !empty
     }
 
-    /// Compacts history strictly below `compact_rev`, dropping whole sealed chunks in O(chunks).
+    /// Compacts history strictly below `compact_rev`, moving dropped chunks into `garbage`.
     /// Returns `true` if no entries remain and the key can be removed.
-    pub(crate) fn compact(&mut self, compact_rev: i64) -> bool {
+    pub(crate) fn compact(&mut self, compact_rev: i64, garbage: &mut Vec<HistoryChunk>) -> bool {
         if let Some(&(first, _)) = self.tail.first()
             && first.main < compact_rev
         {
@@ -293,15 +282,18 @@ impl KeyHistory {
                 VersionEntry::Put(_) => split - 1,
                 VersionEntry::Delete { .. } => split,
             };
-            self.sealed.clear();
+            garbage.append(&mut self.sealed);
             if keep_from >= self.tail.len() {
-                self.tail = Arc::new(Vec::new());
+                if !self.tail.is_empty() {
+                    garbage.push(std::mem::take(&mut self.tail));
+                }
                 self.approx_bytes = 0;
                 self.total_entries = 0;
                 return true;
             }
             if keep_from > 0 {
-                self.tail = Arc::new(self.tail[keep_from..].to_vec());
+                let rem = Arc::new(self.tail[keep_from..].to_vec());
+                garbage.push(std::mem::replace(&mut self.tail, rem));
             }
             self.recount();
             return self.total_entries == 0;
@@ -320,6 +312,7 @@ impl KeyHistory {
                 for (_, e) in c.iter() {
                     drained_bytes = drained_bytes.saturating_add(entry_bytes(e));
                 }
+                garbage.push(c);
             }
         }
         let chunk = &self.sealed[0];
@@ -334,6 +327,7 @@ impl KeyHistory {
             for (_, e) in removed.iter() {
                 drained_bytes = drained_bytes.saturating_add(entry_bytes(e));
             }
+            garbage.push(removed);
         } else if keep_from > 0 {
             for (_, e) in &chunk[..keep_from] {
                 drained_bytes = drained_bytes.saturating_add(entry_bytes(e));
@@ -401,9 +395,11 @@ mod tests {
 
         // Compaction across sealed chunks keeps the single latest Put below compact_rev.
         let compact_rev = CHUNK_SIZE as i64 + 4;
+        let mut garbage = Vec::new();
         assert!(hist.needs_compact(compact_rev));
-        assert!(!hist.compact(compact_rev));
+        assert!(!hist.compact(compact_rev, &mut garbage));
         assert!(!hist.needs_compact(compact_rev));
+        assert!(!garbage.is_empty());
         assert_eq!(hist.len(), 4);
         assert!(hist.get_at(compact_rev - 2).is_none());
         assert_eq!(hist.get_at(compact_rev - 1).unwrap().mod_revision, CHUNK_SIZE as i64 + 3);

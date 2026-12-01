@@ -1,6 +1,7 @@
 //! Dedicated WAL writer thread upholding structural persist-before-send, isolated from
 //! background snapshot encoding and disk I/O.
 
+use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 
 use bytes::Bytes;
@@ -11,7 +12,44 @@ use tracing::error;
 use crate::events::DiskDone;
 use crate::fault::FaultState;
 use crate::peer_table::PeerTable;
+use crate::runtime::ReplicaRuntime;
+use crate::snapshot_worker::SnapJob;
 use crate::wal::{SnapshotStore, Wal};
+
+pub(crate) struct PendingPersist {
+    pub(crate) id: PersistId,
+    pub(crate) records: Vec<Bytes>,
+    pub(crate) then: Vec<Outbound>,
+}
+
+impl ReplicaRuntime {
+    pub(crate) fn queue_persist(
+        &mut self,
+        id: PersistId,
+        records: Vec<Bytes>,
+        then: Vec<Outbound>,
+        replace: bool,
+    ) {
+        if replace {
+            self.flush_pending_disk();
+            let _ = self.disk_tx.send(DiskJob::Persist { id, records, then, replace: true });
+            return;
+        }
+        if let Some(pending) = &mut self.pending_disk {
+            pending.id = id;
+            pending.records.extend(records);
+            pending.then.extend(then);
+        } else {
+            self.pending_disk = Some(PendingPersist { id, records, then });
+        }
+    }
+
+    pub(crate) fn flush_pending_disk(&mut self) {
+        if let Some(PendingPersist { id, records, then }) = self.pending_disk.take() {
+            let _ = self.disk_tx.send(DiskJob::Persist { id, records, then, replace: false });
+        }
+    }
+}
 
 pub(crate) enum DiskJob {
     SavePeerSnapshot { through: u64, bytes: Bytes },
@@ -25,6 +63,7 @@ pub(crate) fn run_disk_writer(
     mut wal: Wal,
     snapshots: SnapshotStore,
     rx: std_mpsc::Receiver<DiskJob>,
+    snap_tx: std_mpsc::Sender<SnapJob>,
     peers: PeerTable,
     disk_done_tx: mpsc::UnboundedSender<DiskDone>,
     fault: FaultState,
@@ -43,6 +82,7 @@ pub(crate) fn run_disk_writer(
             .any(|j| matches!(j, DiskJob::Persist { .. } | DiskJob::SavePeerSnapshot { .. }));
         let mut ok = !(has_disk_write && fault.take_wal_failure());
         let mut saw_snap_save = false;
+        let mut stale_wals: Vec<PathBuf> = Vec::new();
         let mut stop = false;
 
         for job in batch {
@@ -58,7 +98,10 @@ pub(crate) fn run_disk_writer(
                     if ok {
                         if replace {
                             appends.clear();
-                            ok = wal.replace(&records).is_ok();
+                            match wal.replace(&records) {
+                                Ok(old_path) => stale_wals.push(old_path),
+                                Err(_) => ok = false,
+                            }
                         } else {
                             appends.extend(records);
                         }
@@ -86,6 +129,15 @@ pub(crate) fn run_disk_writer(
         } else if saw_snap_save && !ok {
             let _ = disk_done_tx.send(DiskDone::SnapshotWriteFailed);
             return;
+        }
+
+        if !stale_wals.is_empty()
+            && let Err(std_mpsc::SendError(SnapJob::RemoveFiles(paths))) =
+                snap_tx.send(SnapJob::RemoveFiles(stale_wals))
+        {
+            for path in paths {
+                let _ = std::fs::remove_file(path);
+            }
         }
 
         if stop {

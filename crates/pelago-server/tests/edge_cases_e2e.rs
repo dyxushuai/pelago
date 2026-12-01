@@ -283,7 +283,18 @@ async fn lease_ttl_bounds_hash_kv_monotonic_replay_and_wal_corruption_refusal() 
     // 4. Mid-log WAL CRC corruption must cause restart to fail rather than silently truncate.
     cluster.stop_member(0).await;
 
-    let wal_path = cluster.dirs[&0].path().join("records.log");
+    let dir = cluster.dirs[&0].path();
+    let wal_path = std::fs::read_dir(dir)
+        .expect("read data dir")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("wal-") && n.ends_with(".log"))
+        })
+        .max()
+        .unwrap_or_else(|| dir.join("records.log"));
     let mut bytes = std::fs::read(&wal_path).expect("read WAL");
     assert!(bytes.len() > 16, "WAL must have persisted records");
     // Flip a bit in the first record's payload/header CRC (mid-log, not a zeroed torn tail).

@@ -47,3 +47,32 @@ pub struct NodeMetrics {
     /// Underlying `quepaxa::Replica` consensus counters and gauges.
     pub consensus: ConsensusMetrics,
 }
+
+impl crate::runtime::ReplicaRuntime {
+    pub(crate) fn collect_metrics(&self) -> NodeMetrics {
+        let members = self.replica.members();
+        let (member_id, leader_id, is_leader, is_learner) = self.node_role(&members);
+        NodeMetrics {
+            cluster_id: crate::events::wire_cluster_id(self.cfg.cluster_id),
+            member_id,
+            leader_id,
+            is_leader,
+            is_learner,
+            fenced: self.fenced,
+            member_count: members.len(),
+            revision: self.store.revision(),
+            compacted_revision: self.store.compacted_revision(),
+            db_size_bytes: self.store.approx_size_bytes(),
+            quota_backend_bytes: self.cfg.quota_backend_bytes,
+            active_leases: self.store.lease_count(),
+            active_watches: self.watch_hub.len(),
+            active_alarms: self.current_alarms().len(),
+            nospace_alarm: self.store.has_nospace_alarm(),
+            pending_writes: self.pending_writes.len(),
+            pending_reads: self.pending_reads.len(),
+            commit_index: self.replica.commit_index(),
+            applied_index: self.applied,
+            consensus: self.replica.metrics().clone(),
+        }
+    }
+}

@@ -8,10 +8,9 @@ fn wal_append_recover_replace_and_torn_tail() {
     assert!(initial.is_empty());
 
     wal.append(&[Bytes::from_static(b"rec-1"), Bytes::from_static(b"rec-2")]).unwrap();
-    drop(wal);
-
     // Append a torn partial tail and ensure recovery truncates only the tail.
-    let log_path = tmp.path().join("records.log");
+    let log_path = wal.active_path().to_path_buf();
+    drop(wal);
     let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
     f.write_all(&[1, 2, 3, 4, 5]).unwrap();
     drop(f);
@@ -19,11 +18,32 @@ fn wal_append_recover_replace_and_torn_tail() {
     let (mut wal, recs) = Wal::open(tmp.path()).unwrap();
     assert_eq!(recs, vec![Bytes::from_static(b"rec-1"), Bytes::from_static(b"rec-2")]);
 
-    // Replace compacts WAL atomically.
-    wal.replace(&[Bytes::from_static(b"compacted")]).unwrap();
+    // Replace rotates to a newer segment atomically and supersedes the old segment.
+    let old_seg = wal.replace(&[Bytes::from_static(b"compacted")]).unwrap();
+    assert_eq!(old_seg, log_path);
+    assert_ne!(wal.active_path(), log_path);
     drop(wal);
     let (_, recs2) = Wal::open(tmp.path()).unwrap();
     assert_eq!(recs2, vec![Bytes::from_static(b"compacted")]);
+}
+
+#[test]
+fn wal_segment_rotation_crash_recovery_picks_highest_segment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut wal, _) = Wal::open(tmp.path()).unwrap();
+    wal.append(&[Bytes::from_static(b"seg1-old")]).unwrap();
+    let seg1 = wal.active_path().to_path_buf();
+    let old = wal.replace(&[Bytes::from_static(b"seg2-new")]).unwrap();
+    assert_eq!(old, seg1);
+    let seg2 = wal.active_path().to_path_buf();
+    // Simulate crash after rename before deferred unlink ran: both segments remain on disk.
+    assert!(seg1.exists() && seg2.exists());
+    drop(wal);
+
+    let (wal2, recovered) = Wal::open(tmp.path()).unwrap();
+    assert_eq!(recovered, vec![Bytes::from_static(b"seg2-new")]);
+    assert_eq!(wal2.active_path(), seg2);
+    assert!(!seg1.exists());
 }
 
 #[test]
@@ -81,10 +101,12 @@ fn p3_disk_writer_saves_snapshot_before_wal_replace_and_aborts_on_failure() {
         .unwrap();
     disk_tx.send(crate::disk_writer::DiskJob::Stop).unwrap();
 
+    let (snap_tx, _snap_rx) = std_mpsc::channel();
     crate::disk_writer::run_disk_writer(
         wal,
         snapshots,
         disk_rx,
+        snap_tx,
         peers.clone(),
         done_tx,
         crate::fault::FaultState::default(),
@@ -123,14 +145,20 @@ fn p3_disk_writer_saves_snapshot_before_wal_replace_and_aborts_on_failure() {
         })
         .unwrap();
     disk_tx2.send(crate::disk_writer::DiskJob::Stop).unwrap();
+    let (snap_tx2, snap_rx2) = std_mpsc::channel();
     crate::disk_writer::run_disk_writer(
         wal2,
         snapshots2.clone(),
         disk_rx2,
+        snap_tx2,
         peers,
         done_tx2,
         crate::fault::FaultState::default(),
     );
+    assert!(matches!(
+        snap_rx2.try_recv().unwrap(),
+        crate::snapshot_worker::SnapJob::RemoveFiles(paths) if paths.len() == 1
+    ));
     let ok_done = done_rx2.try_recv().unwrap();
     assert!(matches!(
         ok_done,
@@ -168,9 +196,9 @@ proptest! {
         let (mut wal, _) = Wal::open(tmp.path()).unwrap();
         let byte_recs: Vec<Bytes> = records.into_iter().map(Bytes::from).collect();
         wal.append(&byte_recs).unwrap();
+        let log_path = wal.active_path().to_path_buf();
         drop(wal);
 
-        let log_path = tmp.path().join("records.log");
         let mut raw = fs::read(&log_path).unwrap();
         let n = byte_recs.len();
 

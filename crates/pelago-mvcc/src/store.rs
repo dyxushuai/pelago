@@ -1,6 +1,5 @@
 //! Core MVCC [`Store`] implementation: reads, mutations, compaction, leases, and event replay.
 
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
@@ -9,12 +8,13 @@ use crate::command::{
     Applied, Command, CompactReq, DeleteRangeReq, DeleteRangeResp, LeaseChange, MemberMeta, PutReq,
     PutResp, Reply,
 };
+use crate::compact::{CompactGarbage, PendingCompact};
 use crate::key_index::{KeyHistory, RevKeys};
 use crate::lease::{LeaseInfo, LeaseTable};
 use crate::types::{Error, EventKind, KeyRange, KeyValue, MvccEvent, Revision};
 
 /// Deterministic in-memory MVCC store with full revision history, compaction, and leases.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Store {
     pub(crate) revision: i64,
     pub(crate) compacted_rev: i64,
@@ -27,6 +27,8 @@ pub struct Store {
     pub(crate) next_member_id: u32,
     pub(crate) pending_reconfigs: Vec<(u64, Vec<u32>)>,
     pub(crate) approx_bytes: usize,
+    pub(crate) pending_compact: Option<PendingCompact>,
+    pub(crate) garbage: CompactGarbage,
 }
 
 impl Default for Store {
@@ -50,6 +52,8 @@ impl Store {
             next_member_id: 0,
             pending_reconfigs: Vec::new(),
             approx_bytes: 0,
+            pending_compact: None,
+            garbage: CompactGarbage::default(),
         }
     }
 
@@ -87,12 +91,26 @@ impl Store {
         self.leases.len()
     }
 
-    /// Applies one committed [`Command`] deterministically.
+    /// Applies one committed [`Command`] deterministically, finishing any compaction synchronously.
     ///
     /// # Errors
     ///
     /// Returns [`Error`] for validation or domain failures without mutating store state.
     pub fn apply(&mut self, cmd: &Command) -> Result<Applied, Error> {
+        self.apply_inner(cmd, true)
+    }
+
+    /// Applies one committed [`Command`], deferring key-history compaction pruning to incremental
+    /// [`Self::step_compaction`] ticks and off-thread [`Self::take_garbage`] disposal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] for validation or domain failures without mutating store state.
+    pub fn apply_deferred_compact(&mut self, cmd: &Command) -> Result<Applied, Error> {
+        self.apply_inner(cmd, false)
+    }
+
+    fn apply_inner(&mut self, cmd: &Command, sync_compact: bool) -> Result<Applied, Error> {
         match cmd {
             Command::Put(req) => {
                 if req.key.is_empty() {
@@ -134,7 +152,7 @@ impl Store {
                 Ok(Self::ok_applied(self.revision, Reply::Txn(resp), events))
             }
             Command::Compact(CompactReq { revision }) => {
-                self.compact(*revision)?;
+                self.compact_cmd(*revision, sync_compact)?;
                 Ok(Applied {
                     revision: self.revision,
                     reply: Reply::Compact { revision: self.revision },
@@ -390,12 +408,10 @@ impl Store {
     }
 
     fn record_rev_key(&mut self, main_rev: i64, key: Bytes) {
-        match self.rev_index.entry(main_rev) {
-            Entry::Vacant(v) => {
-                v.insert(RevKeys::One(key));
-            }
-            Entry::Occupied(mut o) => o.get_mut().push(key),
-        }
+        self.rev_index
+            .entry(main_rev)
+            .and_modify(|rk| rk.push(key.clone()))
+            .or_insert(RevKeys::One(key));
     }
 
     pub(crate) fn delete_range_at(
@@ -455,32 +471,5 @@ impl Store {
         }
         self.revision = next_rev;
         events
-    }
-
-    fn compact(&mut self, rev: i64) -> Result<(), Error> {
-        if rev > self.revision {
-            return Err(Error::FutureRevision { current_rev: self.revision });
-        }
-        if rev <= self.compacted_rev {
-            return Err(Error::Compacted { compacted_rev: self.compacted_rev });
-        }
-        self.compacted_rev = rev;
-        let kept = self.rev_index.split_off(&rev);
-        let evicted = std::mem::replace(&mut self.rev_index, kept);
-        let mut reclaimed = 0usize;
-        if evicted.len() * 2 >= self.keys.len() {
-            self.keys.retain(|k, h| h.compact_for_key(k.len(), rev, &mut reclaimed));
-        } else {
-            for key in RevKeys::collect_set(evicted.into_values()) {
-                if let Entry::Occupied(mut e) = self.keys.entry(key) {
-                    let klen = e.key().len();
-                    if !e.get_mut().compact_for_key(klen, rev, &mut reclaimed) {
-                        e.remove();
-                    }
-                }
-            }
-        }
-        self.approx_bytes = self.approx_bytes.saturating_sub(reclaimed);
-        Ok(())
     }
 }
