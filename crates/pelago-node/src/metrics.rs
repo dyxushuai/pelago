@@ -49,6 +49,17 @@ pub struct NodeMetrics {
 }
 
 impl crate::runtime::ReplicaRuntime {
+    pub(crate) fn current_alarms(&self) -> Vec<(u64, u8)> {
+        let mut alarms = self.store.alarms();
+        if self.fenced {
+            let local = (crate::events::wire_member_id(self.cfg.id), 2);
+            if !alarms.contains(&local) {
+                alarms.push(local);
+            }
+        }
+        alarms
+    }
+
     pub(crate) fn collect_metrics(&self) -> NodeMetrics {
         let members = self.replica.members();
         let (member_id, leader_id, is_leader, is_learner) = self.node_role(&members);

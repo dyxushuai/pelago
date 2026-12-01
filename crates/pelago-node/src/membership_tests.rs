@@ -38,6 +38,8 @@ fn test_runtime(
         peer_urls: HashMap::new(),
         client_urls: HashMap::new(),
         snapshot_every: 10_000,
+        snapshot_wal_bytes: 0,
+        snapshot_min_interval: std::time::Duration::ZERO,
         progress_notify_interval: std::time::Duration::from_secs(60),
         quota_backend_bytes: 0,
         auto_compaction: None,

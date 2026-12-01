@@ -93,9 +93,20 @@ pub fn encode_snapshot(store: &Store) -> Bytes {
 /// Encodes a [`StoreSnapshot`] captured by [`Store::snapshot_view`] with a CRC32 trailer.
 #[must_use]
 pub fn encode_snapshot_view(snap: &StoreSnapshot) -> Bytes {
-    let mut buf = BytesMut::with_capacity(256);
-    buf.put_slice(SNAPSHOT_MAGIC);
-    encode_snapshot_body_into(snap, &mut buf);
+    encode_framed_snapshot(&[SNAPSHOT_MAGIC], snap)
+}
+
+/// Stream-encodes `prefixes` + unframed [`StoreSnapshot`] body + trailing CRC32 in one
+/// exact-sized buffer allocation, then runs a single SIMD CRC32 pass over the contiguous slice.
+#[must_use]
+pub fn encode_framed_snapshot(prefixes: &[&[u8]], snap: &StoreSnapshot) -> Bytes {
+    let prefix_len: usize = prefixes.iter().map(|p| p.len()).sum();
+    let total = prefix_len + snapshot_body_encoded_len(snap) + 4;
+    let mut buf = BytesMut::with_capacity(total);
+    for p in prefixes {
+        buf.put_slice(p);
+    }
+    encode_snapshot_body_into_sized(snap, &mut buf);
     let crc = crc32fast::hash(&buf);
     buf.put_u32_le(crc);
     buf.freeze()
@@ -103,6 +114,62 @@ pub fn encode_snapshot_view(snap: &StoreSnapshot) -> Bytes {
 
 /// Appends the unframed [`StoreSnapshot`] body into `buf` for outer-framed callers such as node snapshots.
 pub fn encode_snapshot_body_into(snap: &StoreSnapshot, buf: &mut BytesMut) {
+    buf.reserve(snapshot_body_encoded_len(snap));
+    encode_snapshot_body_into_sized(snap, buf);
+}
+
+#[inline]
+fn put_snap_bytes(buf: &mut BytesMut, b: &[u8]) {
+    buf.put_u32_le(u32::try_from(b.len()).expect("snapshot field exceeds u32::MAX"));
+    buf.put_slice(b);
+}
+
+#[inline]
+fn put_snap_str_vec(buf: &mut BytesMut, items: &[String]) {
+    buf.put_u32_le(u32::try_from(items.len()).expect("too many strings"));
+    for s in items {
+        put_snap_bytes(buf, s.as_bytes());
+    }
+}
+
+fn snapshot_body_encoded_len(snap: &StoreSnapshot) -> usize {
+    let mut len = 8 + 8 + 8 + 8 + 4; // rev, compacted, next_id, next_epoch, lease_count
+    for rec in snap.leases.raw_leases().values() {
+        len += 8 + 8 + 8 + 4;
+        for k in &rec.keys {
+            len += 4 + k.len();
+        }
+    }
+    len += 4; // key_count
+    for (key, hist) in &snap.keys {
+        len += 4 + key.len() + 4;
+        for (_, entry) in hist.iter_entries() {
+            len += 16 + 1;
+            match entry {
+                VersionEntry::Put(kv) => len += 32 + 4 + kv.value.len(),
+                VersionEntry::Delete { .. } => len += 8,
+            }
+        }
+    }
+    len += 4 + snap.alarms.len() * 9;
+    len += 4 + 4; // next_member_id + meta_count
+    for meta in snap.member_meta.values() {
+        len += 4 + 4 + meta.name.len() + 4 + 4 + 1;
+        for u in &meta.peer_urls {
+            len += 4 + u.len();
+        }
+        for u in &meta.client_urls {
+            len += 4 + u.len();
+        }
+    }
+    len += 4; // pending_reconfigs
+    for (_, voters) in &snap.pending_reconfigs {
+        len += 8 + 4 + voters.len() * 4;
+    }
+    len
+}
+
+fn encode_snapshot_body_into_sized(snap: &StoreSnapshot, buf: &mut BytesMut) {
     buf.put_i64_le(snap.revision);
     buf.put_i64_le(snap.compacted_rev);
 
@@ -117,14 +184,14 @@ pub fn encode_snapshot_body_into(snap: &StoreSnapshot, buf: &mut BytesMut) {
         buf.put_u64_le(rec.epoch);
         buf.put_u32_le(u32::try_from(rec.keys.len()).expect("too many lease keys"));
         for k in &rec.keys {
-            put_bytes(buf, k);
+            put_snap_bytes(buf, k);
         }
     }
 
     // Keys + MVCC histories
     buf.put_u32_le(u32::try_from(snap.keys.len()).expect("too many keys"));
     for (key, hist) in &snap.keys {
-        put_bytes(buf, key);
+        put_snap_bytes(buf, key);
         buf.put_u32_le(u32::try_from(hist.len()).expect("too many history entries"));
         for (rev, entry) in hist.iter_entries() {
             buf.put_i64_le(rev.main);
@@ -136,7 +203,7 @@ pub fn encode_snapshot_body_into(snap: &StoreSnapshot, buf: &mut BytesMut) {
                     buf.put_i64_le(kv.mod_revision);
                     buf.put_i64_le(kv.version);
                     buf.put_i64_le(kv.lease);
-                    put_bytes(buf, &kv.value);
+                    put_snap_bytes(buf, &kv.value);
                 }
                 VersionEntry::Delete { mod_revision } => {
                     buf.put_u8(2);
@@ -160,9 +227,9 @@ pub fn encode_snapshot_body_into(snap: &StoreSnapshot, buf: &mut BytesMut) {
     );
     for (&id, meta) in &snap.member_meta {
         buf.put_u32_le(id);
-        put_str(buf, &meta.name);
-        put_str_vec(buf, &meta.peer_urls);
-        put_str_vec(buf, &meta.client_urls);
+        put_snap_bytes(buf, meta.name.as_bytes());
+        put_snap_str_vec(buf, &meta.peer_urls);
+        put_snap_str_vec(buf, &meta.client_urls);
         buf.put_u8(u8::from(meta.is_learner));
     }
     buf.put_u32_le(
@@ -361,20 +428,4 @@ pub fn decode_snapshot_body(body: &[u8]) -> Result<Store, SnapshotError> {
         pending_compact: None,
         garbage: CompactGarbage::default(),
     })
-}
-
-fn put_bytes(buf: &mut BytesMut, b: &[u8]) {
-    buf.put_u32_le(u32::try_from(b.len()).expect("snapshot slice exceeds u32::MAX"));
-    buf.put_slice(b);
-}
-
-fn put_str(buf: &mut BytesMut, s: &str) {
-    put_bytes(buf, s.as_bytes());
-}
-
-fn put_str_vec(buf: &mut BytesMut, items: &[String]) {
-    buf.put_u32_le(u32::try_from(items.len()).expect("snapshot list exceeds u32::MAX"));
-    for item in items {
-        put_str(buf, item);
-    }
 }

@@ -19,7 +19,8 @@ impl Store {
         if req.key.is_empty() {
             return Err(Error::EmptyKey);
         }
-        let target_rev = if req.revision <= 0 {
+        let is_latest = req.revision <= 0;
+        let target_rev = if is_latest {
             self.revision
         } else {
             if req.revision < self.compacted_rev {
@@ -30,13 +31,14 @@ impl Store {
             }
             req.revision
         };
+        let has_filters = has_rev_filters(req);
 
         if req.range_end.is_empty() {
             let kv = self
                 .keys
                 .get(&req.key)
-                .and_then(|hist| hist.get_at(target_rev))
-                .filter(|kv| matches_filters(kv, req));
+                .and_then(|hist| if is_latest { hist.latest() } else { hist.get_at(target_rev) })
+                .filter(|kv| !has_filters || matches_filters(kv, req));
             return match kv {
                 Some(kv) => Ok(RangeResp {
                     revision: self.revision,
@@ -67,14 +69,20 @@ impl Store {
         };
 
         if req.count_only {
-            let mut total = 0i64;
-            for (_, hist) in self.keys.range::<[u8], _>(bounds) {
-                if let Some(kv) = hist.get_at(target_rev)
-                    && matches_filters(kv, req)
-                {
-                    total = total.saturating_add(1);
+            let total = if is_latest && !has_filters {
+                self.keys.range::<[u8], _>(bounds).filter(|(_, hist)| hist.is_live()).count() as i64
+            } else {
+                let mut total = 0i64;
+                for (_, hist) in self.keys.range::<[u8], _>(bounds) {
+                    let kv = if is_latest { hist.latest() } else { hist.get_at(target_rev) };
+                    if let Some(kv) = kv
+                        && (!has_filters || matches_filters(kv, req))
+                    {
+                        total = total.saturating_add(1);
+                    }
                 }
-            }
+                total
+            };
             return Ok(RangeResp {
                 revision: self.revision,
                 kvs: Vec::new(),
@@ -95,7 +103,9 @@ impl Store {
                     return Ok(collect_streaming(
                         self.keys.range::<[u8], _>(bounds).map(|(_, hist)| hist),
                         self.revision,
+                        is_latest,
                         target_rev,
+                        has_filters,
                         req,
                         lim,
                     ));
@@ -104,7 +114,9 @@ impl Store {
                     return Ok(collect_streaming(
                         self.keys.range::<[u8], _>(bounds).rev().map(|(_, hist)| hist),
                         self.revision,
+                        is_latest,
                         target_rev,
+                        has_filters,
                         req,
                         lim,
                     ));
@@ -115,8 +127,9 @@ impl Store {
 
         let mut matched: Vec<&KeyValue> = Vec::new();
         for (_, hist) in self.keys.range::<[u8], _>(bounds) {
-            if let Some(kv) = hist.get_at(target_rev)
-                && matches_filters(kv, req)
+            let kv = if is_latest { hist.latest() } else { hist.get_at(target_rev) };
+            if let Some(kv) = kv
+                && (!has_filters || matches_filters(kv, req))
             {
                 matched.push(kv);
             }
@@ -215,6 +228,14 @@ fn range_bounds<'a>(key: &'a Bytes, range_end: &'a Bytes) -> Option<KeyBounds<'a
 }
 
 #[inline]
+fn has_rev_filters(req: &RangeReq) -> bool {
+    req.min_mod_revision > 0
+        || req.max_mod_revision > 0
+        || req.min_create_revision > 0
+        || req.max_create_revision > 0
+}
+
+#[inline]
 fn matches_filters(kv: &KeyValue, req: &RangeReq) -> bool {
     (req.min_mod_revision <= 0 || kv.mod_revision >= req.min_mod_revision)
         && (req.max_mod_revision <= 0 || kv.mod_revision <= req.max_mod_revision)
@@ -241,20 +262,34 @@ fn materialize_kv(kv: &KeyValue, keys_only: bool) -> KeyValue {
 fn collect_streaming<'a>(
     iter: impl Iterator<Item = &'a crate::key_index::KeyHistory>,
     revision: i64,
+    is_latest: bool,
     target_rev: i64,
+    has_filters: bool,
     req: &RangeReq,
     limit: usize,
 ) -> RangeResp {
     let mut kvs = Vec::with_capacity(limit.min(1024));
     let mut total = 0usize;
-    for hist in iter {
-        let Some(kv) = hist.get_at(target_rev) else { continue };
-        if !matches_filters(kv, req) {
-            continue;
+    if is_latest && !has_filters {
+        for hist in iter {
+            let Some(kv) = hist.latest() else { continue };
+            total += 1;
+            if kvs.len() < limit {
+                kvs.push(materialize_kv(kv, req.keys_only));
+            }
         }
-        total += 1;
-        if kvs.len() < limit {
-            kvs.push(materialize_kv(kv, req.keys_only));
+    } else {
+        for hist in iter {
+            let Some(kv) = (if is_latest { hist.latest() } else { hist.get_at(target_rev) }) else {
+                continue;
+            };
+            if has_filters && !matches_filters(kv, req) {
+                continue;
+            }
+            total += 1;
+            if kvs.len() < limit {
+                kvs.push(materialize_kv(kv, req.keys_only));
+            }
         }
     }
     let count = i64::try_from(total).unwrap_or(i64::MAX);

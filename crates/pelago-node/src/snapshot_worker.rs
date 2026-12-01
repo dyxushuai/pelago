@@ -148,15 +148,32 @@ impl crate::runtime::ReplicaRuntime {
         }
     }
 
+    pub(crate) fn effective_snapshot_min_interval(&self) -> std::time::Duration {
+        if self.cfg.snapshot_every > 0 && self.cfg.snapshot_every < 100 {
+            std::time::Duration::ZERO
+        } else {
+            self.cfg.snapshot_min_interval
+        }
+    }
+
+    pub(crate) fn snapshot_threshold_reached(&self) -> bool {
+        let rev_hit =
+            self.cfg.snapshot_every > 0 && self.revs_since_snapshot >= self.cfg.snapshot_every;
+        let wal_hit = self.cfg.snapshot_wal_bytes > 0
+            && self.wal_bytes_since_snapshot >= self.cfg.snapshot_wal_bytes;
+        rev_hit || wal_hit
+    }
+
     pub(crate) fn maybe_schedule_snapshot(&mut self) {
         // Snapshot only after every Commit in `actions` has been applied and no background
         // compaction is mid-flight so `snapshot_view()` is minimal and consistent with `emitted_index`.
         if !self.snapshotting
+            && !self.fenced
             && !self.store.has_pending_compaction()
-            && self.cfg.snapshot_every > 0
             && self.applied > 0
             && self.applied == self.replica.emitted_index()
-            && self.applied >= self.last_snapshot + self.cfg.snapshot_every
+            && self.snapshot_threshold_reached()
+            && self.last_snapshot_at.elapsed() >= self.effective_snapshot_min_interval()
         {
             self.schedule_snapshot();
         }
@@ -169,6 +186,9 @@ impl crate::runtime::ReplicaRuntime {
         let core = self.replica.core_state();
         let snapshot = self.store.snapshot_view();
         self.last_snapshot = self.applied;
+        self.revs_since_snapshot = 0;
+        self.wal_bytes_since_snapshot = 0;
+        self.last_snapshot_at = std::time::Instant::now();
         self.snapshotting = true;
         let _ = self.snap_tx.send(SnapJob::SaveLocal { through, core, snapshot });
     }

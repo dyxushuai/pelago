@@ -216,7 +216,7 @@ fn watch_msg_to_proto(node: &NodeHandle, msg: WatchMessage) -> WatchResponse {
             compact_revision: 0,
             cancel_reason: String::new(),
             fragment: false,
-            events: events.into_iter().map(from_event).collect(),
+            events: events.iter().cloned().map(from_event).collect(),
         },
         WatchMessage::Progress { watch_id, revision } => WatchResponse {
             header: header(node, revision),

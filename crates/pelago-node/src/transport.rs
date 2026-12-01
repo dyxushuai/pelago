@@ -2,7 +2,6 @@
 //! optional TLS/mTLS, and dedicated reliable latest-wins peer snapshot delivery.
 
 use std::collections::HashMap;
-use std::io::IoSlice;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,6 +17,7 @@ use tracing::{debug, warn};
 
 use crate::fault::FaultState;
 pub(crate) use crate::peer_frame::PeerFrame;
+use crate::peer_frame::{WireFrame, write_all_vectored};
 use crate::tls::PeerTlsState;
 
 /// Maximum framed peer message size (64 MiB).
@@ -33,7 +33,7 @@ const SNAPSHOT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// and never queue unbounded copies in memory.
 struct SnapshotSlot {
     seq: AtomicU64,
-    pending: Mutex<Option<(u64, Bytes)>>,
+    pending: Mutex<Option<(u64, WireFrame)>>,
     notify: Notify,
 }
 
@@ -42,13 +42,13 @@ impl SnapshotSlot {
         Self { seq: AtomicU64::new(0), pending: Mutex::new(None), notify: Notify::new() }
     }
 
-    fn push(&self, encoded: Bytes) {
+    fn push(&self, encoded: WireFrame) {
         let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
         *self.pending.lock().expect("snapshot slot lock poisoned") = Some((seq, encoded));
         self.notify.notify_one();
     }
 
-    fn peek(&self) -> Option<(u64, Bytes)> {
+    fn peek(&self) -> Option<(u64, WireFrame)> {
         self.pending.lock().expect("snapshot slot lock poisoned").clone()
     }
 
@@ -65,9 +65,9 @@ impl SnapshotSlot {
 #[derive(Clone)]
 pub(crate) struct PeerLink {
     peer_id: u32,
-    control: mpsc::Sender<Bytes>,
-    consensus: mpsc::Sender<Bytes>,
-    bulk: mpsc::Sender<Bytes>,
+    control: mpsc::Sender<WireFrame>,
+    consensus: mpsc::Sender<WireFrame>,
+    bulk: mpsc::Sender<WireFrame>,
     snapshot: Arc<SnapshotSlot>,
     fault: FaultState,
 }
@@ -102,28 +102,28 @@ impl PeerLink {
 
     pub(crate) fn send_outbound(&self, outbound: Outbound) {
         let class = outbound.class();
-        let encoded = PeerFrame::Consensus(outbound.bytes).encode();
-        self.send_raw(encoded, class);
+        self.send_raw(PeerFrame::Consensus(outbound.bytes).into_wire(), class);
     }
 
     pub(crate) fn send_frame(&self, frame: PeerFrame, class: OutboundClass) {
-        let encoded = frame.encode();
-        if encoded.len() > 4 + MAX_FRAME_LEN {
+        let is_snap = matches!(frame, PeerFrame::SnapshotResponse { .. });
+        let wire = frame.into_wire();
+        if wire.body_len() > MAX_FRAME_LEN {
             warn!(
                 "peer {} dropping oversized frame ({} bytes > MAX_FRAME_LEN)",
                 self.peer_id,
-                encoded.len() - 4
+                wire.body_len()
             );
             return;
         }
-        if matches!(frame, PeerFrame::SnapshotResponse { .. }) {
-            self.snapshot.push(encoded);
+        if is_snap {
+            self.snapshot.push(wire);
         } else {
-            self.send_raw(encoded, class);
+            self.send_raw(wire, class);
         }
     }
 
-    fn send_raw(&self, encoded: Bytes, class: OutboundClass) {
+    fn send_raw(&self, encoded: WireFrame, class: OutboundClass) {
         if self.fault.is_peer_blocked(self.peer_id) {
             return;
         }
@@ -254,22 +254,25 @@ impl OutboundConn {
     }
     async fn write_batch_timed(
         &mut self,
-        frames: &[Bytes],
+        frames: &[WireFrame],
+        tls_scratch: &mut Vec<u8>,
         timeout: Duration,
     ) -> std::io::Result<()> {
         tokio::time::timeout(timeout, async {
             match self {
                 Self::Plain(stream) => write_all_vectored(stream, frames).await?,
                 Self::Tls(stream) => {
-                    if frames.len() == 1 {
-                        stream.write_all(&frames[0]).await?;
-                    } else {
-                        let total: usize = frames.iter().map(Bytes::len).sum();
-                        let mut buf = Vec::with_capacity(total);
-                        for f in frames {
-                            buf.extend_from_slice(f);
-                        }
-                        stream.write_all(&buf).await?;
+                    tls_scratch.clear();
+                    let total: usize = frames.iter().map(WireFrame::total_len).sum();
+                    tls_scratch.reserve(total);
+                    for f in frames {
+                        tls_scratch.extend_from_slice(f.header());
+                        tls_scratch.extend_from_slice(&f.payload);
+                    }
+                    stream.write_all(tls_scratch).await?;
+                    if tls_scratch.capacity() > (4 << 20) {
+                        tls_scratch.clear();
+                        tls_scratch.shrink_to(64 << 10);
                     }
                 }
             }
@@ -278,46 +281,6 @@ impl OutboundConn {
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "peer write timeout"))?
     }
-}
-
-async fn write_all_vectored(stream: &mut TcpStream, frames: &[Bytes]) -> std::io::Result<()> {
-    const MAX_IOV: usize = 64;
-    let mut idx = 0;
-    let mut offset = 0;
-    while idx < frames.len() {
-        let end = (idx + MAX_IOV).min(frames.len());
-        let mut slices: [IoSlice<'_>; MAX_IOV] = [IoSlice::new(&[]); MAX_IOV];
-        let mut count = 0;
-        for f in &frames[idx..end] {
-            let slice = if count == 0 { &f[offset..] } else { &f[..] };
-            if !slice.is_empty() {
-                slices[count] = IoSlice::new(slice);
-                count += 1;
-            }
-        }
-        if count == 0 {
-            idx += 1;
-            offset = 0;
-            continue;
-        }
-        let n = stream.write_vectored(&slices[..count]).await?;
-        if n == 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "short vectored write"));
-        }
-        let mut remaining = n;
-        while remaining > 0 && idx < frames.len() {
-            let avail = frames[idx].len() - offset;
-            if remaining < avail {
-                offset += remaining;
-                remaining = 0;
-            } else {
-                remaining -= avail;
-                idx += 1;
-                offset = 0;
-            }
-        }
-    }
-    Ok(())
 }
 
 async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
@@ -335,10 +298,12 @@ async fn writer_loop(
     peer_id: u32,
     addr: SocketAddr,
     tls: Option<PeerTlsState>,
-    mut rx: mpsc::Receiver<Bytes>,
+    mut rx: mpsc::Receiver<WireFrame>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut conn: Option<OutboundConn> = None;
+    let mut tls_scratch = Vec::new();
+    let mut batch = Vec::with_capacity(64);
     loop {
         let first = tokio::select! {
             _ = shutdown.wait_for(|v| *v) => return,
@@ -348,7 +313,8 @@ async fn writer_loop(
             }
         };
 
-        let mut batch = vec![first];
+        batch.clear();
+        batch.push(first);
         while batch.len() < 64 {
             match rx.try_recv() {
                 Ok(m) => batch.push(m),
@@ -372,7 +338,7 @@ async fn writer_loop(
         if let Some(stream) = conn.as_mut() {
             let res = tokio::select! {
                 _ = shutdown.wait_for(|v| *v) => return,
-                r = stream.write_batch_timed(&batch, WRITE_TIMEOUT) => r,
+                r = stream.write_batch_timed(&batch, &mut tls_scratch, WRITE_TIMEOUT) => r,
             };
             if let Err(e) = res {
                 debug!("peer {peer_id} write error: {e}");
@@ -391,6 +357,7 @@ async fn snapshot_writer_loop(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut conn: Option<OutboundConn> = None;
+    let mut tls_scratch = Vec::new();
     let mut backoff = RECONNECT_BACKOFF;
     loop {
         if *shutdown.borrow() {
@@ -433,7 +400,11 @@ async fn snapshot_writer_loop(
         if let Some(stream) = conn.as_mut() {
             let write_res = tokio::select! {
                 _ = shutdown.wait_for(|v| *v) => return,
-                r = stream.write_batch_timed(std::slice::from_ref(&frame), SNAPSHOT_WRITE_TIMEOUT) => r,
+                r = stream.write_batch_timed(
+                    std::slice::from_ref(&frame),
+                    &mut tls_scratch,
+                    SNAPSHOT_WRITE_TIMEOUT,
+                ) => r,
             };
             match write_res {
                 Ok(()) => {
