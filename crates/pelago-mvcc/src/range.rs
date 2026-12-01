@@ -27,10 +27,19 @@ impl Store {
     ///
     /// Returns [`Error::EmptyKey`], [`Error::Compacted`], or [`Error::FutureRevision`].
     pub fn range(&self, req: &RangeReq) -> Result<RangeResp, Error> {
+        self.range_inner(req, req.revision <= 0)
+    }
+
+    /// Evaluates a `Range` inside an executing `Txn` against `self.revision` (`base_rev`),
+    /// bypassing the `latest()` fast path so in-flight mutations at `base_rev + 1` stay invisible.
+    pub(crate) fn range_at_base(&self, req: &RangeReq) -> Result<RangeResp, Error> {
+        self.range_inner(req, false)
+    }
+
+    fn range_inner(&self, req: &RangeReq, is_latest: bool) -> Result<RangeResp, Error> {
         if req.key.is_empty() {
             return Err(Error::EmptyKey);
         }
-        let is_latest = req.revision <= 0;
         let target_rev = self.resolve_rev(req.revision)?;
         let has_filters = has_rev_filters(req);
 

@@ -91,6 +91,7 @@ impl ReplicaRuntime {
                     Ok(true) => {
                         // Persist validated snapshot.bin strictly before drain_actions() can queue
                         // `wal.replace`, ensuring crash recovery never loses both WAL and snapshot.
+                        self.flush_pending_disk();
                         let _ = self.disk_tx.send(DiskJob::SavePeerSnapshot {
                             through: snap.through,
                             bytes: raw_bytes,
@@ -315,6 +316,8 @@ impl ReplicaRuntime {
                                                 if !watch_batch.is_empty() {
                                                     self.watch_hub.on_commit_batch(&watch_batch);
                                                     watch_batch.clear();
+                                                } else {
+                                                    self.watch_hub.on_commit(applied.revision, &[]);
                                                 }
                                                 self.watch_hub.on_compact(applied.revision, cr);
                                             }
@@ -354,7 +357,11 @@ impl ReplicaRuntime {
                     }
                     Action::ReadReady { id, .. } => {
                         if let Some(task) = self.pending_reads.remove(&id) {
-                            self.exec_read_task(task);
+                            if self.peer_snap_persist.is_some() {
+                                self.deferred_reads.push(task);
+                            } else {
+                                self.exec_read_task(task);
+                            }
                         }
                     }
                     Action::SnapshotNeeded { peer, .. } => {

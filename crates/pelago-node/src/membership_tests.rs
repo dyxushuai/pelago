@@ -285,3 +285,130 @@ fn p3_snapshot_write_failed_fences_replica_and_fails_all_pending_work() {
     let _ = w.join();
     let _ = s.join();
 }
+
+#[test]
+fn snapshot_wal_bytes_and_min_interval_trigger_without_busy_spin() {
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut rt, w, s) = test_runtime(tmp.path(), vec![NodeId(0)]);
+    rt.cfg.snapshot_every = 10_000;
+    rt.cfg.snapshot_wal_bytes = 1024;
+    rt.cfg.snapshot_min_interval = Duration::from_millis(60);
+    rt.last_snapshot_at = Instant::now();
+
+    // 1. WAL-byte threshold reached before any slot is applied must NOT busy-spin.
+    rt.applied = 0;
+    rt.wal_bytes_since_snapshot = 4096;
+    assert!(!rt.snapshot_eligible());
+    assert!(rt.next_sleep_duration() > Duration::ZERO);
+
+    // 2. Once a slot is applied (emitted_index == applied), snapshot is eligible but gated by floor.
+    let now = rt.now_ts();
+    let cmd = pelago_mvcc::Command::Put(pelago_mvcc::PutReq {
+        key: bytes::Bytes::from_static(b"/snap/k"),
+        value: bytes::Bytes::from_static(b"v"),
+        ..Default::default()
+    });
+    rt.replica.propose(now, cmd.encode()).unwrap();
+    rt.drain_actions();
+    rt.flush_pending_disk();
+    let mut actions_done = false;
+    for pid in 1u64..=8 {
+        rt.handle_disk_done(DiskDone::Persisted { id: quepaxa::PersistId(pid), ok: true });
+        if rt.applied > 0 {
+            actions_done = true;
+            break;
+        }
+    }
+    assert!(actions_done);
+    rt.wal_bytes_since_snapshot = 4096;
+    rt.last_snapshot_at = Instant::now();
+    assert!(rt.snapshot_eligible());
+    let wait = rt.next_sleep_duration();
+    assert!(wait <= Duration::from_millis(60));
+    rt.maybe_schedule_snapshot();
+    assert!(!rt.snapshotting, "floor interval must hold off snapshot");
+
+    // 3. Once the floor expires, maybe_schedule_snapshot fires and sets snapshotting=true.
+    rt.last_snapshot_at = Instant::now() - Duration::from_millis(120);
+    assert_eq!(rt.next_sleep_duration(), Duration::ZERO);
+    rt.maybe_schedule_snapshot();
+    assert!(rt.snapshotting);
+
+    // 4. While snapshotting is in flight, even if threshold is hit again with 0 floor, NO busy-spin.
+    rt.wal_bytes_since_snapshot = 4096;
+    rt.cfg.snapshot_min_interval = Duration::ZERO;
+    assert!(!rt.snapshot_eligible());
+    assert!(rt.next_sleep_duration() > Duration::ZERO);
+
+    // 5. Fenced runtime with pending compaction and expired timers must NEVER busy-spin.
+    rt.snapshotting = false;
+    rt.store
+        .apply_deferred_compact(&pelago_mvcc::Command::Compact(pelago_mvcc::CompactReq {
+            revision: rt.store.revision(),
+        }))
+        .unwrap();
+    assert!(rt.store.has_pending_compaction());
+    rt.handle_disk_done(DiskDone::SnapshotWriteFailed);
+    assert!(rt.fenced);
+    assert!(rt.next_sleep_duration() >= Duration::from_millis(100));
+
+    rt.stop_workers();
+    let _ = w.join();
+    let _ = s.join();
+}
+
+#[test]
+fn peer_snapshot_defers_linearizable_read_ready_until_persisted() {
+    use crate::events::ReadTask;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut rt, w, s) = test_runtime(tmp.path(), vec![NodeId(0)]);
+    // Commit slot 0 so subsequent single-node read barriers emit `Action::ReadReady` immediately.
+    let now = rt.now_ts();
+    let cmd = pelago_mvcc::Command::Put(pelago_mvcc::PutReq {
+        key: bytes::Bytes::from_static(b"/rr/init"),
+        value: bytes::Bytes::from_static(b"1"),
+        ..Default::default()
+    });
+    rt.replica.propose(now, cmd.encode()).unwrap();
+    rt.drain_actions();
+    for pid in 0u64..=8 {
+        rt.handle_disk_done(DiskDone::Persisted { id: quepaxa::PersistId(pid), ok: true });
+        if rt.applied > 0 {
+            break;
+        }
+    }
+    assert!(rt.applied > 0);
+    rt.pending_disk = None;
+
+    // Simulate an in-flight peer snapshot persist at id=42 while a linearizable read_barrier
+    // emits `Action::ReadReady`.
+    rt.peer_snap_persist = Some(quepaxa::PersistId(42));
+    let (rtx, mut rrx) = oneshot::channel();
+    rt.start_read_barrier(ReadTask::LeaseList { reply: rtx });
+    assert!(rrx.try_recv().is_err(), "ReadReady must wait for peer snapshot persistence");
+    assert_eq!(rt.deferred_reads.len(), 1);
+
+    // Persisting an earlier id must not release the deferred read.
+    rt.handle_disk_done(DiskDone::Persisted { id: quepaxa::PersistId(41), ok: true });
+    assert!(rrx.try_recv().is_err());
+
+    // Persisting id >= 42 releases the deferred read.
+    rt.handle_disk_done(DiskDone::Persisted { id: quepaxa::PersistId(42), ok: true });
+    assert!(rrx.try_recv().unwrap().is_ok());
+    assert!(rt.peer_snap_persist.is_none());
+
+    // If snapshot write fails while ReadReady is deferred, the deferred read fails Fenced.
+    rt.peer_snap_persist = Some(quepaxa::PersistId(99));
+    let (rtx2, mut rrx2) = oneshot::channel();
+    rt.start_read_barrier(ReadTask::LeaseList { reply: rtx2 });
+    assert_eq!(rt.deferred_reads.len(), 1);
+    rt.handle_disk_done(DiskDone::SnapshotWriteFailed);
+    assert!(matches!(rrx2.try_recv().unwrap(), Err(crate::NodeError::Fenced)));
+
+    rt.stop_workers();
+    let _ = w.join();
+    let _ = s.join();
+}
