@@ -261,6 +261,19 @@ Microbench `--release` (`compact_100_revs_10k_ms`) also dropped from `3.880 ms` 
 - Trigger snapshots by **applied revisions / WAL bytes** (or floor with a minimum wall-clock interval) rather than raw consensus slot count alone, and rotate WAL segments atomically instead of blocking `disk_writer` on a full `wal.replace()`.
 - Bound per-tick `Store::compact()` work (incremental batched key pruning across event-loop ticks) so overlapping compaction/snapshot bursts cannot spike p99.9 above `20 ms`.
 
+### Post-Fix Controlled Verification (Segmented WAL Rotation + Bounded Incremental Compaction)
+
+Building on `0bfddda`, rotating numbered WAL segments (`wal-{seq:016}.log`) with off-loop stale segment unlinking (`pelago-snap`), bounding background `Store::compact()` to `64` keys per event-loop tick (`step_compaction`) with off-loop `CompactGarbage` deallocation, and serializing snapshot starts against active compaction (`!store.has_pending_compaction()`) eliminated the overlapping `tmpfs` tail spike (`REPEATS=1`, `2 s` warmup + `10 s` run):
+
+| Post-Fix Controlled Case (`40,000 put/s`, 3-node LAN) | p50 | p95 | p99 | p99.9 | max | Unanswered | Errors | `0bfddda` -> Now (`p99` / `p99.9`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `tmpfs` + `--snapshot-every 10000` (snap only) | 2.43 ms | 12.04 ms | 27.90 ms | 53.23 ms | 75.65 ms | **0** | 0 | `13.57 / 19.48` -> `27.90 / 53.23 ms` |
+| `tmpfs` + `--auto-compaction 10s` (compact only) | **0.94 ms** | **5.49 ms** | **9.16 ms** | **16.10 ms** | **26.08 ms** | **0** | 0 | `10.40 / 17.43` -> **`9.16 / 16.10 ms`** |
+| `tmpfs` + `--snapshot-every 10000` + `--auto-compaction 10s` | **2.05 ms** | **9.08 ms** | **15.40 ms** | **23.89 ms** | **41.01 ms** | **0** | 0 | `21.18 / 121.00` -> **`15.40 / 23.89 ms`** (**`5.1×` p99.9**, `max 153.06 -> 41.01 ms`) |
+| `disk` + `--snapshot-every 10000` + `--auto-compaction 10s` | 9.24 ms | 16.41 ms | 31.25 ms | 54.61 ms | 74.21 ms | **0** | 0 | `25.41 / 40.75` -> `31.25 / 54.61 ms` |
+
+Notice the `tmpfs-both` overlapping tail dropped **`5.1×`** at `p99.9` (`121.00 ms` -> **`23.89 ms`**) and **`3.7×`** at `max` (`153.06 ms` -> **`41.01 ms`**) with `0` unanswered writes and `0` errors. Triggering snapshots by applied revisions / WAL bytes rather than raw slot count alone remains an orthogonal tuning lever to reduce `tmpfs` snapshot frequency under `40k put/s`.
+
 ---
 
 ## Key Takeaways
@@ -270,4 +283,4 @@ Microbench `--release` (`compact_100_revs_10k_ms`) also dropped from `3.880 ms` 
 3. **Honest trade-offs to track:**
    - **Memory (`RSS Max`):** Because `pelago-mvcc` keeps MVCC history in memory until compacted, write-heavy workloads use higher RSS than `etcd`'s disk-backed `bbolt` (e.g., `load-put 40k/s` `disk`: `604.5 MiB` vs `126.9 MiB`; `steady-large-put` `disk`: `491.8 MiB` vs `130.4 MiB`), while using **35%–97% less disk space** across all disk benchmarks.
    - **LAN `partition` tail variance:** While `pelago` incurred `0` errors on LAN `partition` (vs `4,073` on `etcd` and `691` on `etcd-tuned`), median p99 was `600.41 ms` (range `12.49–2,151.56 ms`) during leader-partition/heal handover; `crash` (`15.92 ms` p99, `105 ms` gap, `0` errors) and `far-leader` (`117.80 ms` p99, `181 ms` gap, `0` errors) outperformed both `etcd` configs cleanly.
-   - **`40k put/s` overlap tail:** Chunked `KeyHistory` + `RevKeys` cut `tmpfs` snap-only `40k put/s` p99 `7.5×` (`101.27 -> 13.57 ms`, `0` unanswered); bounded incremental compaction and WAL segment rotation remain the final step to eliminate the `121 ms` p99.9 spike when snapshots and compaction overlap.
+   - **`40k put/s` overlap tail:** Chunked `KeyHistory` + `RevKeys` cut `tmpfs` snap-only `40k put/s` p99 `7.5×` (`101.27 -> 13.57 ms`, `0` unanswered), and segmented WAL rotation (`wal-{seq:016}.log`) + bounded 64-key/tick incremental compaction (`step_compaction`) + off-loop GC cut the overlapping `tmpfs` snapshot + compaction `p99.9` spike `5.1×` (`121.00 -> 23.89 ms`, `max 153.06 -> 41.01 ms`, `0` unanswered, `0` errors).

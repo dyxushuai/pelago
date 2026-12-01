@@ -7,6 +7,7 @@ use thiserror::Error;
 
 use crate::codec::Reader;
 use crate::command::MemberMeta;
+use crate::compact::CompactGarbage;
 use crate::key_index::{KeyHistory, RevKeys, VersionEntry};
 use crate::lease::{LeaseRecord, LeaseTable};
 use crate::store::Store;
@@ -326,6 +327,8 @@ pub fn decode_snapshot_body(body: &[u8]) -> Result<Store, SnapshotError> {
         next_member_id,
         pending_reconfigs,
         approx_bytes,
+        pending_compact: None,
+        garbage: CompactGarbage::default(),
     })
 }
 

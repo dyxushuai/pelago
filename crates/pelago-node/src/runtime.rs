@@ -14,9 +14,8 @@ use quepaxa::{ProposalId, Replica, Slot, Timestamp};
 use tokio::sync::{mpsc, watch};
 use tracing::debug;
 
-use crate::apply::PendingPersist;
 use crate::auto_compactor::{AutoCompaction, AutoCompactor};
-use crate::disk_writer::{DiskJob, run_disk_writer};
+use crate::disk_writer::{DiskJob, PendingPersist, run_disk_writer};
 use crate::events::{DiskDone, Ev, PendingWrite, ReadTask, wire_cluster_id, wire_member_id};
 use crate::fault::FaultState;
 use crate::lease_schedule::LeaseSchedule;
@@ -25,7 +24,7 @@ use crate::peer_table::PeerTable;
 use crate::snapshot_worker::{SnapJob, run_snapshot_worker};
 use crate::transport::PeerFrame;
 use crate::wal::{SnapshotStore, Wal, decode_node_snapshot};
-use crate::{NodeError, NodeMetrics, StatusInfo};
+use crate::{NodeError, StatusInfo};
 
 pub(crate) struct RuntimeConfig {
     pub(crate) cluster_id: [u8; 16],
@@ -117,10 +116,19 @@ impl ReplicaRuntime {
         let self_id = cfg.id;
 
         let writer_snaps = snapshots.clone();
+        let writer_snap_tx = snap_tx.clone();
         let writer_handle = thread::Builder::new()
             .name(format!("pelago-wal-{self_id}"))
             .spawn(move || {
-                run_disk_writer(wal, writer_snaps, disk_rx, writer_peers, disk_done_tx, fault)
+                run_disk_writer(
+                    wal,
+                    writer_snaps,
+                    disk_rx,
+                    writer_snap_tx,
+                    writer_peers,
+                    disk_done_tx,
+                    fault,
+                )
             })
             .map_err(|e| NodeError::Storage(format!("spawn wal writer thread: {e}")))?;
 
@@ -180,7 +188,7 @@ impl ReplicaRuntime {
         Timestamp(self.start.elapsed().as_nanos() as u64)
     }
 
-    fn node_role(&self, members: &[quepaxa::MemberView]) -> (u64, u64, bool, bool) {
+    pub(crate) fn node_role(&self, members: &[quepaxa::MemberView]) -> (u64, u64, bool, bool) {
         let member_id = wire_member_id(self.cfg.id);
         let is_learner = !self.replica.is_member();
         let leader_id = if self.fenced {
@@ -230,24 +238,13 @@ impl ReplicaRuntime {
                     }
                 }
                 done = async {
-                    if disk_done_open {
-                        disk_done_rx.recv().await
-                    } else {
-                        std::future::pending().await
-                    }
+                    if disk_done_open { disk_done_rx.recv().await } else { std::future::pending().await }
                 } => {
                     match done {
                         Some(done) => {
                             self.handle_disk_done(done);
-                            while let Ok(more) = disk_done_rx.try_recv() {
-                                self.handle_disk_done(more);
-                            }
-                            for _ in 0..256 {
-                                match peer_rx.try_recv() {
-                                    Ok(frame) => self.handle_event(Ev::Peer(frame)),
-                                    Err(_) => break,
-                                }
-                            }
+                            self.drain_disk_done(&mut disk_done_rx);
+                            self.drain_peers(&mut peer_rx, 256);
                             self.flush_pending_disk();
                         }
                         None => disk_done_open = false,
@@ -255,24 +252,10 @@ impl ReplicaRuntime {
                 }
                 Some(frame) = peer_rx.recv() => {
                     self.handle_event(Ev::Peer(frame));
-                    for _ in 0..256 {
-                        match peer_rx.try_recv() {
-                            Ok(frame) => self.handle_event(Ev::Peer(frame)),
-                            Err(_) => break,
-                        }
-                    }
-                    while let Ok(done) = disk_done_rx.try_recv() {
-                        self.handle_disk_done(done);
-                    }
-                    for _ in 0..64 {
-                        match events_rx.try_recv() {
-                            Ok(Ev::Shutdown) => {
-                                self.stop_workers();
-                                return;
-                            }
-                            Ok(more) => self.handle_event(more),
-                            Err(_) => break,
-                        }
+                    self.drain_peers(&mut peer_rx, 256);
+                    self.drain_disk_done(&mut disk_done_rx);
+                    if self.drain_events(&mut events_rx, 64) {
+                        return;
                     }
                     self.flush_pending_disk();
                 }
@@ -281,25 +264,11 @@ impl ReplicaRuntime {
                         Some(Ev::Shutdown) | None => break,
                         Some(ev) => {
                             self.handle_event(ev);
-                            for _ in 0..256 {
-                                match events_rx.try_recv() {
-                                    Ok(Ev::Shutdown) => {
-                                        self.stop_workers();
-                                        return;
-                                    }
-                                    Ok(more) => self.handle_event(more),
-                                    Err(_) => break,
-                                }
+                            if self.drain_events(&mut events_rx, 256) {
+                                return;
                             }
-                            while let Ok(done) = disk_done_rx.try_recv() {
-                                self.handle_disk_done(done);
-                            }
-                            for _ in 0..256 {
-                                match peer_rx.try_recv() {
-                                    Ok(frame) => self.handle_event(Ev::Peer(frame)),
-                                    Err(_) => break,
-                                }
-                            }
+                            self.drain_disk_done(&mut disk_done_rx);
+                            self.drain_peers(&mut peer_rx, 256);
                             self.flush_pending_disk();
                         }
                     }
@@ -311,7 +280,37 @@ impl ReplicaRuntime {
         self.stop_workers();
     }
 
+    fn drain_disk_done(&mut self, disk_done_rx: &mut mpsc::UnboundedReceiver<DiskDone>) {
+        while let Ok(done) = disk_done_rx.try_recv() {
+            self.handle_disk_done(done);
+        }
+    }
+
+    fn drain_peers(&mut self, peer_rx: &mut mpsc::Receiver<PeerFrame>, limit: usize) {
+        for _ in 0..limit {
+            let Ok(frame) = peer_rx.try_recv() else { break };
+            self.handle_event(Ev::Peer(frame));
+        }
+    }
+
+    fn drain_events(&mut self, events_rx: &mut mpsc::Receiver<Ev>, limit: usize) -> bool {
+        for _ in 0..limit {
+            match events_rx.try_recv() {
+                Ok(Ev::Shutdown) => {
+                    self.stop_workers();
+                    return true;
+                }
+                Ok(more) => self.handle_event(more),
+                Err(_) => break,
+            }
+        }
+        false
+    }
+
     fn next_sleep_duration(&self) -> Duration {
+        if self.store.has_pending_compaction() {
+            return Duration::ZERO;
+        }
         let mut wait = Duration::from_millis(100);
         if let Some(Timestamp(t)) = self.replica.next_deadline() {
             let now_ns = self.now_ts().0;
@@ -333,6 +332,7 @@ impl ReplicaRuntime {
         if self.fenced {
             return;
         }
+        self.step_background_compaction();
         if self.replica.next_deadline().is_some_and(|t| t <= self.now_ts()) {
             let now = self.now_ts();
             if let Err(e) = self.replica.handle_timeout(now) {
@@ -436,36 +436,14 @@ impl ReplicaRuntime {
                 });
             }
             Ev::Metrics { reply } => {
-                let members = self.replica.members();
-                let (member_id, leader_id, is_leader, is_learner) = self.node_role(&members);
-                let _ = reply.send(NodeMetrics {
-                    cluster_id: wire_cluster_id(self.cfg.cluster_id),
-                    member_id,
-                    leader_id,
-                    is_leader,
-                    is_learner,
-                    fenced: self.fenced,
-                    member_count: members.len(),
-                    revision: self.store.revision(),
-                    compacted_revision: self.store.compacted_revision(),
-                    db_size_bytes: self.store.approx_size_bytes(),
-                    quota_backend_bytes: self.cfg.quota_backend_bytes,
-                    active_leases: self.store.lease_count(),
-                    active_watches: self.watch_hub.len(),
-                    active_alarms: self.current_alarms().len(),
-                    nospace_alarm: self.store.has_nospace_alarm(),
-                    pending_writes: self.pending_writes.len(),
-                    pending_reads: self.pending_reads.len(),
-                    commit_index: self.replica.commit_index(),
-                    applied_index: self.applied,
-                    consensus: self.replica.metrics().clone(),
-                });
+                let _ = reply.send(self.collect_metrics());
             }
             Ev::ExportSnapshot { reply } => {
                 if self.fenced {
                     let _ = reply.send(Err(NodeError::Fenced));
                     return;
                 }
+                self.flush_compaction_to_worker();
                 let _ = self.snap_tx.send(SnapJob::Export {
                     revision: self.store.revision(),
                     snapshot: self.store.snapshot_view(),

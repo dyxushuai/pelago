@@ -587,3 +587,44 @@ fn nospace_alarm_is_enforced_deterministically_in_store_apply() {
     assert!(!store.has_nospace_alarm());
     store.apply(&put(b"k2", b"v2")).unwrap();
 }
+
+#[test]
+fn deferred_incremental_compaction_converges_with_synchronous_apply() {
+    let mut sync_store = Store::new();
+    let mut def_store = Store::new();
+    let keys: Vec<Bytes> = (0..12).map(|i| Bytes::from(format!("/k/{i:02}"))).collect();
+
+    for round in 0..8 {
+        for (i, k) in keys.iter().enumerate() {
+            let cmd = if round == 7 && i % 2 == 0 {
+                Command::DeleteRange(DeleteRangeReq { key: k.clone(), ..Default::default() })
+            } else {
+                Command::Put(PutReq {
+                    key: k.clone(),
+                    value: Bytes::from(format!("v-{round}-{i}")),
+                    ..Default::default()
+                })
+            };
+            sync_store.apply(&cmd).unwrap();
+            def_store.apply_deferred_compact(&cmd).unwrap();
+        }
+    }
+
+    let mid = sync_store.revision() / 2;
+    let end = sync_store.revision();
+    sync_store.apply(&Command::Compact(CompactReq { revision: mid })).unwrap();
+    def_store.apply_deferred_compact(&Command::Compact(CompactReq { revision: mid })).unwrap();
+    // Run one small slice (2 keys) before issuing an overlapping compaction.
+    assert!(def_store.step_compaction(2));
+    assert!(def_store.has_pending_compaction());
+
+    sync_store.apply(&Command::Compact(CompactReq { revision: end })).unwrap();
+    def_store.apply_deferred_compact(&Command::Compact(CompactReq { revision: end })).unwrap();
+    while def_store.step_compaction(2) {}
+    assert!(!def_store.has_pending_compaction());
+    assert!(def_store.take_garbage().is_some());
+
+    assert_eq!(def_store.approx_size_bytes(), sync_store.approx_size_bytes());
+    assert_eq!(def_store.hash_kv(0).unwrap(), sync_store.hash_kv(0).unwrap());
+    assert_eq!(def_store, sync_store);
+}

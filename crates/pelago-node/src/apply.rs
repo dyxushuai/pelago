@@ -4,9 +4,8 @@
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use bytes::Bytes;
 use pelago_mvcc::{Command, Reply};
-use quepaxa::{Action, Input, Outbound, OutboundClass, PersistId};
+use quepaxa::{Action, Input, OutboundClass};
 use tracing::{debug, warn};
 
 use crate::disk_writer::DiskJob;
@@ -18,40 +17,7 @@ use crate::snapshot_worker::SnapJob;
 use crate::transport::PeerFrame;
 use crate::{LeaseTtlReply, NodeError};
 
-pub(crate) struct PendingPersist {
-    pub(crate) id: PersistId,
-    pub(crate) records: Vec<Bytes>,
-    pub(crate) then: Vec<Outbound>,
-}
-
 impl ReplicaRuntime {
-    pub(crate) fn queue_persist(
-        &mut self,
-        id: PersistId,
-        records: Vec<Bytes>,
-        then: Vec<Outbound>,
-        replace: bool,
-    ) {
-        if replace {
-            self.flush_pending_disk();
-            let _ = self.disk_tx.send(DiskJob::Persist { id, records, then, replace: true });
-            return;
-        }
-        if let Some(pending) = &mut self.pending_disk {
-            pending.id = id;
-            pending.records.extend(records);
-            pending.then.extend(then);
-        } else {
-            self.pending_disk = Some(PendingPersist { id, records, then });
-        }
-    }
-
-    pub(crate) fn flush_pending_disk(&mut self) {
-        if let Some(PendingPersist { id, records, then }) = self.pending_disk.take() {
-            let _ = self.disk_tx.send(DiskJob::Persist { id, records, then, replace: false });
-        }
-    }
-
     fn fence_local(&mut self) {
         self.fenced = true;
         self.fenced_flag.store(true, Ordering::Release);
@@ -254,6 +220,7 @@ impl ReplicaRuntime {
                     continue;
                 }
                 if applied_advanced
+                    && !self.store.has_pending_compaction()
                     && self.cfg.quota_backend_bytes > 0
                     && self.store.approx_size_bytes().max(0) as u64 >= self.cfg.quota_backend_bytes
                     && self.maybe_trigger_nospace_alarm()
@@ -280,8 +247,9 @@ impl ReplicaRuntime {
                         let now_inst = Instant::now();
                         for entry in entries {
                             let res = match Command::decode(&entry.payload) {
-                                Ok(cmd) => match self.store.apply(&cmd) {
+                                Ok(cmd) => match self.store.apply_deferred_compact(&cmd) {
                                     Ok(applied) => {
+                                        self.flush_compact_garbage();
                                         self.apply_member_meta_side_effect(&cmd, &applied);
                                         self.watch_hub.on_commit(applied.revision, &applied.events);
                                         if let Some(cr) = applied.compacted_rev {
@@ -364,9 +332,38 @@ impl ReplicaRuntime {
             self.maybe_broadcast_learner_progress(false);
         }
 
-        // Snapshot only after every Commit in `actions` has been applied so `self.applied`
-        // matches `self.replica.emitted_index()` and `core_state()` covers `0..=through`.
+        self.maybe_schedule_snapshot();
+    }
+
+    pub(crate) fn flush_compact_garbage(&mut self) {
+        if let Some(garbage) = self.store.take_garbage() {
+            let _ = self.snap_tx.send(SnapJob::DropGarbage(garbage));
+        }
+    }
+
+    pub(crate) fn step_background_compaction(&mut self) {
+        if !self.store.has_pending_compaction() {
+            return;
+        }
+        let still_running = self.store.step_compaction(64);
+        self.flush_compact_garbage();
+        if !still_running {
+            self.maybe_schedule_snapshot();
+        }
+    }
+
+    pub(crate) fn flush_compaction_to_worker(&mut self) {
+        if self.store.has_pending_compaction() {
+            self.store.flush_compaction();
+            self.flush_compact_garbage();
+        }
+    }
+
+    pub(crate) fn maybe_schedule_snapshot(&mut self) {
+        // Snapshot only after every Commit in `actions` has been applied and no background
+        // compaction is mid-flight so `snapshot_view()` is minimal and consistent with `emitted_index`.
         if !self.snapshotting
+            && !self.store.has_pending_compaction()
             && self.cfg.snapshot_every > 0
             && self.applied > 0
             && self.applied == self.replica.emitted_index()
@@ -406,17 +403,16 @@ impl ReplicaRuntime {
             Some(PendingWrite::MemberAddLearner(tx)) => {
                 let _ = tx.send(res.and_then(|a| {
                     let Reply::MemberAdd { revision, id: new_id, .. } = a.reply else {
-                        return Err(NodeError::Consensus(
-                            "unexpected reply for MemberAdd".to_owned(),
-                        ));
+                        return Err(NodeError::Consensus("unexpected reply for MemberAdd".into()));
                     };
-                    let members = self.build_member_list();
                     let wire_id = wire_member_id(new_id);
+                    let members = self.build_member_list();
                     let added = members
-                        .into_iter()
+                        .iter()
                         .find(|m| m.id == wire_id)
+                        .cloned()
                         .ok_or(NodeError::MemberNotFound(wire_id))?;
-                    Ok((revision, added, self.build_member_list()))
+                    Ok((revision, added, members))
                 }));
             }
             Some(PendingWrite::MembersReply(tx)) => {
@@ -428,36 +424,38 @@ impl ReplicaRuntime {
         }
     }
 
-    pub(crate) fn exec_read_task(&self, task: ReadTask) {
+    pub(crate) fn exec_read_task(&mut self, task: ReadTask) {
+        let rev = self.store.revision();
         match task {
             ReadTask::Range { req, reply } => {
                 let _ = reply.send(self.store.range(&req).map_err(NodeError::Mvcc));
             }
             ReadTask::LeaseTtl { id, include_keys, reply } => {
-                let revision = self.store.revision();
                 let out = match self.store.lease_info(id, include_keys) {
-                    Some(info) => {
-                        let remaining_ttl_secs = self
+                    Some(info) => LeaseTtlReply {
+                        revision: rev,
+                        remaining_ttl_secs: self
                             .lease_schedule
                             .remaining_ttl_secs(id, Instant::now())
-                            .unwrap_or(info.ttl_secs);
-                        LeaseTtlReply { revision, info: Some(info), remaining_ttl_secs }
-                    }
-                    None => LeaseTtlReply { revision, info: None, remaining_ttl_secs: -1 },
+                            .unwrap_or(info.ttl_secs),
+                        info: Some(info),
+                    },
+                    None => LeaseTtlReply { revision: rev, info: None, remaining_ttl_secs: -1 },
                 };
                 let _ = reply.send(Ok(out));
             }
             ReadTask::LeaseList { reply } => {
-                let _ = reply.send(Ok((self.store.revision(), self.store.list_leases())));
+                let _ = reply.send(Ok((rev, self.store.list_leases())));
             }
             ReadTask::Members { reply } => {
-                let _ = reply.send(Ok((self.store.revision(), self.build_member_list())));
+                let _ = reply.send(Ok((rev, self.build_member_list())));
             }
             ReadTask::HashKv { revision, reply } => {
+                self.flush_compaction_to_worker();
                 let _ = reply.send(self.store.hash_kv(revision).map_err(NodeError::Mvcc));
             }
             ReadTask::Alarms { reply } => {
-                let _ = reply.send(Ok((self.store.revision(), self.current_alarms())));
+                let _ = reply.send(Ok((rev, self.current_alarms())));
             }
         }
     }

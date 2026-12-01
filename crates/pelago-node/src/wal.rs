@@ -77,10 +77,38 @@ pub(crate) fn decode_node_snapshot(raw: &[u8]) -> Result<NodeSnapshot, String> {
     Ok(NodeSnapshot { through, core, store })
 }
 
-/// Append-only WAL backed by `records.log` in `dir`.
+/// Append-only WAL backed by numbered segment files (`wal-{seq:016}.log`) with atomic
+/// rotation on snapshot compaction (migrates seamlessly from legacy `records.log`).
 pub(crate) struct Wal {
     dir: PathBuf,
+    active_path: PathBuf,
+    seq: u64,
     file: File,
+}
+
+struct WalDirScan {
+    segments: Vec<(u64, PathBuf)>,
+    tmps: Vec<PathBuf>,
+}
+
+fn scan_wal_dir(dir: &Path) -> io::Result<WalDirScan> {
+    let mut segments = Vec::new();
+    let mut tmps = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if s.starts_with("wal-") && s.ends_with(".tmp") {
+            tmps.push(entry.path());
+        } else if let Some(mid) = s.strip_prefix("wal-").and_then(|rest| rest.strip_suffix(".log"))
+            && !mid.is_empty()
+            && let Ok(seq) = mid.parse::<u64>()
+        {
+            segments.push((seq, entry.path()));
+        }
+    }
+    segments.sort_by_key(|(seq, _)| *seq);
+    Ok(WalDirScan { segments, tmps })
 }
 
 impl Wal {
@@ -89,19 +117,44 @@ impl Wal {
         &self.dir
     }
 
-    /// Opens or creates the data directory and loads all valid WAL records, truncating any
-    /// genuine torn tail.
-    pub(crate) fn open(dir: &Path) -> io::Result<(Self, Vec<Bytes>)> {
-        fs::create_dir_all(dir)?;
-        let path = dir.join("records.log");
-        let mut file =
-            OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path)?;
-        let records = read_and_recover_log(&mut file)?;
-        file.seek(SeekFrom::End(0))?;
-        Ok((Self { dir: dir.to_path_buf(), file }, records))
+    /// Active WAL segment file path (for tests verifying on-disk framing).
+    #[cfg(test)]
+    pub(crate) fn active_path(&self) -> &Path {
+        &self.active_path
     }
 
-    /// Appends `records` and flushes data blocks (`sync_data`) to the WAL.
+    /// Opens or creates the data directory and loads all valid WAL records from the newest segment,
+    /// cleaning up stale pre-crash segments and truncating any genuine torn tail.
+    pub(crate) fn open(dir: &Path) -> io::Result<(Self, Vec<Bytes>)> {
+        fs::create_dir_all(dir)?;
+        let WalDirScan { mut segments, tmps } = scan_wal_dir(dir)?;
+        for tmp in tmps {
+            let _ = fs::remove_file(tmp);
+        }
+        let legacy = dir.join("records.log");
+        let (seq, active_path) = if let Some(latest) = segments.pop() {
+            for (_, old) in segments {
+                let _ = fs::remove_file(old);
+            }
+            let _ = fs::remove_file(&legacy);
+            latest
+        } else if legacy.exists() {
+            (0, legacy)
+        } else {
+            (1, dir.join("wal-0000000000000001.log"))
+        };
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&active_path)?;
+        let records = read_and_recover_log(&mut file)?;
+        file.seek(SeekFrom::End(0))?;
+        Ok((Self { dir: dir.to_path_buf(), active_path, seq, file }, records))
+    }
+
+    /// Appends `records` and flushes data blocks (`sync_data`) to the active WAL segment.
     pub(crate) fn append(&mut self, records: &[Bytes]) -> io::Result<()> {
         if records.is_empty() {
             return Ok(());
@@ -114,9 +167,11 @@ impl Wal {
         self.file.sync_data()
     }
 
-    /// Atomically replaces `records.log` with `records` (used after `quepaxa` compaction).
-    pub(crate) fn replace(&mut self, records: &[Bytes]) -> io::Result<()> {
-        let tmp = self.dir.join("records.tmp");
+    /// Atomically rotates the WAL to a brand-new segment containing `records`, returning the
+    /// superseded segment path so the caller can unlink it off the persistence critical path.
+    pub(crate) fn replace(&mut self, records: &[Bytes]) -> io::Result<PathBuf> {
+        let next_seq = self.seq.saturating_add(1).max(1);
+        let tmp = self.dir.join(format!("wal-{next_seq:016}.tmp"));
         let mut f = File::create(&tmp)?;
         let mut buf = Vec::with_capacity(records.iter().map(|r| HEADER_LEN + r.len()).sum());
         for rec in records {
@@ -128,13 +183,14 @@ impl Wal {
         f.sync_all()?;
         drop(f);
 
-        let dst = self.dir.join("records.log");
+        let dst = self.dir.join(format!("wal-{next_seq:016}.log"));
         fs::rename(&tmp, &dst)?;
         sync_dir(&self.dir)?;
         let mut reopened = OpenOptions::new().read(true).write(true).open(&dst)?;
         reopened.seek(SeekFrom::End(0))?;
         self.file = reopened;
-        Ok(())
+        self.seq = next_seq;
+        Ok(std::mem::replace(&mut self.active_path, dst))
     }
 }
 
@@ -204,15 +260,24 @@ pub fn restore_bootstrap_snapshot(
     let wal_path = data_dir.join("records.log");
     let snap_path = data_dir.join("snapshot.bin");
     let boot_path = data_dir.join("bootstrap.snap");
-    if !force && (wal_path.exists() || snap_path.exists() || boot_path.exists()) {
+    let WalDirScan { segments, tmps } =
+        scan_wal_dir(data_dir).map_err(|e| format!("scan wal dir: {e}"))?;
+    if !force
+        && (wal_path.exists() || !segments.is_empty() || snap_path.exists() || boot_path.exists())
+    {
         return Err(format!(
             "data directory {} already contains pelago state (pass --force to overwrite)",
             data_dir.display()
         ));
     }
     if force {
-        for p in [&wal_path, &snap_path] {
-            if let Err(e) = fs::remove_file(p)
+        let stale = [&wal_path, &snap_path]
+            .into_iter()
+            .cloned()
+            .chain(segments.into_iter().map(|(_, p)| p))
+            .chain(tmps);
+        for p in stale {
+            if let Err(e) = fs::remove_file(&p)
                 && e.kind() != io::ErrorKind::NotFound
             {
                 return Err(format!("remove {}: {e}", p.display()));

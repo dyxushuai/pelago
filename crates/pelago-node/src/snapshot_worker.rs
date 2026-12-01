@@ -4,10 +4,11 @@
 //! Runs on its own OS thread (`pelago-snap-{id}`), completely decoupled from both the
 //! single-threaded replica event loop and the hot-path WAL `fdatasync` thread.
 
+use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 
 use bytes::Bytes;
-use pelago_mvcc::{StoreSnapshot, encode_snapshot_view};
+use pelago_mvcc::{CompactGarbage, StoreSnapshot, encode_snapshot_view};
 use quepaxa::OutboundClass;
 use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
@@ -36,6 +37,8 @@ pub(crate) enum SnapJob {
         snapshot: StoreSnapshot,
         reply: oneshot::Sender<Result<(i64, Bytes), NodeError>>,
     },
+    RemoveFiles(Vec<PathBuf>),
+    DropGarbage(CompactGarbage),
     Stop,
 }
 
@@ -99,6 +102,16 @@ pub(crate) fn run_snapshot_worker(
                 let bytes = encode_snapshot_view(&snapshot);
                 let _ = reply.send(Ok((revision, bytes)));
             }
+            SnapJob::RemoveFiles(paths) => {
+                for path in paths {
+                    if let Err(e) = std::fs::remove_file(&path)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        warn!("node {self_id}: failed to remove stale {}: {e}", path.display());
+                    }
+                }
+            }
+            SnapJob::DropGarbage(garbage) => drop(garbage),
             SnapJob::Stop => return,
         }
     }
