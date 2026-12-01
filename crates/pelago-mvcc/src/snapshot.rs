@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::{BufMut, Bytes, BytesMut};
 use thiserror::Error;
 
-use crate::codec::Reader;
+use crate::codec::{Reader, put_bytes, put_member_meta};
 use crate::command::MemberMeta;
 use crate::compact::CompactGarbage;
 use crate::key_index::{KeyHistory, RevKeys, VersionEntry};
@@ -118,20 +118,6 @@ pub fn encode_snapshot_body_into(snap: &StoreSnapshot, buf: &mut BytesMut) {
     encode_snapshot_body_into_sized(snap, buf);
 }
 
-#[inline]
-fn put_snap_bytes(buf: &mut BytesMut, b: &[u8]) {
-    buf.put_u32_le(u32::try_from(b.len()).expect("snapshot field exceeds u32::MAX"));
-    buf.put_slice(b);
-}
-
-#[inline]
-fn put_snap_str_vec(buf: &mut BytesMut, items: &[String]) {
-    buf.put_u32_le(u32::try_from(items.len()).expect("too many strings"));
-    for s in items {
-        put_snap_bytes(buf, s.as_bytes());
-    }
-}
-
 fn snapshot_body_encoded_len(snap: &StoreSnapshot) -> usize {
     let mut len = 8 + 8 + 8 + 8 + 4; // rev, compacted, next_id, next_epoch, lease_count
     for rec in snap.leases.raw_leases().values() {
@@ -184,14 +170,14 @@ fn encode_snapshot_body_into_sized(snap: &StoreSnapshot, buf: &mut BytesMut) {
         buf.put_u64_le(rec.epoch);
         buf.put_u32_le(u32::try_from(rec.keys.len()).expect("too many lease keys"));
         for k in &rec.keys {
-            put_snap_bytes(buf, k);
+            put_bytes(buf, k);
         }
     }
 
     // Keys + MVCC histories
     buf.put_u32_le(u32::try_from(snap.keys.len()).expect("too many keys"));
     for (key, hist) in &snap.keys {
-        put_snap_bytes(buf, key);
+        put_bytes(buf, key);
         buf.put_u32_le(u32::try_from(hist.len()).expect("too many history entries"));
         for (rev, entry) in hist.iter_entries() {
             buf.put_i64_le(rev.main);
@@ -203,7 +189,7 @@ fn encode_snapshot_body_into_sized(snap: &StoreSnapshot, buf: &mut BytesMut) {
                     buf.put_i64_le(kv.mod_revision);
                     buf.put_i64_le(kv.version);
                     buf.put_i64_le(kv.lease);
-                    put_snap_bytes(buf, &kv.value);
+                    put_bytes(buf, &kv.value);
                 }
                 VersionEntry::Delete { mod_revision } => {
                     buf.put_u8(2);
@@ -227,10 +213,7 @@ fn encode_snapshot_body_into_sized(snap: &StoreSnapshot, buf: &mut BytesMut) {
     );
     for (&id, meta) in &snap.member_meta {
         buf.put_u32_le(id);
-        put_snap_bytes(buf, meta.name.as_bytes());
-        put_snap_str_vec(buf, &meta.peer_urls);
-        put_snap_str_vec(buf, &meta.client_urls);
-        buf.put_u8(u8::from(meta.is_learner));
+        put_member_meta(buf, meta);
     }
     buf.put_u32_le(
         u32::try_from(snap.pending_reconfigs.len()).expect("too many pending reconfigs"),
@@ -374,16 +357,8 @@ pub fn decode_snapshot_body(body: &[u8]) -> Result<Store, SnapshotError> {
     let mut member_meta = BTreeMap::new();
     for _ in 0..meta_count {
         let id = r.u32()?;
-        let name = r.str()?;
-        let peer_urls = r.str_vec()?;
-        let client_urls = r.str_vec()?;
-        let is_learner = match r.u8()? {
-            0 => false,
-            1 => true,
-            _ => return Err(SnapshotError::Corrupt("invalid is_learner bool")),
-        };
-        if member_meta.insert(id, MemberMeta { name, peer_urls, client_urls, is_learner }).is_some()
-        {
+        let meta = r.member_meta()?;
+        if member_meta.insert(id, meta).is_some() {
             return Err(SnapshotError::Corrupt("duplicate member metadata in snapshot"));
         }
     }

@@ -1,6 +1,5 @@
 //! Unit tests for reliable latest-wins peer snapshot delivery and peer TLS/mTLS.
 
-use std::collections::HashMap;
 use std::net::TcpListener as StdTcpListener;
 use std::time::Duration;
 
@@ -46,11 +45,8 @@ async fn large_snapshot_delivered_under_bulk_saturation_and_delayed_peer() {
     // Start the peer listener AFTER the snapshot was queued -> retry loop must deliver it intact!
     tokio::time::sleep(Duration::from_millis(150)).await;
     let (in_tx, mut in_rx) = mpsc::channel(4096);
-    let peers = HashMap::new();
     let _mesh = PeerMesh::start(
-        1,
         target_addr,
-        &peers,
         None,
         in_tx,
         sd_rx,
@@ -125,9 +121,7 @@ async fn peer_mesh_mtls_delivers_frames_and_rejects_untrusted_peer() {
     let (sd_tx, sd_rx) = watch::channel(false);
     let (in_tx, mut in_rx) = mpsc::channel(64);
     let mesh = PeerMesh::start(
-        1,
         pick_free_port(),
-        &HashMap::new(),
         Some(valid_tls.clone()),
         in_tx,
         sd_rx.clone(),
@@ -193,9 +187,7 @@ async fn snapshot_slot_coalesces_latest_wins_and_recovers_from_partition() {
     let (sd_tx, sd_rx) = watch::channel(false);
     let (in_tx, mut in_rx) = mpsc::channel(64);
     let _mesh = PeerMesh::start(
-        1,
         target_addr,
-        &HashMap::new(),
         None,
         in_tx,
         sd_rx.clone(),

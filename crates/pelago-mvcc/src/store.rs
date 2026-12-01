@@ -328,7 +328,7 @@ impl Store {
         let Some(bounds) = range.btree_bounds() else {
             return Vec::new();
         };
-        self.keys.range(bounds).filter_map(|(_, hist)| hist.get_at(rev)).collect()
+        self.keys.range::<[u8], _>(bounds).filter_map(|(_, hist)| hist.get_at(rev)).collect()
     }
 
     pub(crate) fn put_at(
@@ -425,7 +425,7 @@ impl Store {
         let mut events = Vec::new();
         let mut deleted = 0usize;
 
-        for (key, hist) in self.keys.range_mut(bounds) {
+        for (key, hist) in self.keys.range_mut::<[u8], _>(bounds) {
             let Some(prev) = hist.latest().cloned() else {
                 continue;
             };

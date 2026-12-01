@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 
 use crate::transport::PeerFrame;
 use crate::wal::NodeSnapshot;
-use crate::{LeaseTtlReply, MemberInfo, NodeError, NodeMetrics, StatusInfo};
+use crate::{LeaseTtlReply, MemberInfo, NodeError, NodeMetrics};
 
 /// Result returned by linearizable or fenced `Alarms` reads.
 pub(crate) type AlarmsReply = Result<(i64, Vec<(u64, u8)>), NodeError>;
@@ -114,9 +114,6 @@ pub(crate) enum Ev {
     WatchProgress {
         stream_id: StreamId,
         sink: WatchSink,
-    },
-    Status {
-        reply: oneshot::Sender<StatusInfo>,
     },
     Metrics {
         reply: oneshot::Sender<NodeMetrics>,

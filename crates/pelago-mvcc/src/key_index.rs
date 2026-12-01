@@ -77,6 +77,18 @@ impl PartialEq for KeyHistory {
 
 impl Eq for KeyHistory {}
 
+fn chunk_keep_from(chunk: &[(Revision, VersionEntry)], compact_rev: i64) -> usize {
+    let split = chunk.partition_point(|(r, _)| r.main < compact_rev);
+    match &chunk[split - 1].1 {
+        VersionEntry::Put(_) => split - 1,
+        VersionEntry::Delete { .. } => split,
+    }
+}
+
+fn entries_bytes(entries: &[(Revision, VersionEntry)]) -> usize {
+    entries.iter().fold(0usize, |acc, (_, e)| acc.saturating_add(entry_bytes(e)))
+}
+
 impl KeyHistory {
     pub(crate) fn from_entries(entries: Vec<(Revision, VersionEntry)>) -> Self {
         if entries.is_empty() {
@@ -106,12 +118,7 @@ impl KeyHistory {
         if let Some(&(first, _)) = self.tail.first()
             && first.main < compact_rev
         {
-            let split = self.tail.partition_point(|(r, _)| r.main < compact_rev);
-            let keep_from = match &self.tail[split - 1].1 {
-                VersionEntry::Put(_) => split - 1,
-                VersionEntry::Delete { .. } => split,
-            };
-            return (self.sealed.len(), keep_from);
+            return (self.sealed.len(), chunk_keep_from(&self.tail, compact_rev));
         }
         let c_split = self.sealed.partition_point(|c| c[0].0.main < compact_rev);
         if c_split == 0 {
@@ -119,11 +126,7 @@ impl KeyHistory {
         }
         let c_idx = c_split - 1;
         let chunk = &self.sealed[c_idx];
-        let split = chunk.partition_point(|(r, _)| r.main < compact_rev);
-        let keep_from = match &chunk[split - 1].1 {
-            VersionEntry::Put(_) => split - 1,
-            VersionEntry::Delete { .. } => split,
-        };
+        let keep_from = chunk_keep_from(chunk, compact_rev);
         if keep_from >= chunk.len() { (c_idx + 1, 0) } else { (c_idx, keep_from) }
     }
 
@@ -295,11 +298,7 @@ impl KeyHistory {
         if let Some(&(first, _)) = self.tail.first()
             && first.main < compact_rev
         {
-            let split = self.tail.partition_point(|(r, _)| r.main < compact_rev);
-            let keep_from = match &self.tail[split - 1].1 {
-                VersionEntry::Put(_) => split - 1,
-                VersionEntry::Delete { .. } => split,
-            };
+            let keep_from = chunk_keep_from(&self.tail, compact_rev);
             garbage.append(&mut self.sealed);
             if keep_from >= self.tail.len() {
                 if !self.tail.is_empty() {
@@ -313,7 +312,8 @@ impl KeyHistory {
                 let rem = Arc::new(self.tail[keep_from..].to_vec());
                 garbage.push(std::mem::replace(&mut self.tail, rem));
             }
-            self.recount();
+            self.total_entries = self.tail.len();
+            self.approx_bytes = entries_bytes(&self.tail);
             return self.total_entries == 0;
         }
 
@@ -324,49 +324,26 @@ impl KeyHistory {
         let c_idx = c_split - 1;
         let mut drained_bytes = 0usize;
         let mut drained_count = 0usize;
-        if c_idx > 0 {
-            for c in self.sealed.drain(0..c_idx) {
-                drained_count += c.len();
-                for (_, e) in c.iter() {
-                    drained_bytes = drained_bytes.saturating_add(entry_bytes(e));
-                }
-                garbage.push(c);
-            }
+        for c in self.sealed.drain(0..c_idx) {
+            drained_count += c.len();
+            drained_bytes = drained_bytes.saturating_add(entries_bytes(&c));
+            garbage.push(c);
         }
-        let chunk = &self.sealed[0];
-        let split = chunk.partition_point(|(r, _)| r.main < compact_rev);
-        let keep_from = match &chunk[split - 1].1 {
-            VersionEntry::Put(_) => split - 1,
-            VersionEntry::Delete { .. } => split,
-        };
-        if keep_from >= chunk.len() {
+        let keep_from = chunk_keep_from(&self.sealed[0], compact_rev);
+        if keep_from >= self.sealed[0].len() {
             let removed = self.sealed.remove(0);
             drained_count += removed.len();
-            for (_, e) in removed.iter() {
-                drained_bytes = drained_bytes.saturating_add(entry_bytes(e));
-            }
+            drained_bytes = drained_bytes.saturating_add(entries_bytes(&removed));
             garbage.push(removed);
         } else if keep_from > 0 {
-            for (_, e) in &chunk[..keep_from] {
-                drained_bytes = drained_bytes.saturating_add(entry_bytes(e));
-            }
+            drained_bytes =
+                drained_bytes.saturating_add(entries_bytes(&self.sealed[0][..keep_from]));
             drained_count += keep_from;
             Arc::make_mut(&mut self.sealed[0]).drain(0..keep_from);
         }
         self.total_entries = self.total_entries.saturating_sub(drained_count);
         self.approx_bytes = self.approx_bytes.saturating_sub(drained_bytes);
         self.total_entries == 0
-    }
-
-    fn recount(&mut self) {
-        let mut count = 0usize;
-        let mut bytes = 0usize;
-        for (_, e) in self.iter_entries() {
-            count += 1;
-            bytes = bytes.saturating_add(entry_bytes(e));
-        }
-        self.total_entries = count;
-        self.approx_bytes = bytes;
     }
 }
 

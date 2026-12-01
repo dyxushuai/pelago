@@ -1,7 +1,6 @@
 //! TCP peer mesh transport with traffic-class separation (`Control`, `Consensus`, `Bulk`),
 //! optional TLS/mTLS, and dedicated reliable latest-wins peer snapshot delivery.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -138,20 +137,15 @@ impl PeerLink {
     }
 }
 
-/// Manages the inbound TCP/TLS listener and outbound links to every peer.
+/// Manages the inbound TCP/TLS peer listener.
 pub(crate) struct PeerMesh {
-    #[allow(dead_code)]
-    pub(crate) links: HashMap<u32, PeerLink>,
     pub(crate) listen_addr: SocketAddr,
 }
 
 impl PeerMesh {
-    /// Binds `listen_addr` synchronously on `rt` and spawns inbound + outbound peer tasks.
-    #[allow(clippy::too_many_arguments)]
+    /// Binds `listen_addr` synchronously on `rt` and spawns the inbound peer accept loop.
     pub(crate) fn start(
-        me: u32,
         listen_addr: SocketAddr,
-        peers: &HashMap<u32, SocketAddr>,
         tls: Option<PeerTlsState>,
         inbound_tx: mpsc::Sender<PeerFrame>,
         shutdown: watch::Receiver<bool>,
@@ -161,16 +155,6 @@ impl PeerMesh {
         let std_listener = std::net::TcpListener::bind(listen_addr)?;
         std_listener.set_nonblocking(true)?;
         let actual_addr = std_listener.local_addr()?;
-
-        let mut links = HashMap::with_capacity(peers.len());
-        for (&id, &addr) in peers {
-            if id != me {
-                links.insert(
-                    id,
-                    PeerLink::spawn(id, addr, tls.clone(), shutdown.clone(), fault.clone(), rt),
-                );
-            }
-        }
 
         let accept_shutdown = shutdown;
         let accept_fault = fault;
@@ -217,7 +201,7 @@ impl PeerMesh {
             }
         });
 
-        Ok(Self { links, listen_addr: actual_addr })
+        Ok(Self { listen_addr: actual_addr })
     }
 }
 

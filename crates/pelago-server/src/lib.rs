@@ -26,7 +26,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 
 use crate::cluster::{ClusterService, MaintenanceService};
-pub use crate::health::{serve_health, serve_health_incoming};
+pub use crate::health::serve_health_incoming;
 use crate::kv::KvService;
 use crate::lease::LeaseService;
 pub use crate::tls::ServerTlsOptions;

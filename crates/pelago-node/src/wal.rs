@@ -162,22 +162,30 @@ impl Wal {
         ))
     }
 
-    /// Appends `records` and flushes data blocks (`sync_data`) to the active WAL segment.
-    pub(crate) fn append(&mut self, records: &[Bytes]) -> io::Result<()> {
-        if records.is_empty() {
-            return Ok(());
-        }
+    fn fill_scratch(&mut self, records: &[Bytes]) {
         self.scratch.clear();
         let needed: usize = records.iter().map(|r| HEADER_LEN + r.len()).sum();
         self.scratch.reserve(needed);
         for rec in records {
             encode_frame(rec, &mut self.scratch);
         }
-        let res = self.file.write_all(&self.scratch).and_then(|()| self.file.sync_data());
+    }
+
+    fn trim_scratch(&mut self) {
         if self.scratch.capacity() > (4 << 20) {
             self.scratch.clear();
             self.scratch.shrink_to(64 << 10);
         }
+    }
+
+    /// Appends `records` and flushes data blocks (`sync_data`) to the active WAL segment.
+    pub(crate) fn append(&mut self, records: &[Bytes]) -> io::Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        self.fill_scratch(records);
+        let res = self.file.write_all(&self.scratch).and_then(|()| self.file.sync_data());
+        self.trim_scratch();
         res
     }
 
@@ -185,33 +193,40 @@ impl Wal {
     /// superseded segment path so the caller can unlink it off the persistence critical path.
     pub(crate) fn replace(&mut self, records: &[Bytes]) -> io::Result<PathBuf> {
         let next_seq = self.seq + 1;
-        let tmp = self.dir.join(format!("wal-{next_seq:016}.tmp"));
-        let mut f = File::create(&tmp)?;
-        self.scratch.clear();
-        let needed: usize = records.iter().map(|r| HEADER_LEN + r.len()).sum();
-        self.scratch.reserve(needed);
-        for rec in records {
-            encode_frame(rec, &mut self.scratch);
-        }
-        if !self.scratch.is_empty() {
-            f.write_all(&self.scratch)?;
-        }
-        if self.scratch.capacity() > (4 << 20) {
-            self.scratch.clear();
-            self.scratch.shrink_to(64 << 10);
-        }
-        f.sync_all()?;
-        drop(f);
-
-        let dst = self.dir.join(format!("wal-{next_seq:016}.log"));
-        fs::rename(&tmp, &dst)?;
-        sync_dir(&self.dir)?;
+        self.fill_scratch(records);
+        let dst = write_file_atomic(
+            &self.dir,
+            &format!("wal-{next_seq:016}.tmp"),
+            &format!("wal-{next_seq:016}.log"),
+            &self.scratch,
+        );
+        self.trim_scratch();
+        let dst = dst?;
         let mut reopened = OpenOptions::new().read(true).write(true).open(&dst)?;
         reopened.seek(SeekFrom::End(0))?;
         self.file = reopened;
         self.seq = next_seq;
         Ok(std::mem::replace(&mut self.active_path, dst))
     }
+}
+
+fn write_file_atomic(
+    dir: &Path,
+    tmp_name: &str,
+    final_name: &str,
+    bytes: &[u8],
+) -> io::Result<PathBuf> {
+    let tmp = dir.join(tmp_name);
+    let mut f = File::create(&tmp)?;
+    if !bytes.is_empty() {
+        f.write_all(bytes)?;
+    }
+    f.sync_all()?;
+    drop(f);
+    let dst = dir.join(final_name);
+    fs::rename(&tmp, &dst)?;
+    sync_dir(dir)?;
+    Ok(dst)
 }
 
 /// Monotonic atomic snapshot persistence (`snapshot.bin`).
@@ -244,13 +259,7 @@ impl SnapshotStore {
         if guard.is_some_and(|n| n >= through) {
             return Ok(false);
         }
-        let tmp = self.dir.join("snapshot.tmp");
-        let mut f = File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, self.dir.join("snapshot.bin"))?;
-        sync_dir(&self.dir)?;
+        write_file_atomic(&self.dir, "snapshot.tmp", "snapshot.bin", bytes)?;
         *guard = Some(through);
         Ok(true)
     }
@@ -299,13 +308,8 @@ pub fn restore_bootstrap_snapshot(
         }
     }
 
-    let tmp = data_dir.join("bootstrap.tmp");
-    let mut f = File::create(&tmp).map_err(|e| format!("create bootstrap tmp: {e}"))?;
-    f.write_all(snap_bytes).map_err(|e| format!("write bootstrap tmp: {e}"))?;
-    f.sync_all().map_err(|e| format!("fsync bootstrap tmp: {e}"))?;
-    drop(f);
-    fs::rename(&tmp, &boot_path).map_err(|e| format!("rename bootstrap.snap: {e}"))?;
-    sync_dir(data_dir).map_err(|e| format!("fsync data dir: {e}"))?;
+    write_file_atomic(data_dir, "bootstrap.tmp", "bootstrap.snap", snap_bytes)
+        .map_err(|e| format!("write bootstrap.snap: {e}"))?;
     Ok(rev)
 }
 

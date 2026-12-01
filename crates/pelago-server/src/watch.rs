@@ -187,56 +187,31 @@ fn parse_watch_create(cr: WatchCreateRequest) -> WatchSpec {
 }
 
 fn watch_msg_to_proto(node: &NodeHandle, msg: WatchMessage) -> WatchResponse {
+    let base = |watch_id, revision| WatchResponse {
+        header: header(node, revision),
+        watch_id,
+        ..Default::default()
+    };
     match msg {
-        WatchMessage::Created { watch_id, revision } => WatchResponse {
-            header: header(node, revision),
-            watch_id,
-            created: true,
-            canceled: false,
-            compact_revision: 0,
-            cancel_reason: String::new(),
-            fragment: false,
-            events: Vec::new(),
-        },
+        WatchMessage::Created { watch_id, revision } => {
+            WatchResponse { created: true, ..base(watch_id, revision) }
+        }
         WatchMessage::Rejected { revision, reason } => WatchResponse {
-            header: header(node, revision),
-            watch_id: -1,
             created: true,
             canceled: true,
-            compact_revision: 0,
             cancel_reason: reason,
-            fragment: false,
-            events: Vec::new(),
+            ..base(-1, revision)
         },
         WatchMessage::Events { watch_id, revision, events } => WatchResponse {
-            header: header(node, revision),
-            watch_id,
-            created: false,
-            canceled: false,
-            compact_revision: 0,
-            cancel_reason: String::new(),
-            fragment: false,
             events: events.iter().cloned().map(from_event).collect(),
+            ..base(watch_id, revision)
         },
-        WatchMessage::Progress { watch_id, revision } => WatchResponse {
-            header: header(node, revision),
-            watch_id,
-            created: false,
-            canceled: false,
-            compact_revision: 0,
-            cancel_reason: String::new(),
-            fragment: false,
-            events: Vec::new(),
-        },
+        WatchMessage::Progress { watch_id, revision } => base(watch_id, revision),
         WatchMessage::Canceled { watch_id, revision, compact_revision, reason } => WatchResponse {
-            header: header(node, revision),
-            watch_id,
-            created: false,
             canceled: true,
             compact_revision,
             cancel_reason: reason,
-            fragment: false,
-            events: Vec::new(),
+            ..base(watch_id, revision)
         },
         WatchMessage::StreamError { .. } => unreachable!("handled before proto conversion"),
     }

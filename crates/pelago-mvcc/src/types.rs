@@ -36,6 +36,8 @@ pub struct KeyRange {
     pub range_end: Bytes,
 }
 
+pub(crate) type KeyBounds<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);
+
 impl KeyRange {
     /// Creates a new [`KeyRange`].
     #[must_use]
@@ -78,21 +80,24 @@ impl KeyRange {
         candidate >= self.key.as_ref() && candidate < self.range_end.as_ref()
     }
 
+    /// Returns borrowed `BTreeMap::range` bounds equivalent to [`Self::matches`], or `None` if empty.
+    pub(crate) fn slice_bounds<'a>(key: &'a [u8], range_end: &'a [u8]) -> Option<KeyBounds<'a>> {
+        if range_end.is_empty() {
+            return Some((Bound::Included(key), Bound::Included(key)));
+        }
+        if range_end == b"\0" {
+            return Some(if key == b"\0" {
+                (Bound::Unbounded, Bound::Unbounded)
+            } else {
+                (Bound::Included(key), Bound::Unbounded)
+            });
+        }
+        (key < range_end).then_some((Bound::Included(key), Bound::Excluded(range_end)))
+    }
+
     /// Returns `BTreeMap::range` bounds equivalent to [`Self::matches`], or `None` if empty.
-    pub(crate) fn btree_bounds(&self) -> Option<(Bound<Bytes>, Bound<Bytes>)> {
-        if self.range_end.is_empty() {
-            return Some((Bound::Included(self.key.clone()), Bound::Included(self.key.clone())));
-        }
-        if self.range_end.as_ref() == b"\0" {
-            if self.key.as_ref() == b"\0" {
-                return Some((Bound::Unbounded, Bound::Unbounded));
-            }
-            return Some((Bound::Included(self.key.clone()), Bound::Unbounded));
-        }
-        if self.key.as_ref() >= self.range_end.as_ref() {
-            return None;
-        }
-        Some((Bound::Included(self.key.clone()), Bound::Excluded(self.range_end.clone())))
+    pub(crate) fn btree_bounds(&self) -> Option<KeyBounds<'_>> {
+        Self::slice_bounds(&self.key, &self.range_end)
     }
 }
 

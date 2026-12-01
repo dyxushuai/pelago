@@ -274,68 +274,29 @@ impl WatchHub {
         }
     }
 
-    /// Delivers committed events at `revision` to all matching live watchers.
-    pub fn on_commit(&mut self, revision: i64, events: &[MvccEvent]) {
-        let prev_committed = self.last_committed_rev;
-        self.last_committed_rev = self.last_committed_rev.max(revision);
-        if events.is_empty() || self.streams.is_empty() {
-            return;
-        }
-        let mut candidates = std::mem::take(&mut self.scratch);
-        candidates.clear();
-        for ev in events {
-            self.index.collect_matching(&ev.kv.key, &mut candidates);
-        }
-        if candidates.is_empty() {
-            self.scratch = candidates;
-            return;
-        }
+    fn deliver_to_candidates(
+        &mut self,
+        candidates: &mut Vec<(StreamId, i64)>,
+        revision: i64,
+        mut build_events: impl FnMut(&mut Watcher) -> Option<Arc<[MvccEvent]>>,
+    ) {
         if candidates.len() > 1 {
             candidates.sort_unstable();
             candidates.dedup();
         }
-
-        // For single-event commits (common Put/Delete), share an Arc<[MvccEvent]> across all
-        // matching watchers instead of cloning a Vec + KeyValue per watcher.
-        let single_ev = (events.len() == 1).then(|| &events[0]);
-        let mut shared_no_prev: Option<Arc<[MvccEvent]>> = None;
-        let mut shared_with_prev: Option<Arc<[MvccEvent]>> = None;
-
         let mut slow_streams = Vec::new();
         let mut dead = Vec::new();
         let mut bad_stream: Option<StreamId> = None;
-        for &(stream_id, id) in &candidates {
+        for &(stream_id, id) in candidates.iter() {
             if bad_stream == Some(stream_id) {
                 continue;
             }
-            let Some(stream) = self.streams.get_mut(&stream_id) else {
+            let Some(w) = self.streams.get_mut(&stream_id).and_then(|s| s.watchers.get_mut(&id))
+            else {
                 continue;
             };
-            let Some(w) = stream.watchers.get_mut(&id) else {
+            let Some(delivered) = build_events(w) else {
                 continue;
-            };
-            let effective_next = w.next_rev.max(prev_committed + 1);
-            if revision < effective_next {
-                continue;
-            }
-            w.next_rev = revision + 1;
-            let delivered: Arc<[MvccEvent]> = if let Some(ev) = single_ev {
-                if !w.accepts_kind(ev.kind) {
-                    continue;
-                }
-                if w.prev_kv {
-                    Arc::clone(shared_with_prev.get_or_insert_with(|| Arc::from([ev.clone()])))
-                } else {
-                    Arc::clone(shared_no_prev.get_or_insert_with(|| {
-                        Arc::from([MvccEvent { kind: ev.kind, kv: ev.kv.clone(), prev_kv: None }])
-                    }))
-                }
-            } else {
-                let filtered = w.filter_events(events);
-                if filtered.is_empty() {
-                    continue;
-                }
-                Arc::from(filtered)
             };
             match w.sink.send_live(WatchMessage::Events {
                 watch_id: w.id,
@@ -350,8 +311,52 @@ impl WatchHub {
                 }
             }
         }
-        self.scratch = candidates;
         self.cleanup_failed_watchers(dead, slow_streams);
+    }
+
+    /// Delivers committed events at `revision` to all matching live watchers.
+    pub fn on_commit(&mut self, revision: i64, events: &[MvccEvent]) {
+        let prev_committed = self.last_committed_rev;
+        self.last_committed_rev = self.last_committed_rev.max(revision);
+        if events.is_empty() || self.streams.is_empty() {
+            return;
+        }
+        let mut candidates = std::mem::take(&mut self.scratch);
+        candidates.clear();
+        for ev in events {
+            self.index.collect_matching(&ev.kv.key, &mut candidates);
+        }
+        if !candidates.is_empty() {
+            let single_ev = (events.len() == 1).then(|| &events[0]);
+            let mut shared_no_prev: Option<Arc<[MvccEvent]>> = None;
+            let mut shared_with_prev: Option<Arc<[MvccEvent]>> = None;
+            self.deliver_to_candidates(&mut candidates, revision, |w| {
+                if revision < w.next_rev.max(prev_committed + 1) {
+                    return None;
+                }
+                w.next_rev = revision + 1;
+                if let Some(ev) = single_ev {
+                    if !w.accepts_kind(ev.kind) {
+                        return None;
+                    }
+                    Some(if w.prev_kv {
+                        Arc::clone(shared_with_prev.get_or_insert_with(|| Arc::from([ev.clone()])))
+                    } else {
+                        Arc::clone(shared_no_prev.get_or_insert_with(|| {
+                            Arc::from([MvccEvent {
+                                kind: ev.kind,
+                                kv: ev.kv.clone(),
+                                prev_kv: None,
+                            }])
+                        }))
+                    })
+                } else {
+                    let filtered = w.filter_events(events);
+                    (!filtered.is_empty()).then(|| Arc::from(filtered))
+                }
+            });
+        }
+        self.scratch = candidates;
     }
 
     /// Delivers a batch of committed `(revision, events)` pairs from one consensus slot,
@@ -372,7 +377,6 @@ impl WatchHub {
         if self.streams.is_empty() {
             return;
         }
-
         let mut candidates = std::mem::take(&mut self.scratch);
         candidates.clear();
         for (_, evs) in commits {
@@ -380,60 +384,26 @@ impl WatchHub {
                 self.index.collect_matching(&ev.kv.key, &mut candidates);
             }
         }
-        if candidates.is_empty() {
-            self.scratch = candidates;
-            return;
-        }
-        if candidates.len() > 1 {
-            candidates.sort_unstable();
-            candidates.dedup();
-        }
-
-        let mut slow_streams = Vec::new();
-        let mut dead = Vec::new();
-        let mut bad_stream: Option<StreamId> = None;
-        for &(stream_id, id) in &candidates {
-            if bad_stream == Some(stream_id) {
-                continue;
-            }
-            let Some(stream) = self.streams.get_mut(&stream_id) else {
-                continue;
-            };
-            let Some(w) = stream.watchers.get_mut(&id) else {
-                continue;
-            };
-            let mut effective_next = w.next_rev.max(prev_committed + 1);
-            let mut merged = Vec::new();
-            let mut last_rev = 0i64;
-            for (rev, evs) in commits {
-                if *rev < effective_next {
-                    continue;
+        if !candidates.is_empty() {
+            self.deliver_to_candidates(&mut candidates, max_rev, |w| {
+                let mut effective_next = w.next_rev.max(prev_committed + 1);
+                let mut merged = Vec::new();
+                let mut last_rev = 0i64;
+                for (rev, evs) in commits {
+                    if *rev < effective_next {
+                        continue;
+                    }
+                    effective_next = *rev + 1;
+                    last_rev = last_rev.max(*rev);
+                    merged.extend(w.filter_events(evs));
                 }
-                effective_next = *rev + 1;
-                last_rev = last_rev.max(*rev);
-                merged.extend(w.filter_events(evs));
-            }
-            if last_rev > 0 {
-                w.next_rev = w.next_rev.max(last_rev + 1);
-            }
-            if merged.is_empty() {
-                continue;
-            }
-            match w.sink.send_live(WatchMessage::Events {
-                watch_id: w.id,
-                revision: max_rev,
-                events: Arc::from(merged),
-            }) {
-                Ok(()) => {}
-                Err(SendLiveError::Closed) => dead.push((stream_id, id)),
-                Err(SendLiveError::SlowConsumer) => {
-                    bad_stream = Some(stream_id);
-                    slow_streams.push(stream_id);
+                if last_rev > 0 {
+                    w.next_rev = w.next_rev.max(last_rev + 1);
                 }
-            }
+                (!merged.is_empty()).then(|| Arc::from(merged))
+            });
         }
         self.scratch = candidates;
-        self.cleanup_failed_watchers(dead, slow_streams);
     }
 
     pub(crate) fn cleanup_failed_watchers(
