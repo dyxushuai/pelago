@@ -144,6 +144,10 @@ impl KeyHistory {
         self.approx_bytes
     }
 
+    pub(crate) fn is_live(&self) -> bool {
+        self.latest().is_some()
+    }
+
     /// Returns the live [`KeyValue`] at the latest revision, if any.
     pub(crate) fn latest(&self) -> Option<&KeyValue> {
         let last = self.tail.last().or_else(|| self.sealed.last().and_then(|c| c.last()))?;

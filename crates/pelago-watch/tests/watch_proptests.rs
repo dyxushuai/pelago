@@ -2,6 +2,7 @@
 //! with zombie prevention (P-7).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use pelago_mvcc::{
@@ -162,7 +163,7 @@ proptest! {
                                 ow.expected.push_back(WatchMessage::Events {
                                     watch_id: wid,
                                     revision: applied.revision,
-                                    events: filtered,
+                                    events: Arc::from(filtered),
                                 });
                             }
                         }
@@ -191,7 +192,7 @@ proptest! {
                                     ow.expected.push_back(WatchMessage::Events {
                                         watch_id: wid,
                                         revision: applied.revision,
-                                        events: filtered,
+                                        events: Arc::from(filtered),
                                     });
                                 }
                             }
@@ -297,7 +298,7 @@ proptest! {
                                             WatchMessage::Events {
                                                 watch_id: wid,
                                                 revision: cur,
-                                                events: f,
+                                                events: Arc::from(f),
                                             }
                                         );
                                     }
@@ -370,7 +371,7 @@ proptest! {
                                         ow.expected.push_back(WatchMessage::Events {
                                             watch_id: wid,
                                             revision: cur,
-                                            events: f,
+                                            events: Arc::from(f),
                                         });
                                     }
                                 }

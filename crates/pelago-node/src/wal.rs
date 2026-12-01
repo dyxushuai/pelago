@@ -9,9 +9,9 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use pelago_mvcc::{
-    Store, StoreSnapshot, decode_snapshot, decode_snapshot_body, encode_snapshot_body_into,
+    Store, StoreSnapshot, decode_snapshot, decode_snapshot_body, encode_framed_snapshot,
 };
 
 const NODE_SNAP_MAGIC: &[u8; 8] = b"PLGNSNP2";
@@ -33,21 +33,20 @@ pub(crate) fn peek_node_snapshot_through(raw: &[u8]) -> Option<u64> {
     Some(u64::from_le_bytes(raw[8..16].try_into().ok()?))
 }
 
-/// Encodes `(through, core, store_snap)` into a single CRC32-verified node snapshot blob.
+/// Encodes `(through, core, store_snap)` into a single CRC32-verified node snapshot blob
+/// using one exact-sized buffer allocation and a single running CRC32 pass.
 pub(crate) fn encode_node_snapshot_view(
     through: u64,
     core: &Bytes,
     snapshot: &StoreSnapshot,
 ) -> Bytes {
-    let mut buf = BytesMut::with_capacity(8 + 8 + 4 + core.len() + 256);
-    buf.put_slice(NODE_SNAP_MAGIC);
-    buf.put_u64_le(through);
-    buf.put_u32_le(u32::try_from(core.len()).expect("core state exceeds u32::MAX"));
-    buf.put_slice(core);
-    encode_snapshot_body_into(snapshot, &mut buf);
-    let crc = crc32fast::hash(&buf);
-    buf.put_u32_le(crc);
-    buf.freeze()
+    let mut hdr = [0u8; 20];
+    hdr[..8].copy_from_slice(NODE_SNAP_MAGIC);
+    hdr[8..16].copy_from_slice(&through.to_le_bytes());
+    hdr[16..20].copy_from_slice(
+        &u32::try_from(core.len()).expect("core state exceeds u32::MAX").to_le_bytes(),
+    );
+    encode_framed_snapshot(&[&hdr, core.as_ref()], snapshot)
 }
 
 /// Decodes a node snapshot produced by [`encode_node_snapshot_view`].
@@ -84,6 +83,7 @@ pub(crate) struct Wal {
     active_path: PathBuf,
     seq: u64,
     file: File,
+    scratch: Vec<u8>,
 }
 
 struct WalDirScan {
@@ -150,7 +150,16 @@ impl Wal {
         }
         let records = read_and_recover_log(&mut file)?;
         file.seek(SeekFrom::End(0))?;
-        Ok((Self { dir: dir.to_path_buf(), active_path, seq, file }, records))
+        Ok((
+            Self {
+                dir: dir.to_path_buf(),
+                active_path,
+                seq,
+                file,
+                scratch: Vec::with_capacity(64 << 10),
+            },
+            records,
+        ))
     }
 
     /// Appends `records` and flushes data blocks (`sync_data`) to the active WAL segment.
@@ -158,12 +167,18 @@ impl Wal {
         if records.is_empty() {
             return Ok(());
         }
-        let mut buf = Vec::with_capacity(records.iter().map(|r| HEADER_LEN + r.len()).sum());
+        self.scratch.clear();
+        let needed: usize = records.iter().map(|r| HEADER_LEN + r.len()).sum();
+        self.scratch.reserve(needed);
         for rec in records {
-            encode_frame(rec, &mut buf);
+            encode_frame(rec, &mut self.scratch);
         }
-        self.file.write_all(&buf)?;
-        self.file.sync_data()
+        let res = self.file.write_all(&self.scratch).and_then(|()| self.file.sync_data());
+        if self.scratch.capacity() > (4 << 20) {
+            self.scratch.clear();
+            self.scratch.shrink_to(64 << 10);
+        }
+        res
     }
 
     /// Atomically rotates the WAL to a brand-new segment containing `records`, returning the
@@ -172,12 +187,18 @@ impl Wal {
         let next_seq = self.seq + 1;
         let tmp = self.dir.join(format!("wal-{next_seq:016}.tmp"));
         let mut f = File::create(&tmp)?;
-        let mut buf = Vec::with_capacity(records.iter().map(|r| HEADER_LEN + r.len()).sum());
+        self.scratch.clear();
+        let needed: usize = records.iter().map(|r| HEADER_LEN + r.len()).sum();
+        self.scratch.reserve(needed);
         for rec in records {
-            encode_frame(rec, &mut buf);
+            encode_frame(rec, &mut self.scratch);
         }
-        if !buf.is_empty() {
-            f.write_all(&buf)?;
+        if !self.scratch.is_empty() {
+            f.write_all(&self.scratch)?;
+        }
+        if self.scratch.capacity() > (4 << 20) {
+            self.scratch.clear();
+            self.scratch.shrink_to(64 << 10);
         }
         f.sync_all()?;
         drop(f);

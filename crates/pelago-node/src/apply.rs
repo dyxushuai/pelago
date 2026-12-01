@@ -102,6 +102,9 @@ impl ReplicaRuntime {
                         self.lease_schedule.seed(&self.store.list_leases(), Instant::now());
                         self.applied = snap.through + 1;
                         self.last_snapshot = self.applied;
+                        self.revs_since_snapshot = 0;
+                        self.wal_bytes_since_snapshot = 0;
+                        self.last_snapshot_at = Instant::now();
                         self.has_snapshot = true;
                         self.maybe_broadcast_learner_progress(true);
                         self.drain_actions();
@@ -292,15 +295,35 @@ impl ReplicaRuntime {
                         self.applied = slot.0 + 1;
                         applied_advanced = true;
                         let now_inst = Instant::now();
+                        let batch_watch = entries.len() > 1;
+                        let mut watch_batch = Vec::new();
                         for entry in entries {
+                            self.revs_since_snapshot = self.revs_since_snapshot.saturating_add(1);
                             let res = match Command::decode(&entry.payload) {
                                 Ok(cmd) => match self.store.apply_deferred_compact(&cmd) {
                                     Ok(applied) => {
                                         self.flush_compact_garbage();
                                         self.apply_member_meta_side_effect(&cmd, &applied);
-                                        self.watch_hub.on_commit(applied.revision, &applied.events);
-                                        if let Some(cr) = applied.compacted_rev {
-                                            self.watch_hub.on_compact(applied.revision, cr);
+                                        if batch_watch {
+                                            if !applied.events.is_empty() {
+                                                watch_batch.push((
+                                                    applied.revision,
+                                                    applied.events.clone(),
+                                                ));
+                                            }
+                                            if let Some(cr) = applied.compacted_rev {
+                                                if !watch_batch.is_empty() {
+                                                    self.watch_hub.on_commit_batch(&watch_batch);
+                                                    watch_batch.clear();
+                                                }
+                                                self.watch_hub.on_compact(applied.revision, cr);
+                                            }
+                                        } else {
+                                            self.watch_hub
+                                                .on_commit(applied.revision, &applied.events);
+                                            if let Some(cr) = applied.compacted_rev {
+                                                self.watch_hub.on_compact(applied.revision, cr);
+                                            }
                                         }
                                         if let Some(lc) = applied.lease_change {
                                             self.lease_schedule.on_change(lc, now_inst);
@@ -314,6 +337,9 @@ impl ReplicaRuntime {
                             if entry.origin == me && entry.incarnation == inc {
                                 self.resolve_pending_write(entry.id, res);
                             }
+                        }
+                        if !watch_batch.is_empty() {
+                            self.watch_hub.on_commit_batch(&watch_batch);
                         }
                         let (activated, removed) =
                             self.store.activate_reconfigs_through(self.applied);
@@ -461,16 +487,5 @@ impl ReplicaRuntime {
                 let _ = reply.send(Ok((rev, self.current_alarms())));
             }
         }
-    }
-
-    pub(crate) fn current_alarms(&self) -> Vec<(u64, u8)> {
-        let mut alarms = self.store.alarms();
-        if self.fenced {
-            let local = (wire_member_id(self.cfg.id), 2);
-            if !alarms.contains(&local) {
-                alarms.push(local);
-            }
-        }
-        alarms
     }
 }

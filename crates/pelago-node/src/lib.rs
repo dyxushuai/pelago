@@ -64,8 +64,12 @@ pub struct NodeConfig {
     pub listen_peer: SocketAddr,
     /// Local data directory for WAL segments (`wal-*.log`) and snapshots (`snapshot.bin`).
     pub data_dir: PathBuf,
-    /// Take an application snapshot and compact the consensus log every N slots (`0` disables auto-snapshot).
+    /// Take an application snapshot and compact the consensus log every N applied entries/revisions (`0` disables entry-count trigger).
     pub snapshot_every: u64,
+    /// Trigger a snapshot once WAL bytes appended since the last snapshot reach this threshold (`0` disables WAL-byte trigger).
+    pub snapshot_wal_bytes: u64,
+    /// Minimum wall-clock interval between periodic snapshots (ignored when `0 < snapshot_every < 100`).
+    pub snapshot_min_interval: Duration,
     /// Periodic interval for `Watch` progress notifications.
     pub progress_notify_interval: Duration,
     /// Optional TLS / mTLS configuration for peer TCP links (plaintext when `None`).
@@ -94,6 +98,9 @@ pub struct NodeConfig {
     pub auto_compaction: Option<AutoCompaction>,
 }
 
+/// Default WAL bytes threshold between automatic snapshots (64 MiB).
+pub const DEFAULT_SNAPSHOT_WAL_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Default backend quota in bytes (2 GiB, matching upstream etcd v3).
 pub const DEFAULT_QUOTA_BACKEND_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -114,7 +121,9 @@ impl NodeConfig {
             client_urls: HashMap::new(),
             listen_peer,
             data_dir,
-            snapshot_every: 2_000,
+            snapshot_every: 10_000,
+            snapshot_wal_bytes: DEFAULT_SNAPSHOT_WAL_BYTES,
+            snapshot_min_interval: Duration::from_secs(5),
             progress_notify_interval: Duration::from_secs(10),
             peer_tls: None,
             leader_order: None,
@@ -341,6 +350,8 @@ impl ClusterNode {
             peer_urls,
             client_urls: cfg.client_urls,
             snapshot_every: cfg.snapshot_every,
+            snapshot_wal_bytes: cfg.snapshot_wal_bytes,
+            snapshot_min_interval: cfg.snapshot_min_interval,
             progress_notify_interval: cfg.progress_notify_interval,
             quota_backend_bytes: cfg.quota_backend_bytes,
             auto_compaction: cfg.auto_compaction,

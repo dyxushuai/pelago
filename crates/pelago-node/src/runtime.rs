@@ -33,6 +33,8 @@ pub(crate) struct RuntimeConfig {
     pub(crate) peer_urls: HashMap<u32, String>,
     pub(crate) client_urls: HashMap<u32, String>,
     pub(crate) snapshot_every: u64,
+    pub(crate) snapshot_wal_bytes: u64,
+    pub(crate) snapshot_min_interval: Duration,
     pub(crate) progress_notify_interval: Duration,
     pub(crate) quota_backend_bytes: u64,
     pub(crate) auto_compaction: Option<AutoCompaction>,
@@ -51,6 +53,9 @@ pub(crate) struct ReplicaRuntime {
     pub(crate) snap_tx: std_mpsc::Sender<SnapJob>,
     pub(crate) applied: u64,
     pub(crate) last_snapshot: u64,
+    pub(crate) revs_since_snapshot: u64,
+    pub(crate) wal_bytes_since_snapshot: u64,
+    pub(crate) last_snapshot_at: Instant,
     pub(crate) snapshotting: bool,
     pub(crate) has_snapshot: bool,
     pub(crate) fenced: bool,
@@ -155,6 +160,9 @@ impl ReplicaRuntime {
             snap_tx,
             applied,
             last_snapshot: applied,
+            revs_since_snapshot: 0,
+            wal_bytes_since_snapshot: 0,
+            last_snapshot_at: now_inst,
             snapshotting: false,
             has_snapshot,
             fenced: false,
@@ -224,6 +232,8 @@ impl ReplicaRuntime {
         self.drain_actions();
         self.flush_pending_disk();
         let mut disk_done_open = true;
+        let sleep = tokio::time::sleep(Duration::from_millis(100));
+        tokio::pin!(sleep);
 
         loop {
             if *shutdown_rx.borrow() {
@@ -232,8 +242,7 @@ impl ReplicaRuntime {
             self.tick_timers();
 
             let sleep_dur = self.next_sleep_duration();
-            let sleep = tokio::time::sleep(sleep_dur);
-            tokio::pin!(sleep);
+            sleep.as_mut().reset(tokio::time::Instant::now() + sleep_dur);
 
             tokio::select! {
                 biased;
@@ -330,6 +339,10 @@ impl ReplicaRuntime {
         }
         let next_prog = self.last_progress_tick + self.cfg.progress_notify_interval;
         wait = wait.min(next_prog.saturating_duration_since(now_inst));
+        if self.snapshot_threshold_reached() {
+            let floor_dl = self.last_snapshot_at + self.effective_snapshot_min_interval();
+            wait = wait.min(floor_dl.saturating_duration_since(now_inst));
+        }
         wait
     }
 
@@ -338,6 +351,7 @@ impl ReplicaRuntime {
             return;
         }
         self.step_background_compaction();
+        self.maybe_schedule_snapshot();
         if self.replica.next_deadline().is_some_and(|t| t <= self.now_ts()) {
             let now = self.now_ts();
             if let Err(e) = self.replica.handle_timeout(now) {

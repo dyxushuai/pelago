@@ -128,23 +128,14 @@ impl Store {
                 if req.key.is_empty() {
                     return Err(Error::EmptyKey);
                 }
-                let range = KeyRange::new(req.key.clone(), req.range_end.clone());
-                if self.live_kvs_in_range(&range).is_empty() {
-                    let resp = DeleteRangeResp {
-                        revision: self.revision,
-                        deleted: 0,
-                        prev_kvs: Vec::new(),
-                    };
-                    return Ok(Self::ok_applied(
-                        self.revision,
-                        Reply::DeleteRange(resp),
-                        Vec::new(),
-                    ));
-                }
                 let next_rev = self.revision + 1;
                 let mut sub = 0;
-                let (resp, events) = self.delete_range_at(req, next_rev, &mut sub)?;
-                self.revision = next_rev;
+                let (mut resp, events) = self.delete_range_at(req, next_rev, &mut sub)?;
+                if resp.deleted > 0 {
+                    self.revision = next_rev;
+                } else {
+                    resp.revision = self.revision;
+                }
                 Ok(Self::ok_applied(self.revision, Reply::DeleteRange(resp), events))
             }
             Command::Txn(req) => {
@@ -333,13 +324,6 @@ impl Store {
         self.keys.get(key)?.get_at(rev)
     }
 
-    pub(crate) fn live_kvs_in_range(&self, range: &KeyRange) -> Vec<&KeyValue> {
-        let Some(bounds) = range.btree_bounds() else {
-            return Vec::new();
-        };
-        self.keys.range(bounds).filter_map(|(_, hist)| hist.latest()).collect()
-    }
-
     pub(crate) fn live_kvs_in_range_at(&self, range: &KeyRange, rev: i64) -> Vec<&KeyValue> {
         let Some(bounds) = range.btree_bounds() else {
             return Vec::new();
@@ -353,7 +337,11 @@ impl Store {
         main_rev: i64,
         sub_rev: i64,
     ) -> Result<(PutResp, MvccEvent), Error> {
-        let prev = self.keys.get(&req.key).and_then(|h| h.latest()).cloned();
+        let mut entry = self.keys.entry(req.key.clone());
+        let (prev, is_new_key) = match &entry {
+            std::collections::btree_map::Entry::Occupied(o) => (o.get().latest().cloned(), false),
+            std::collections::btree_map::Entry::Vacant(_) => (None, true),
+        };
         if (req.ignore_value || req.ignore_lease) && prev.is_none() {
             return Err(Error::KeyNotFound);
         }
@@ -391,19 +379,25 @@ impl Store {
             value: target_value,
             lease: target_lease,
         };
-        let is_new_key = !self.keys.contains_key(&req.key);
         let added_bytes = (if is_new_key { req.key.len() } else { 0 })
             .saturating_add(48)
             .saturating_add(kv.value.len());
-        self.keys
-            .entry(req.key.clone())
-            .or_default()
-            .push_put(Revision::new(main_rev, sub_rev), kv.clone());
+        match &mut entry {
+            std::collections::btree_map::Entry::Occupied(o) => {
+                o.get_mut().push_put(Revision::new(main_rev, sub_rev), kv.clone());
+            }
+            std::collections::btree_map::Entry::Vacant(_) => {
+                let mut hist = KeyHistory::default();
+                hist.push_put(Revision::new(main_rev, sub_rev), kv.clone());
+                entry.or_insert(hist);
+            }
+        }
         self.approx_bytes = self.approx_bytes.saturating_add(added_bytes);
         self.record_rev_key(main_rev, req.key.clone());
 
-        let event = MvccEvent { kind: EventKind::Put, kv, prev_kv: prev.clone() };
-        let resp = PutResp { revision: main_rev, prev_kv: if req.prev_kv { prev } else { None } };
+        let resp_prev = if req.prev_kv { prev.clone() } else { None };
+        let event = MvccEvent { kind: EventKind::Put, kv, prev_kv: prev };
+        let resp = PutResp { revision: main_rev, prev_kv: resp_prev };
         Ok((resp, event))
     }
 
@@ -421,22 +415,44 @@ impl Store {
         sub_rev: &mut i64,
     ) -> Result<(DeleteRangeResp, Vec<MvccEvent>), Error> {
         let range = KeyRange::new(req.key.clone(), req.range_end.clone());
-        let to_delete: Vec<KeyValue> =
-            self.live_kvs_in_range(&range).into_iter().cloned().collect();
-        let mut prev_kvs =
-            if req.prev_kv { Vec::with_capacity(to_delete.len()) } else { Vec::new() };
-        let mut events = Vec::with_capacity(to_delete.len());
+        let Some(bounds) = range.btree_bounds() else {
+            return Ok((
+                DeleteRangeResp { revision: main_rev, deleted: 0, prev_kvs: Vec::new() },
+                Vec::new(),
+            ));
+        };
+        let mut prev_kvs = Vec::new();
+        let mut events = Vec::new();
+        let mut deleted = 0usize;
 
-        for prev in &to_delete {
-            self.leases.detach(prev.lease, &prev.key);
-            events.push(self.record_delete(prev.clone(), main_rev, *sub_rev));
-            *sub_rev += 1;
+        for (key, hist) in self.keys.range_mut(bounds) {
+            let Some(prev) = hist.latest().cloned() else {
+                continue;
+            };
+            self.leases.detach(prev.lease, key);
+            hist.push_delete(Revision::new(main_rev, *sub_rev));
+            self.approx_bytes = self.approx_bytes.saturating_add(48);
+            self.rev_index
+                .entry(main_rev)
+                .and_modify(|rk| rk.push(key.clone()))
+                .or_insert_with(|| RevKeys::One(key.clone()));
             if req.prev_kv {
                 prev_kvs.push(prev.clone());
             }
+            let del_kv = KeyValue {
+                key: key.clone(),
+                create_revision: 0,
+                mod_revision: main_rev,
+                version: 0,
+                value: Bytes::new(),
+                lease: 0,
+            };
+            events.push(MvccEvent { kind: EventKind::Delete, kv: del_kv, prev_kv: Some(prev) });
+            *sub_rev += 1;
+            deleted += 1;
         }
 
-        let deleted = i64::try_from(to_delete.len()).unwrap_or(i64::MAX);
+        let deleted = i64::try_from(deleted).unwrap_or(i64::MAX);
         Ok((DeleteRangeResp { revision: main_rev, deleted, prev_kvs }, events))
     }
 

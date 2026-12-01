@@ -32,12 +32,15 @@ impl ReplicaRuntime {
     ) {
         if replace {
             self.flush_pending_disk();
+            self.wal_bytes_since_snapshot = 0;
             if self.peer_snap_persist.is_some() {
                 self.peer_snap_persist = Some(id);
             }
             let _ = self.disk_tx.send(DiskJob::Persist { id, records, then, replace: true });
             return;
         }
+        let added: u64 = records.iter().map(|r| 12u64 + r.len() as u64).sum();
+        self.wal_bytes_since_snapshot = self.wal_bytes_since_snapshot.saturating_add(added);
         if let Some(pending) = &mut self.pending_disk {
             pending.id = id;
             pending.records.extend(records);
