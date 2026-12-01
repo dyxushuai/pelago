@@ -48,7 +48,7 @@ struct Args {
     #[arg(long, default_value = "")]
     client_urls: String,
 
-    /// Directory for WAL (`records.log`) and snapshots (`snapshot.bin`).
+    /// Directory for WAL segments (`wal-*.log`) and snapshots (`snapshot.bin`).
     #[arg(long, default_value = "./data")]
     data_dir: PathBuf,
 

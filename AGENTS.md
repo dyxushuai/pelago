@@ -14,6 +14,7 @@
   command so clock skew across regions can never kill a renewed lease or diverge state.
 - `pelago-proto` matches upstream etcd v3.7.2 wire definitions (package, service, message,
   field tags) so unmodified etcd v3 clients and `kube-apiserver` interoperate directly.
+- Pre-1.0: no compatibility layers or defensive migration code. Wire, WAL, and snapshot formats break directly.
 - Keep source files under ~500 lines; comments only for non-obvious invariants.
 
 ## Commands

@@ -294,7 +294,7 @@ async fn lease_ttl_bounds_hash_kv_monotonic_replay_and_wal_corruption_refusal() 
                 .is_some_and(|n| n.starts_with("wal-") && n.ends_with(".log"))
         })
         .max()
-        .unwrap_or_else(|| dir.join("records.log"));
+        .expect("WAL segment must exist");
     let mut bytes = std::fs::read(&wal_path).expect("read WAL");
     assert!(bytes.len() > 16, "WAL must have persisted records");
     // Flip a bit in the first record's payload/header CRC (mid-log, not a zeroed torn tail).

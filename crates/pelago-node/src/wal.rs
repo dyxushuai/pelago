@@ -78,7 +78,7 @@ pub(crate) fn decode_node_snapshot(raw: &[u8]) -> Result<NodeSnapshot, String> {
 }
 
 /// Append-only WAL backed by numbered segment files (`wal-{seq:016}.log`) with atomic
-/// rotation on snapshot compaction (migrates seamlessly from legacy `records.log`).
+/// rotation on snapshot compaction.
 pub(crate) struct Wal {
     dir: PathBuf,
     active_path: PathBuf,
@@ -131,15 +131,11 @@ impl Wal {
         for tmp in tmps {
             let _ = fs::remove_file(tmp);
         }
-        let legacy = dir.join("records.log");
         let (seq, active_path) = if let Some(latest) = segments.pop() {
             for (_, old) in segments {
                 let _ = fs::remove_file(old);
             }
-            let _ = fs::remove_file(&legacy);
             latest
-        } else if legacy.exists() {
-            (0, legacy)
         } else {
             (1, dir.join("wal-0000000000000001.log"))
         };
@@ -170,7 +166,7 @@ impl Wal {
     /// Atomically rotates the WAL to a brand-new segment containing `records`, returning the
     /// superseded segment path so the caller can unlink it off the persistence critical path.
     pub(crate) fn replace(&mut self, records: &[Bytes]) -> io::Result<PathBuf> {
-        let next_seq = self.seq.saturating_add(1).max(1);
+        let next_seq = self.seq + 1;
         let tmp = self.dir.join(format!("wal-{next_seq:016}.tmp"));
         let mut f = File::create(&tmp)?;
         let mut buf = Vec::with_capacity(records.iter().map(|r| HEADER_LEN + r.len()).sum());
@@ -257,25 +253,19 @@ pub fn restore_bootstrap_snapshot(
     let rev = store.revision();
     fs::create_dir_all(data_dir).map_err(|e| format!("create data dir: {e}"))?;
 
-    let wal_path = data_dir.join("records.log");
     let snap_path = data_dir.join("snapshot.bin");
     let boot_path = data_dir.join("bootstrap.snap");
     let WalDirScan { segments, tmps } =
         scan_wal_dir(data_dir).map_err(|e| format!("scan wal dir: {e}"))?;
-    if !force
-        && (wal_path.exists() || !segments.is_empty() || snap_path.exists() || boot_path.exists())
-    {
+    if !force && (!segments.is_empty() || snap_path.exists() || boot_path.exists()) {
         return Err(format!(
             "data directory {} already contains pelago state (pass --force to overwrite)",
             data_dir.display()
         ));
     }
     if force {
-        let stale = [&wal_path, &snap_path]
-            .into_iter()
-            .cloned()
-            .chain(segments.into_iter().map(|(_, p)| p))
-            .chain(tmps);
+        let stale =
+            std::iter::once(snap_path).chain(segments.into_iter().map(|(_, p)| p)).chain(tmps);
         for p in stale {
             if let Err(e) = fs::remove_file(&p)
                 && e.kind() != io::ErrorKind::NotFound
