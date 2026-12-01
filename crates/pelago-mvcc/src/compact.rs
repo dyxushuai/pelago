@@ -43,6 +43,24 @@ impl Store {
         (!self.garbage.is_empty()).then(|| std::mem::take(&mut self.garbage))
     }
 
+    fn compact_key_batch(&mut self, keys: impl IntoIterator<Item = Bytes>, rev: i64) {
+        let mut reclaimed = 0usize;
+        for key in keys {
+            if let Entry::Occupied(mut e) = self.keys.entry(key) {
+                let klen = e.key().len();
+                if !e.get_mut().compact_for_key(
+                    klen,
+                    rev,
+                    &mut reclaimed,
+                    &mut self.garbage.evicted_chunks,
+                ) {
+                    e.remove();
+                }
+            }
+        }
+        self.approx_bytes = self.approx_bytes.saturating_sub(reclaimed);
+    }
+
     /// Prunes up to `max_keys` keys for an active deferred compaction.
     ///
     /// Returns `true` if more compaction work still remains.
@@ -51,25 +69,11 @@ impl Store {
             return false;
         };
         let rev = pc.target_rev;
-        let mut reclaimed = 0usize;
 
         if let Some(touched) = &mut pc.touched {
             let take_n = touched.len().min(max_keys);
             let start = touched.len() - take_n;
-            for key in touched.drain(start..) {
-                if let Entry::Occupied(mut e) = self.keys.entry(key) {
-                    let klen = e.key().len();
-                    if !e.get_mut().compact_for_key(
-                        klen,
-                        rev,
-                        &mut reclaimed,
-                        &mut self.garbage.evicted_chunks,
-                    ) {
-                        e.remove();
-                    }
-                }
-            }
-            self.approx_bytes = self.approx_bytes.saturating_sub(reclaimed);
+            self.compact_key_batch(touched.drain(start..), rev);
             if !touched.is_empty() {
                 self.pending_compact = Some(pc);
                 return true;
@@ -78,6 +82,7 @@ impl Store {
         }
 
         if max_keys == usize::MAX && pc.cursor.is_none() {
+            let mut reclaimed = 0usize;
             let garbage = &mut self.garbage.evicted_chunks;
             self.keys.retain(|k, h| h.compact_for_key(k.len(), rev, &mut reclaimed, garbage));
             self.approx_bytes = self.approx_bytes.saturating_sub(reclaimed);
@@ -97,20 +102,7 @@ impl Store {
         if let Some(last) = batch.last() {
             pc.cursor = Some(last.clone());
         }
-        for key in batch {
-            if let Entry::Occupied(mut e) = self.keys.entry(key) {
-                let klen = e.key().len();
-                if !e.get_mut().compact_for_key(
-                    klen,
-                    rev,
-                    &mut reclaimed,
-                    &mut self.garbage.evicted_chunks,
-                ) {
-                    e.remove();
-                }
-            }
-        }
-        self.approx_bytes = self.approx_bytes.saturating_sub(reclaimed);
+        self.compact_key_batch(batch, rev);
         if full_batch {
             self.pending_compact = Some(pc);
             return true;

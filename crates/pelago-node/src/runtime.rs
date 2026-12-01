@@ -14,18 +14,16 @@ use quepaxa::{ProposalId, Replica, Slot, Timestamp};
 use tokio::sync::{mpsc, watch};
 use tracing::debug;
 
+use crate::NodeError;
 use crate::auto_compactor::{AutoCompaction, AutoCompactor};
 use crate::disk_writer::{DiskJob, PendingPersist, run_disk_writer};
-use crate::events::{
-    DiskDone, Ev, PendingReconfig, PendingWrite, ReadTask, wire_cluster_id, wire_member_id,
-};
+use crate::events::{DiskDone, Ev, PendingReconfig, PendingWrite, ReadTask, wire_member_id};
 use crate::fault::FaultState;
 use crate::lease_schedule::LeaseSchedule;
 use crate::peer_table::PeerTable;
 use crate::snapshot_worker::{SnapJob, run_snapshot_worker};
 use crate::transport::PeerFrame;
 use crate::wal::{SnapshotStore, Wal, decode_node_snapshot};
-use crate::{NodeError, StatusInfo};
 
 pub(crate) struct RuntimeConfig {
     pub(crate) cluster_id: [u8; 16],
@@ -438,21 +436,6 @@ impl ReplicaRuntime {
                 } else {
                     self.watch_hub.send_stream_progress(stream_id, &sink, self.store.revision());
                 }
-            }
-            Ev::Status { reply } => {
-                let members = self.replica.members();
-                let (member_id, leader_id, _, is_learner) = self.node_role(&members);
-                let _ = reply.send(StatusInfo {
-                    cluster_id: wire_cluster_id(self.cfg.cluster_id),
-                    member_id,
-                    revision: self.store.revision(),
-                    leader_id,
-                    commit_index: self.replica.commit_index(),
-                    applied_index: self.applied,
-                    db_size_bytes: self.store.approx_size_bytes(),
-                    fenced: self.fenced,
-                    is_learner,
-                });
             }
             Ev::Metrics { reply } => {
                 let _ = reply.send(self.collect_metrics());

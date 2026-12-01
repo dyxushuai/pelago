@@ -9,7 +9,7 @@ use pelago_watch::{StreamId, WatchSink, WatchSpec};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::events::{Ev, ReadTask};
-use crate::{LeaseTtlReply, MemberInfo, NodeError, NodeMetrics, StatusInfo};
+use crate::{LeaseTtlReply, MemberInfo, NodeError, NodeMetrics};
 
 /// Cloneable async handle to a running [`crate::ClusterNode`].
 #[derive(Clone, Debug)]
@@ -136,16 +136,7 @@ impl NodeHandle {
         let _ = self.events_tx.send(Ev::WatchProgress { stream_id, sink }).await;
     }
 
-    /// Returns current node status.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`NodeError::Stopped`] if the node is shutting down.
-    pub async fn status(&self) -> Result<StatusInfo, NodeError> {
-        self.call_infallible(|reply| Ev::Status { reply }).await
-    }
-
-    /// Returns a point-in-time snapshot of node, MVCC, watch, and consensus metrics.
+    /// Returns a point-in-time snapshot of node status, MVCC, watch, and consensus metrics.
     ///
     /// # Errors
     ///

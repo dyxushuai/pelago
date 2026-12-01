@@ -16,8 +16,7 @@ impl Store {
         let base_rev = self.revision;
         let succeeded = self.eval_compares(&req.compare, base_rev);
         let branch = if succeeded { &req.success } else { &req.failure };
-        self.preflight_branch(branch, base_rev)?;
-        let will_mutate = self.branch_mutates(branch, base_rev);
+        let will_mutate = self.preflight_branch(branch, base_rev)?;
         let next_main = if will_mutate { self.revision + 1 } else { self.revision };
         let mut sub = 0i64;
         let mut events = Vec::new();
@@ -122,21 +121,17 @@ impl Store {
 
     /// Verifies that every operation in the chosen branch can succeed before any mutation
     /// is applied, guaranteeing all-or-nothing transaction atomicity.
-    fn preflight_branch(&self, ops: &[TxnOp], base_rev: i64) -> Result<(), Error> {
+    /// Validates all operations on the selected branch and returns whether any will mutate state
+    /// (so all mutations in the txn share one bumped main revision, matching etcd v3).
+    fn preflight_branch(&self, ops: &[TxnOp], base_rev: i64) -> Result<bool, Error> {
+        let mut mutates = false;
         for op in ops {
             match op {
                 TxnOp::Range(r) => {
                     if r.key.is_empty() {
                         return Err(Error::EmptyKey);
                     }
-                    if r.revision > 0 {
-                        if r.revision < self.compacted_rev {
-                            return Err(Error::Compacted { compacted_rev: self.compacted_rev });
-                        }
-                        if r.revision > self.revision {
-                            return Err(Error::FutureRevision { current_rev: self.revision });
-                        }
-                    }
+                    self.resolve_rev(r.revision)?;
                 }
                 TxnOp::Put(p) => {
                     if self.has_nospace_alarm() {
@@ -151,41 +146,27 @@ impl Store {
                     if target_lease != 0 && !self.leases.contains(target_lease) {
                         return Err(Error::LeaseNotFound(target_lease));
                     }
+                    mutates = true;
                 }
-                TxnOp::DeleteRange(_) => {}
-                TxnOp::Txn(nested) => {
-                    let nested_ok = self.eval_compares(&nested.compare, base_rev);
-                    let sub_ops = if nested_ok { &nested.success } else { &nested.failure };
-                    self.preflight_branch(sub_ops, base_rev)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Pre-checks whether executing `ops` will perform at least one mutation (so all
-    /// operations in the txn can share one bumped main revision, matching etcd v3).
-    fn branch_mutates(&self, ops: &[TxnOp], base_rev: i64) -> bool {
-        for op in ops {
-            match op {
-                TxnOp::Range(_) => {}
-                TxnOp::Put(_) => return true,
                 TxnOp::DeleteRange(d) => {
-                    let range = KeyRange::new(d.key.clone(), d.range_end.clone());
-                    if !self.live_kvs_in_range_at(&range, base_rev).is_empty() {
-                        return true;
+                    if !mutates {
+                        let range = KeyRange::new(d.key.clone(), d.range_end.clone());
+                        mutates = !self.live_kvs_in_range_at(&range, base_rev).is_empty();
                     }
                 }
                 TxnOp::Txn(nested) => {
-                    let nested_ok = self.eval_compares(&nested.compare, base_rev);
-                    let sub_ops = if nested_ok { &nested.success } else { &nested.failure };
-                    if self.branch_mutates(sub_ops, base_rev) {
-                        return true;
+                    let sub_ops = if self.eval_compares(&nested.compare, base_rev) {
+                        &nested.success
+                    } else {
+                        &nested.failure
+                    };
+                    if self.preflight_branch(sub_ops, base_rev)? {
+                        mutates = true;
                     }
                 }
             }
         }
-        false
+        Ok(mutates)
     }
 
     fn exec_branch(

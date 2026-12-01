@@ -1,15 +1,26 @@
 //! Read-only range query evaluation and sorting over [`Store`].
 
-use std::ops::Bound;
-
 use bytes::Bytes;
 
 use crate::command::{HashKvResp, RangeReq, RangeResp, SortOrder, SortTarget};
 use crate::key_index::VersionEntry;
 use crate::store::Store;
-use crate::types::{Error, KeyValue};
+use crate::types::{Error, KeyRange, KeyValue};
 
 impl Store {
+    pub(crate) fn resolve_rev(&self, rev: i64) -> Result<i64, Error> {
+        if rev <= 0 {
+            return Ok(self.revision);
+        }
+        if rev < self.compacted_rev {
+            return Err(Error::Compacted { compacted_rev: self.compacted_rev });
+        }
+        if rev > self.revision {
+            return Err(Error::FutureRevision { current_rev: self.revision });
+        }
+        Ok(rev)
+    }
+
     /// Evaluates a read-only [`RangeReq`] against latest or historical MVCC state.
     ///
     /// # Errors
@@ -20,17 +31,7 @@ impl Store {
             return Err(Error::EmptyKey);
         }
         let is_latest = req.revision <= 0;
-        let target_rev = if is_latest {
-            self.revision
-        } else {
-            if req.revision < self.compacted_rev {
-                return Err(Error::Compacted { compacted_rev: self.compacted_rev });
-            }
-            if req.revision > self.revision {
-                return Err(Error::FutureRevision { current_rev: self.revision });
-            }
-            req.revision
-        };
+        let target_rev = self.resolve_rev(req.revision)?;
         let has_filters = has_rev_filters(req);
 
         if req.range_end.is_empty() {
@@ -59,7 +60,7 @@ impl Store {
             };
         }
 
-        let Some(bounds) = range_bounds(&req.key, &req.range_end) else {
+        let Some(bounds) = KeyRange::slice_bounds(&req.key, &req.range_end) else {
             return Ok(RangeResp {
                 revision: self.revision,
                 kvs: Vec::new(),
@@ -158,17 +159,7 @@ impl Store {
     ///
     /// Returns [`Error::Compacted`] or [`Error::FutureRevision`] if `rev` is out of bounds.
     pub fn hash_kv(&self, rev: i64) -> Result<HashKvResp, Error> {
-        let target_rev = if rev <= 0 {
-            self.revision
-        } else {
-            if rev < self.compacted_rev {
-                return Err(Error::Compacted { compacted_rev: self.compacted_rev });
-            }
-            if rev > self.revision {
-                return Err(Error::FutureRevision { current_rev: self.revision });
-            }
-            rev
-        };
+        let target_rev = self.resolve_rev(rev)?;
 
         let mut hasher = crc32fast::Hasher::new();
         hasher.update(b"pelago-mvcc-hashkv-v1");
@@ -210,21 +201,6 @@ impl Store {
             compact_revision: self.compacted_rev,
         })
     }
-}
-
-type KeyBounds<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);
-
-fn range_bounds<'a>(key: &'a Bytes, range_end: &'a Bytes) -> Option<KeyBounds<'a>> {
-    if range_end.as_ref() == b"\0" {
-        if key.as_ref() == b"\0" {
-            return Some((Bound::Unbounded, Bound::Unbounded));
-        }
-        return Some((Bound::Included(key.as_ref()), Bound::Unbounded));
-    }
-    if key.as_ref() >= range_end.as_ref() {
-        return None;
-    }
-    Some((Bound::Included(key.as_ref()), Bound::Excluded(range_end.as_ref())))
 }
 
 #[inline]

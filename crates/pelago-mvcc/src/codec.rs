@@ -62,10 +62,7 @@ pub(crate) fn encode_command(cmd: &Command) -> Bytes {
         Command::MemberMetaUpsert { id, meta } => {
             buf.put_u8(11);
             buf.put_u32_le(*id);
-            put_str(&mut buf, &meta.name);
-            put_str_vec(&mut buf, &meta.peer_urls);
-            put_str_vec(&mut buf, &meta.client_urls);
-            put_bool(&mut buf, meta.is_learner);
+            put_member_meta(&mut buf, meta);
         }
         Command::MemberMetaRemove { id } => {
             buf.put_u8(12);
@@ -74,10 +71,7 @@ pub(crate) fn encode_command(cmd: &Command) -> Bytes {
         Command::MemberAdd { min_id, meta } => {
             buf.put_u8(13);
             buf.put_u32_le(*min_id);
-            put_str(&mut buf, &meta.name);
-            put_str_vec(&mut buf, &meta.peer_urls);
-            put_str_vec(&mut buf, &meta.client_urls);
-            put_bool(&mut buf, meta.is_learner);
+            put_member_meta(&mut buf, meta);
         }
     }
     buf.freeze()
@@ -101,25 +95,9 @@ pub(crate) fn decode_command(input: &[u8]) -> Result<Command, Error> {
         8 => Command::LeaseExpire { id: r.i64()?, expected_epoch: r.u64()? },
         9 => Command::AlarmActivate { member_id: r.u64()?, alarm: r.u8()? },
         10 => Command::AlarmDeactivate { member_id: r.u64()?, alarm: r.u8()? },
-        11 => Command::MemberMetaUpsert {
-            id: r.u32()?,
-            meta: MemberMeta {
-                name: r.str()?,
-                peer_urls: r.str_vec()?,
-                client_urls: r.str_vec()?,
-                is_learner: r.bool()?,
-            },
-        },
+        11 => Command::MemberMetaUpsert { id: r.u32()?, meta: r.member_meta()? },
         12 => Command::MemberMetaRemove { id: r.u32()? },
-        13 => Command::MemberAdd {
-            min_id: r.u32()?,
-            meta: MemberMeta {
-                name: r.str()?,
-                peer_urls: r.str_vec()?,
-                client_urls: r.str_vec()?,
-                is_learner: r.bool()?,
-            },
-        },
+        13 => Command::MemberAdd { min_id: r.u32()?, meta: r.member_meta()? },
         _ => return Err(Error::InvalidCommand("unknown command tag")),
     };
     if !r.is_empty() {
@@ -128,24 +106,31 @@ pub(crate) fn decode_command(input: &[u8]) -> Result<Command, Error> {
     Ok(cmd)
 }
 
-fn put_bytes(buf: &mut BytesMut, b: &[u8]) {
-    buf.put_u32_le(u32::try_from(b.len()).expect("command slice exceeds u32::MAX"));
+pub(crate) fn put_bytes(buf: &mut BytesMut, b: &[u8]) {
+    buf.put_u32_le(u32::try_from(b.len()).expect("encoded slice exceeds u32::MAX"));
     buf.put_slice(b);
 }
 
-fn put_str(buf: &mut BytesMut, s: &str) {
+pub(crate) fn put_str(buf: &mut BytesMut, s: &str) {
     put_bytes(buf, s.as_bytes());
 }
 
-fn put_str_vec(buf: &mut BytesMut, items: &[String]) {
-    buf.put_u32_le(u32::try_from(items.len()).expect("command list exceeds u32::MAX"));
+pub(crate) fn put_str_vec(buf: &mut BytesMut, items: &[String]) {
+    buf.put_u32_le(u32::try_from(items.len()).expect("encoded list exceeds u32::MAX"));
     for item in items {
         put_str(buf, item);
     }
 }
 
-fn put_bool(buf: &mut BytesMut, v: bool) {
+pub(crate) fn put_bool(buf: &mut BytesMut, v: bool) {
     buf.put_u8(u8::from(v));
+}
+
+pub(crate) fn put_member_meta(buf: &mut BytesMut, meta: &MemberMeta) {
+    put_str(buf, &meta.name);
+    put_str_vec(buf, &meta.peer_urls);
+    put_str_vec(buf, &meta.client_urls);
+    put_bool(buf, meta.is_learner);
 }
 
 fn put_range(buf: &mut BytesMut, r: &RangeReq) {
@@ -326,6 +311,15 @@ impl<'a> Reader<'a> {
             out.push(self.str()?);
         }
         Ok(out)
+    }
+
+    pub(crate) fn member_meta(&mut self) -> Result<MemberMeta, Error> {
+        Ok(MemberMeta {
+            name: self.str()?,
+            peer_urls: self.str_vec()?,
+            client_urls: self.str_vec()?,
+            is_learner: self.bool()?,
+        })
     }
 }
 

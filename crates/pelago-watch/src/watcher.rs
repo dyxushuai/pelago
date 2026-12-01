@@ -42,18 +42,22 @@ impl Watcher {
         out
     }
 
+    pub(crate) fn send_compacted_cancel(&self, revision: i64, compact_revision: i64) {
+        let _ = self.sink.send_control(WatchMessage::Canceled {
+            watch_id: self.id,
+            revision,
+            compact_revision,
+            reason: "mvcc: required revision has been compacted".to_owned(),
+        });
+    }
+
     /// Replays `[from_rev, store.revision()]` via control frames (never dropped on full).
     /// Returns `false` if the receiver closed or `from_rev` was compacted.
     pub(crate) fn replay_range(&mut self, store: &Store, from_rev: i64) -> bool {
         let current_rev = store.revision();
         let compacted_rev = store.compacted_revision();
         if from_rev < compacted_rev {
-            let _ = self.sink.send_control(WatchMessage::Canceled {
-                watch_id: self.id,
-                revision: current_rev,
-                compact_revision: compacted_rev,
-                reason: "mvcc: required revision has been compacted".to_owned(),
-            });
+            self.send_compacted_cancel(current_rev, compacted_rev);
             return false;
         }
         match store.events_since(from_rev, &self.range, self.prev_kv) {
@@ -77,12 +81,7 @@ impl Watcher {
                 true
             }
             Err(_) => {
-                let _ = self.sink.send_control(WatchMessage::Canceled {
-                    watch_id: self.id,
-                    revision: current_rev,
-                    compact_revision: compacted_rev,
-                    reason: "mvcc: required revision has been compacted".to_owned(),
-                });
+                self.send_compacted_cancel(current_rev, compacted_rev);
                 false
             }
         }
@@ -117,32 +116,12 @@ impl StreamState {
 }
 
 impl crate::WatchHub {
-    /// Reconciles active watchers after installing a peer snapshot into `store`.
-    ///
-    /// Watchers whose `next_rev` was compacted away are canceled with `compact_revision`;
-    /// watchers whose `next_rev <= store.revision()` replay the missed revisions seamlessly.
-    pub fn on_snapshot(&mut self, store: &Store) {
-        let current_rev = store.revision();
-        let prev_committed = self.last_committed_rev;
-        self.last_committed_rev = self.last_committed_rev.max(current_rev);
-        if self.streams.is_empty() {
-            return;
-        }
-        let compacted_rev = store.compacted_revision();
+    fn retain_watchers(&mut self, mut keep: impl FnMut(&mut Watcher) -> bool) {
         let mut unindex = Vec::new();
         for (&stream_id, stream) in &mut self.streams {
             let mut dead = Vec::new();
             for (&id, w) in &mut stream.watchers {
-                let effective_next = w.next_rev.max(prev_committed + 1);
-                if effective_next < compacted_rev {
-                    let _ = w.sink.send_control(WatchMessage::Canceled {
-                        watch_id: w.id,
-                        revision: current_rev,
-                        compact_revision: compacted_rev,
-                        reason: "mvcc: required revision has been compacted".to_owned(),
-                    });
-                    dead.push(id);
-                } else if effective_next <= current_rev && !w.replay_range(store, effective_next) {
+                if !keep(w) {
                     dead.push(id);
                 }
             }
@@ -157,32 +136,40 @@ impl crate::WatchHub {
         }
     }
 
+    /// Reconciles active watchers after installing a peer snapshot into `store`.
+    ///
+    /// Watchers whose `next_rev` was compacted away are canceled with `compact_revision`;
+    /// watchers whose `next_rev <= store.revision()` replay the missed revisions seamlessly.
+    pub fn on_snapshot(&mut self, store: &Store) {
+        let current_rev = store.revision();
+        let prev_committed = self.last_committed_rev;
+        self.last_committed_rev = self.last_committed_rev.max(current_rev);
+        if self.streams.is_empty() {
+            return;
+        }
+        let compacted_rev = store.compacted_revision();
+        self.retain_watchers(|w| {
+            let effective_next = w.next_rev.max(prev_committed + 1);
+            if effective_next < compacted_rev {
+                w.send_compacted_cancel(current_rev, compacted_rev);
+                false
+            } else {
+                effective_next > current_rev || w.replay_range(store, effective_next)
+            }
+        });
+    }
+
     /// Cancels any active watcher whose next expected revision fell behind `compacted_rev`.
     pub fn on_compact(&mut self, current_rev: i64, compacted_rev: i64) {
-        let mut unindex = Vec::new();
-        for (&stream_id, stream) in &mut self.streams {
-            let mut stale = Vec::new();
-            for (&id, w) in &stream.watchers {
-                let effective_next = w.next_rev.max(self.last_committed_rev + 1);
-                if effective_next < compacted_rev {
-                    stale.push(id);
-                }
+        let floor = self.last_committed_rev + 1;
+        self.retain_watchers(|w| {
+            if w.next_rev.max(floor) < compacted_rev {
+                w.send_compacted_cancel(current_rev, compacted_rev);
+                false
+            } else {
+                true
             }
-            for id in stale {
-                if let Some(w) = stream.watchers.remove(&id) {
-                    let _ = w.sink.send_control(WatchMessage::Canceled {
-                        watch_id: w.id,
-                        revision: current_rev,
-                        compact_revision: compacted_rev,
-                        reason: "mvcc: required revision has been compacted".to_owned(),
-                    });
-                    unindex.push((stream_id, id, w.range));
-                }
-            }
-        }
-        for (stream_id, id, range) in unindex {
-            self.index.remove(stream_id, id, &range);
-        }
+        });
     }
 
     /// Sends a stream-wide progress notification (`watch_id = -1`, matching etcd v3's
@@ -198,28 +185,10 @@ impl crate::WatchHub {
 
     /// Emits periodic progress notifications to all watchers with `progress_notify = true`.
     pub fn broadcast_progress(&mut self, current_rev: i64) {
-        let mut unindex = Vec::new();
-        for (&stream_id, stream) in &mut self.streams {
-            let mut dead = Vec::new();
-            for (&id, w) in &stream.watchers {
-                if !w.progress_notify {
-                    continue;
-                }
-                if !w
-                    .sink
+        self.retain_watchers(|w| {
+            !w.progress_notify
+                || w.sink
                     .send_control(WatchMessage::Progress { watch_id: w.id, revision: current_rev })
-                {
-                    dead.push(id);
-                }
-            }
-            for id in dead {
-                if let Some(w) = stream.watchers.remove(&id) {
-                    unindex.push((stream_id, id, w.range));
-                }
-            }
-        }
-        for (stream_id, id, range) in unindex {
-            self.index.remove(stream_id, id, &range);
-        }
+        });
     }
 }

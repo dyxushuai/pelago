@@ -141,29 +141,6 @@ impl NodeConfig {
     }
 }
 
-/// Runtime status information for `Maintenance.Status`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StatusInfo {
-    /// Cluster ID truncated to `u64` for etcd response headers.
-    pub cluster_id: u64,
-    /// This node's member ID.
-    pub member_id: u64,
-    /// Current MVCC revision.
-    pub revision: i64,
-    /// Current preferred leader ID according to `quepaxa` (`0` when fenced).
-    pub leader_id: u64,
-    /// Consensus commit index (slot count).
-    pub commit_index: u64,
-    /// Applied slot count.
-    pub applied_index: u64,
-    /// Approximate MVCC storage bytes in use.
-    pub db_size_bytes: i64,
-    /// Whether this replica fenced itself after a storage failure.
-    pub fenced: bool,
-    /// Whether this node is currently a non-voting learner/observer.
-    pub is_learner: bool,
-}
-
 /// Member descriptor returned by `Cluster.MemberList`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberInfo {
@@ -326,11 +303,8 @@ impl ClusterNode {
         let fault = FaultState::default();
 
         let peer_scheme = if peer_tls_state.is_some() { "https" } else { "tcp" };
-        let empty_peers = HashMap::new();
         let mesh = PeerMesh::start(
-            cfg.id,
             cfg.listen_peer,
-            &empty_peers,
             peer_tls_state.clone(),
             peer_tx,
             shutdown_rx.clone(),

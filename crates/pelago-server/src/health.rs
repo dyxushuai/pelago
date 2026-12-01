@@ -2,7 +2,6 @@
 
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,19 +17,6 @@ use crate::metrics::{PROMETHEUS_CONTENT_TYPE, render_prometheus};
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_REQ_BYTES: usize = 8192;
 const MAX_CONCURRENT_PROBES: usize = 128;
-
-/// Serves HTTP `/health`, `/livez`, `/readyz`, and `/metrics` on `addr` until `shutdown` resolves.
-///
-/// # Errors
-///
-/// Returns [`io::Error`] if binding `addr` fails.
-pub async fn serve_health<F>(addr: SocketAddr, node: NodeHandle, shutdown: F) -> io::Result<()>
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    let listener = TcpListener::bind(addr).await?;
-    serve_health_incoming(listener, node, shutdown).await
-}
 
 /// Serves HTTP `/health`, `/livez`, `/readyz`, and `/metrics` on an already-bound [`TcpListener`].
 ///
@@ -206,7 +192,7 @@ fn first_unexcluded_alarm(alarms: &[(u64, u8)], query: &str) -> Option<&'static 
 }
 
 async fn check_livez(node: &NodeHandle) -> (&'static str, &'static str, String) {
-    match tokio::time::timeout(PROBE_TIMEOUT, node.status()).await {
+    match tokio::time::timeout(PROBE_TIMEOUT, node.metrics()).await {
         Ok(Ok(st)) if !st.fenced => ("200 OK", "text/plain", "ok\n".to_owned()),
         Ok(Ok(_)) => ("503 Service Unavailable", "text/plain", "replica fenced\n".to_owned()),
         _ => ("503 Service Unavailable", "text/plain", "node unavailable\n".to_owned()),
@@ -220,47 +206,38 @@ async fn check_metrics(node: &NodeHandle) -> (&'static str, &'static str, String
     }
 }
 
-async fn check_readyz(node: &NodeHandle, query: &str) -> (&'static str, &'static str, String) {
+async fn probe_alarm_status(
+    node: &NodeHandle,
+    query: &str,
+    linearizable: bool,
+) -> Result<(), String> {
     if node.is_fenced() {
-        return ("503 Service Unavailable", "text/plain", "replica fenced\n".to_owned());
+        return Err("replica fenced after storage failure".to_owned());
     }
-    match tokio::time::timeout(PROBE_TIMEOUT, node.alarms(true)).await {
-        Ok(Ok((_, alarms))) => {
-            if let Some(name) = first_unexcluded_alarm(&alarms, query) {
-                ("503 Service Unavailable", "text/plain", format!("ALARM {name}\n"))
-            } else {
-                ("200 OK", "text/plain", "ok\n".to_owned())
-            }
-        }
-        _ => ("503 Service Unavailable", "text/plain", "quorum unavailable\n".to_owned()),
+    match tokio::time::timeout(PROBE_TIMEOUT, node.alarms(linearizable)).await {
+        Ok(Ok((_, alarms))) => match first_unexcluded_alarm(&alarms, query) {
+            Some(name) => Err(format!("ALARM {name}")),
+            None => Ok(()),
+        },
+        _ => Err("quorum unavailable".to_owned()),
+    }
+}
+
+async fn check_readyz(node: &NodeHandle, query: &str) -> (&'static str, &'static str, String) {
+    match probe_alarm_status(node, query, true).await {
+        Ok(()) => ("200 OK", "text/plain", "ok\n".to_owned()),
+        Err(reason) => ("503 Service Unavailable", "text/plain", format!("{reason}\n")),
     }
 }
 
 async fn check_health(node: &NodeHandle, query: &str) -> (&'static str, &'static str, String) {
     let serializable = query.split('&').any(|kv| kv == "serializable=true");
-    if node.is_fenced() {
-        return (
+    match probe_alarm_status(node, query, !serializable).await {
+        Ok(()) => ("200 OK", "application/json", r#"{"health":"true","reason":""}"#.to_owned()),
+        Err(reason) => (
             "503 Service Unavailable",
             "application/json",
-            r#"{"health":"false","reason":"replica fenced after storage failure"}"#.to_owned(),
-        );
-    }
-    match tokio::time::timeout(PROBE_TIMEOUT, node.alarms(!serializable)).await {
-        Ok(Ok((_, alarms))) => {
-            if let Some(name) = first_unexcluded_alarm(&alarms, query) {
-                (
-                    "503 Service Unavailable",
-                    "application/json",
-                    format!(r#"{{"health":"false","reason":"ALARM {name}"}}"#),
-                )
-            } else {
-                ("200 OK", "application/json", r#"{"health":"true","reason":""}"#.to_owned())
-            }
-        }
-        _ => (
-            "503 Service Unavailable",
-            "application/json",
-            r#"{"health":"false","reason":"quorum unavailable"}"#.to_owned(),
+            format!(r#"{{"health":"false","reason":"{reason}"}}"#),
         ),
     }
 }

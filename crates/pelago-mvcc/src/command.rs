@@ -433,12 +433,6 @@ impl Command {
         crate::codec::decode_command(bytes)
     }
 
-    /// Returns `true` if this command can grow MVCC storage via a `Put` in any branch.
-    #[must_use]
-    pub fn is_quota_checked_write(&self) -> bool {
-        matches!(self, Self::Put(_)) || matches!(self, Self::Txn(r) if txn_has_put(r))
-    }
-
     /// Returns `true` if this command unconditionally executes a `Put` regardless of MVCC state.
     #[must_use]
     pub fn always_puts(&self) -> bool {
@@ -456,29 +450,19 @@ impl Command {
     }
 }
 
-fn ops_put(ops: &[TxnOp], unconditional: bool) -> bool {
+fn ops_always_put(ops: &[TxnOp]) -> bool {
     ops.iter().any(|op| match op {
         TxnOp::Put(_) => true,
-        TxnOp::Txn(sub) => {
-            if unconditional {
-                txn_always_puts(sub)
-            } else {
-                txn_has_put(sub)
-            }
-        }
+        TxnOp::Txn(sub) => txn_always_puts(sub),
         TxnOp::Range(_) | TxnOp::DeleteRange(_) => false,
     })
 }
 
-fn txn_has_put(t: &TxnReq) -> bool {
-    ops_put(&t.success, false) || ops_put(&t.failure, false)
-}
-
 fn txn_always_puts(t: &TxnReq) -> bool {
     if t.compare.is_empty() {
-        ops_put(&t.success, true)
+        ops_always_put(&t.success)
     } else {
-        ops_put(&t.success, true) && ops_put(&t.failure, true)
+        ops_always_put(&t.success) && ops_always_put(&t.failure)
     }
 }
 

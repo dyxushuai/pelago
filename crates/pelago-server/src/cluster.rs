@@ -135,6 +135,18 @@ impl MaintenanceService {
     pub(crate) fn new(node: NodeHandle) -> Self {
         Self { node }
     }
+
+    async fn propose_alarm(&self, cmd: Command) -> Result<Response<AlarmResponse>, Status> {
+        let applied = self.node.propose(cmd).await.map_err(node_err)?;
+        let Reply::Alarm { revision, alarms } = applied.reply else {
+            return Err(Status::internal("unexpected reply for Alarm"));
+        };
+        let alarms = alarms
+            .into_iter()
+            .map(|(member_id, alarm)| AlarmMember { member_id, alarm: i32::from(alarm) })
+            .collect();
+        Ok(Response::new(AlarmResponse { header: header(&self.node, revision), alarms }))
+    }
 }
 
 #[tonic::async_trait]
@@ -172,7 +184,7 @@ impl Maintenance for MaintenanceService {
                             "replica is fenced after a storage failure",
                         ));
                     }
-                    let st = self.node.status().await.map_err(node_err)?;
+                    let st = self.node.metrics().await.map_err(node_err)?;
                     return Ok(Response::new(AlarmResponse {
                         header: header(&self.node, st.revision),
                         alarms: Vec::new(),
@@ -180,37 +192,18 @@ impl Maintenance for MaintenanceService {
                 }
                 let target_member =
                     if req.member_id == 0 { self.node.member_id() } else { req.member_id };
-                let applied = self
-                    .node
-                    .propose(Command::AlarmActivate { member_id: target_member, alarm: alarm_code })
-                    .await
-                    .map_err(node_err)?;
-                let Reply::Alarm { revision, alarms } = applied.reply else {
-                    return Err(Status::internal("unexpected reply for AlarmActivate"));
-                };
-                let alarms = alarms
-                    .into_iter()
-                    .map(|(member_id, alarm)| AlarmMember { member_id, alarm: i32::from(alarm) })
-                    .collect();
-                Ok(Response::new(AlarmResponse { header: header(&self.node, revision), alarms }))
+                self.propose_alarm(Command::AlarmActivate {
+                    member_id: target_member,
+                    alarm: alarm_code,
+                })
+                .await
             }
             alarm_request::AlarmAction::Deactivate => {
-                let applied = self
-                    .node
-                    .propose(Command::AlarmDeactivate {
-                        member_id: req.member_id,
-                        alarm: alarm_code,
-                    })
-                    .await
-                    .map_err(node_err)?;
-                let Reply::Alarm { revision, alarms } = applied.reply else {
-                    return Err(Status::internal("unexpected reply for AlarmDeactivate"));
-                };
-                let alarms = alarms
-                    .into_iter()
-                    .map(|(member_id, alarm)| AlarmMember { member_id, alarm: i32::from(alarm) })
-                    .collect();
-                Ok(Response::new(AlarmResponse { header: header(&self.node, revision), alarms }))
+                self.propose_alarm(Command::AlarmDeactivate {
+                    member_id: req.member_id,
+                    alarm: alarm_code,
+                })
+                .await
             }
         }
     }
@@ -219,7 +212,7 @@ impl Maintenance for MaintenanceService {
         &self,
         _request: Request<StatusRequest>,
     ) -> Result<Response<StatusResponse>, Status> {
-        let st = self.node.status().await.map_err(node_err)?;
+        let st = self.node.metrics().await.map_err(node_err)?;
         let errors = if st.fenced {
             vec!["replica fenced after storage failure".to_owned()]
         } else {
