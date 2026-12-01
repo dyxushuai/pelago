@@ -519,4 +519,141 @@ proptest! {
         hub.send_stream_progress(StreamId(1), &slow_sink, store.revision());
         prop_assert!(slow_rx.try_recv().is_err());
     }
+
+    #[test]
+    fn p6b_on_commit_batch_matches_sequential_oracle_with_compact_and_slow_consumer(
+        slots in prop::collection::vec(
+            prop::collection::vec((0u8..6, any::<u8>(), any::<bool>()), 1..6),
+            1..12,
+        ),
+        compact_every in 2usize..=5,
+    ) {
+        let mut seq_store = Store::new();
+        let mut batch_store = Store::new();
+        let mut seq_hub = WatchHub::new();
+        let mut batch_hub = WatchHub::new();
+
+        // Register diverse watchers (exact, prefix, all, NoPut, NoDelete, prev_kv, future start).
+        let specs = [
+            WatchSpec {
+                watch_id: None,
+                range: KeyRange::single(b"/b/0".as_slice()),
+                start_revision: 0,
+                prev_kv: true,
+                progress_notify: false,
+                filters: Vec::new(),
+            },
+            WatchSpec {
+                watch_id: None,
+                range: KeyRange::prefix(b"/b/".as_slice()),
+                start_revision: 0,
+                prev_kv: false,
+                progress_notify: false,
+                filters: vec![WatchFilter::NoDelete],
+            },
+            WatchSpec {
+                watch_id: None,
+                range: KeyRange::all(),
+                start_revision: 5,
+                prev_kv: true,
+                progress_notify: false,
+                filters: vec![WatchFilter::NoPut],
+            },
+        ];
+
+        let mut seq_rxs = Vec::new();
+        let mut batch_rxs = Vec::new();
+        for (idx, spec) in specs.iter().enumerate() {
+            let sid = StreamId((idx + 1) as u64);
+            let (s_sink, mut s_rx) = watch_channel(256);
+            let (b_sink, mut b_rx) = watch_channel(256);
+            let s_id = seq_hub.create(&seq_store, sid, spec.clone(), s_sink);
+            let b_id = batch_hub.create(&batch_store, sid, spec.clone(), b_sink);
+            prop_assert_eq!(s_id, b_id);
+            let _ = s_rx.try_recv().unwrap();
+            let _ = b_rx.try_recv().unwrap();
+            seq_rxs.push(s_rx);
+            batch_rxs.push(b_rx);
+        }
+
+        // Also attach a slow stream (capacity 1, never drained) to verify eviction during batch.
+        let (slow_sink, mut slow_rx) = watch_channel(1);
+        let slow_sid = StreamId(99);
+        batch_hub.create(
+            &batch_store,
+            slow_sid,
+            WatchSpec {
+                watch_id: None,
+                range: KeyRange::all(),
+                start_revision: 0,
+                prev_kv: false,
+                progress_notify: false,
+                filters: Vec::new(),
+            },
+            slow_sink.clone(),
+        );
+        let _ = slow_rx.try_recv().unwrap();
+
+        let mut seq_collected: Vec<Vec<MvccEvent>> = vec![Vec::new(); specs.len()];
+        let mut batch_collected: Vec<Vec<MvccEvent>> = vec![Vec::new(); specs.len()];
+
+        for (slot_idx, entries) in slots.iter().enumerate() {
+            let mut batch = Vec::new();
+            for &(k, v, is_del) in entries {
+                let cmd = if is_del {
+                    Command::DeleteRange(DeleteRangeReq {
+                        key: Bytes::from(format!("/b/{k}")),
+                        ..Default::default()
+                    })
+                } else {
+                    Command::Put(PutReq {
+                        key: Bytes::from(format!("/b/{k}")),
+                        value: Bytes::from(vec![v]),
+                        ..Default::default()
+                    })
+                };
+                let s_app = seq_store.apply(&cmd).unwrap();
+                let b_app = batch_store.apply(&cmd).unwrap();
+                seq_hub.on_commit(s_app.revision, &s_app.events);
+                if !b_app.events.is_empty() {
+                    batch.push((b_app.revision, b_app.events));
+                }
+            }
+            if !batch.is_empty() {
+                batch_hub.on_commit_batch(&batch);
+            }
+            if (slot_idx + 1) % compact_every == 0 && seq_store.revision() > seq_store.compacted_revision() {
+                let rev = seq_store.revision();
+                seq_store.apply(&Command::Compact(CompactReq { revision: rev })).unwrap();
+                batch_store.apply(&Command::Compact(CompactReq { revision: rev })).unwrap();
+                seq_hub.on_compact(rev, rev);
+                batch_hub.on_compact(rev, rev);
+            }
+
+            for i in 0..specs.len() {
+                let mut prev_header_rev = 0i64;
+                while let Ok(msg) = seq_rxs[i].try_recv() {
+                    if let WatchMessage::Events { events, .. } = msg {
+                        seq_collected[i].extend(events.iter().cloned());
+                    }
+                }
+                while let Ok(msg) = batch_rxs[i].try_recv() {
+                    match msg {
+                        WatchMessage::Events { revision, events, .. } => {
+                            prop_assert!(revision >= prev_header_rev);
+                            prev_header_rev = revision;
+                            batch_collected[i].extend(events.iter().cloned());
+                        }
+                        other => prop_assert!(false, "unexpected msg on healthy batch stream: {other:?}"),
+                    }
+                }
+            }
+        }
+
+        prop_assert_eq!(batch_collected, seq_collected);
+        if slow_sink.is_failed() {
+            // Once evicted, the slow stream must no longer appear in active watcher count.
+            prop_assert_eq!(batch_hub.len(), specs.len());
+        }
+    }
 }

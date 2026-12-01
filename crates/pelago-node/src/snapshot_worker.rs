@@ -164,15 +164,19 @@ impl crate::runtime::ReplicaRuntime {
         rev_hit || wal_hit
     }
 
-    pub(crate) fn maybe_schedule_snapshot(&mut self) {
-        // Snapshot only after every Commit in `actions` has been applied and no background
-        // compaction is mid-flight so `snapshot_view()` is minimal and consistent with `emitted_index`.
-        if !self.snapshotting
+    pub(crate) fn snapshot_eligible(&self) -> bool {
+        !self.snapshotting
             && !self.fenced
             && !self.store.has_pending_compaction()
             && self.applied > 0
             && self.applied == self.replica.emitted_index()
             && self.snapshot_threshold_reached()
+    }
+
+    pub(crate) fn maybe_schedule_snapshot(&mut self) {
+        // Snapshot only after every Commit in `actions` has been applied and no background
+        // compaction is mid-flight so `snapshot_view()` is minimal and consistent with `emitted_index`.
+        if self.snapshot_eligible()
             && self.last_snapshot_at.elapsed() >= self.effective_snapshot_min_interval()
         {
             self.schedule_snapshot();

@@ -183,7 +183,7 @@ impl Store {
                 TxnOp::Range(r) => {
                     // Range inside a txn reads the pre-txn snapshot (`base_rev`), matching etcd v3,
                     // while its response header carries the txn's resulting `main_rev`.
-                    let mut resp = self.range(r)?;
+                    let mut resp = self.range_at_base(r)?;
                     resp.revision = main_rev;
                     out.push(TxnOpResp::Range(resp));
                 }

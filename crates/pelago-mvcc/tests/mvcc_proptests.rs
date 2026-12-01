@@ -569,6 +569,7 @@ proptest! {
                 }))
                 .unwrap();
         }
+        let before_store = store.clone();
         let before_rev = store.revision();
         let before_hash = store.hash_kv(0).unwrap();
         let before_bytes = store.approx_size_bytes();
@@ -615,7 +616,7 @@ proptest! {
             failure: failure_ops,
         };
 
-        match store.apply(&Command::Txn(txn)) {
+        match store.apply(&Command::Txn(txn.clone())) {
             Err(_) => {
                 // Failed Txn must leave Store bit-for-bit unchanged (atomic rollback).
                 prop_assert_eq!(store.revision(), before_rev);
@@ -630,12 +631,114 @@ proptest! {
                 if !applied.events.is_empty() {
                     prop_assert_eq!(store.revision(), before_rev + 1);
                 }
+                if let Reply::Txn(txn_resp) = &applied.reply {
+                    assert_txn_ranges_read_pre_txn_snapshot(
+                        &before_store,
+                        &txn,
+                        txn_resp,
+                        store.revision(),
+                    );
+                }
                 let round = decode_snapshot(&encode_snapshot(&store)).unwrap();
                 prop_assert_eq!(round.hash_kv(0).unwrap(), store.hash_kv(0).unwrap());
                 prop_assert_eq!(round.approx_size_bytes(), store.approx_size_bytes());
             }
         }
     }
+}
+
+fn assert_txn_ranges_read_pre_txn_snapshot(
+    before: &Store,
+    req: &TxnReq,
+    resp: &pelago_mvcc::TxnResp,
+    final_rev: i64,
+) {
+    let branch = if resp.succeeded { &req.success } else { &req.failure };
+    assert_eq!(branch.len(), resp.responses.len());
+    for (op, op_resp) in branch.iter().zip(&resp.responses) {
+        match (op, op_resp) {
+            (TxnOp::Range(r), pelago_mvcc::TxnOpResp::Range(got)) => {
+                let mut expected = before.range(r).expect("pre-txn range must succeed");
+                expected.revision = final_rev;
+                assert_eq!(got, &expected, "TxnOp::Range must read pre-txn snapshot: {r:?}");
+            }
+            (TxnOp::Txn(sub_req), pelago_mvcc::TxnOpResp::Txn(sub_resp)) => {
+                assert_txn_ranges_read_pre_txn_snapshot(before, sub_req, sub_resp, final_rev);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn txn_range_reads_pre_txn_snapshot_across_all_fast_paths() {
+    let mut store = Store::new();
+    store
+        .apply(&Command::Put(PutReq {
+            key: Bytes::from_static(b"/iso/a"),
+            value: Bytes::from_static(b"old-a"),
+            ..Default::default()
+        }))
+        .unwrap();
+    store
+        .apply(&Command::Put(PutReq {
+            key: Bytes::from_static(b"/iso/c"),
+            value: Bytes::from_static(b"old-c"),
+            ..Default::default()
+        }))
+        .unwrap();
+    let before = store.clone();
+
+    let txn = TxnReq {
+        compare: Vec::new(),
+        success: vec![
+            TxnOp::Put(PutReq {
+                key: Bytes::from_static(b"/iso/a"),
+                value: Bytes::from_static(b"new-a"),
+                ..Default::default()
+            }),
+            TxnOp::Put(PutReq {
+                key: Bytes::from_static(b"/iso/b"),
+                value: Bytes::from_static(b"new-b"),
+                ..Default::default()
+            }),
+            TxnOp::DeleteRange(DeleteRangeReq {
+                key: Bytes::from_static(b"/iso/c"),
+                ..Default::default()
+            }),
+            // Point lookup after Put
+            TxnOp::Range(RangeReq { key: Bytes::from_static(b"/iso/a"), ..Default::default() }),
+            // Point lookup after Delete
+            TxnOp::Range(RangeReq { key: Bytes::from_static(b"/iso/c"), ..Default::default() }),
+            // count_only fast path
+            TxnOp::Range(RangeReq {
+                key: Bytes::from_static(b"/iso/"),
+                range_end: Bytes::from_static(b"/iso0"),
+                count_only: true,
+                ..Default::default()
+            }),
+            // streaming limit fast path
+            TxnOp::Range(RangeReq {
+                key: Bytes::from_static(b"/iso/"),
+                range_end: Bytes::from_static(b"/iso0"),
+                limit: 2,
+                ..Default::default()
+            }),
+            // general sorted scan
+            TxnOp::Range(RangeReq {
+                key: Bytes::from_static(b"/iso/"),
+                range_end: Bytes::from_static(b"/iso0"),
+                sort_order: SortOrder::Descend,
+                sort_target: SortTarget::Value,
+                ..Default::default()
+            }),
+        ],
+        failure: Vec::new(),
+    };
+
+    let applied = store.apply(&Command::Txn(txn.clone())).unwrap();
+    let Reply::Txn(resp) = applied.reply else { panic!("expected Txn reply") };
+    assert_txn_ranges_read_pre_txn_snapshot(&before, &txn, &resp, store.revision());
 }
 
 // ---------- P-3: NOSPACE alarm enforcement and recovery ----------

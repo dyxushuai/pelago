@@ -319,7 +319,10 @@ impl ReplicaRuntime {
         false
     }
 
-    fn next_sleep_duration(&self) -> Duration {
+    pub(crate) fn next_sleep_duration(&self) -> Duration {
+        if self.fenced {
+            return Duration::from_millis(100);
+        }
         if self.store.has_pending_compaction() {
             return Duration::ZERO;
         }
@@ -337,7 +340,7 @@ impl ReplicaRuntime {
         }
         let next_prog = self.last_progress_tick + self.cfg.progress_notify_interval;
         wait = wait.min(next_prog.saturating_duration_since(now_inst));
-        if self.snapshot_threshold_reached() {
+        if self.snapshot_eligible() {
             let floor_dl = self.last_snapshot_at + self.effective_snapshot_min_interval();
             wait = wait.min(floor_dl.saturating_duration_since(now_inst));
         }
