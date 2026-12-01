@@ -93,3 +93,79 @@ impl LeaseSchedule {
         self.by_wake.first().map(|&(wake, _)| wake)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[derive(Clone, Debug)]
+    enum SchedOp {
+        Active { id: i64, ttl: i64, epoch: u64 },
+        Removed { id: i64 },
+        Seed { leases: Vec<(i64, i64, u64)> },
+        AdvanceMs(u64),
+    }
+
+    fn ttl_strat() -> impl Strategy<Value = i64> {
+        prop_oneof![Just(i64::MIN), Just(0), 1i64..=10, Just(MAX_LEASE_TTL), Just(i64::MAX),]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn p11_lease_schedule_index_consistency_and_ttl_clamping(
+            ops in prop::collection::vec(
+                prop_oneof![
+                    (1i64..=8, ttl_strat(), 1u64..100).prop_map(|(id, ttl, epoch)| SchedOp::Active { id, ttl, epoch }),
+                    (1i64..=8).prop_map(|id| SchedOp::Removed { id }),
+                    prop::collection::vec((1i64..=6, ttl_strat(), 1u64..50), 0..5).prop_map(|leases| SchedOp::Seed { leases }),
+                    (0u64..3000).prop_map(SchedOp::AdvanceMs),
+                ],
+                1..60
+            )
+        ) {
+            let mut sched = LeaseSchedule::default();
+            let mut now = Instant::now();
+            for op in ops {
+                match op {
+                    SchedOp::Active { id, ttl, epoch } => {
+                        sched.on_change(LeaseChange::Active { id, ttl_secs: ttl, epoch }, now);
+                    }
+                    SchedOp::Removed { id } => {
+                        sched.on_change(LeaseChange::Removed { id }, now);
+                    }
+                    SchedOp::Seed { leases } => {
+                        // Deduplicate IDs so seed models Store::list_leases (unique keys).
+                        let mut seen = std::collections::HashSet::new();
+                        let infos: Vec<LeaseInfo> = leases
+                            .into_iter()
+                            .filter(|(id, _, _)| seen.insert(*id))
+                            .map(|(id, ttl_secs, epoch)| LeaseInfo { id, ttl_secs, epoch, keys: Vec::new() })
+                            .collect();
+                        sched.seed(&infos, now);
+                    }
+                    SchedOp::AdvanceMs(dt) => {
+                        now += Duration::from_millis(dt);
+                        let due = sched.due_expirations(now);
+                        // Immediately calling due_expirations again at the same instant returns empty (cooldown).
+                        if !due.is_empty() {
+                            prop_assert!(sched.due_expirations(now).is_empty());
+                        }
+                    }
+                }
+                // Strict bijection invariant between `deadlines` and `by_wake`.
+                prop_assert_eq!(sched.deadlines.len(), sched.by_wake.len());
+                for (&id, entry) in &sched.deadlines {
+                    prop_assert!(sched.by_wake.contains(&(entry.wake, id)));
+                    prop_assert!(sched.remaining_ttl_secs(id, now).is_some());
+                }
+                prop_assert_eq!(
+                    sched.next_deadline(now),
+                    sched.deadlines.values().map(|e| e.wake).min()
+                );
+            }
+        }
+    }
+}

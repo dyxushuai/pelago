@@ -116,3 +116,60 @@ pub(crate) fn run_snapshot_worker(
         }
     }
 }
+
+impl crate::runtime::ReplicaRuntime {
+    pub(crate) fn flush_compact_garbage(&mut self) {
+        if let Some(garbage) = self.store.take_garbage() {
+            let _ = self.snap_tx.send(SnapJob::DropGarbage(garbage));
+        }
+    }
+
+    pub(crate) fn step_background_compaction(&mut self) {
+        if !self.store.has_pending_compaction() {
+            return;
+        }
+        let still_running = self.store.step_compaction(64);
+        self.flush_compact_garbage();
+        if !still_running {
+            if self.cfg.quota_backend_bytes > 0
+                && self.store.approx_size_bytes().max(0) as u64 >= self.cfg.quota_backend_bytes
+                && self.maybe_trigger_nospace_alarm()
+            {
+                self.drain_actions();
+            }
+            self.maybe_schedule_snapshot();
+        }
+    }
+
+    pub(crate) fn flush_compaction_to_worker(&mut self) {
+        if self.store.has_pending_compaction() {
+            self.store.flush_compaction();
+            self.flush_compact_garbage();
+        }
+    }
+
+    pub(crate) fn maybe_schedule_snapshot(&mut self) {
+        // Snapshot only after every Commit in `actions` has been applied and no background
+        // compaction is mid-flight so `snapshot_view()` is minimal and consistent with `emitted_index`.
+        if !self.snapshotting
+            && !self.store.has_pending_compaction()
+            && self.cfg.snapshot_every > 0
+            && self.applied > 0
+            && self.applied == self.replica.emitted_index()
+            && self.applied >= self.last_snapshot + self.cfg.snapshot_every
+        {
+            self.schedule_snapshot();
+        }
+    }
+
+    pub(crate) fn schedule_snapshot(&mut self) {
+        debug_assert_eq!(self.applied, self.replica.emitted_index());
+        self.flush_compaction_to_worker();
+        let through = self.applied - 1;
+        let core = self.replica.core_state();
+        let snapshot = self.store.snapshot_view();
+        self.last_snapshot = self.applied;
+        self.snapshotting = true;
+        let _ = self.snap_tx.send(SnapJob::SaveLocal { through, core, snapshot });
+    }
+}

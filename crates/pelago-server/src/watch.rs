@@ -107,6 +107,7 @@ impl Watch for WatchService {
         // Handle incoming WatchRequest messages and clean up the stream namespace on close.
         let req_node = node.clone();
         tokio::spawn(async move {
+            let mut inbound_open = true;
             loop {
                 let item = tokio::select! {
                     _ = req_sd.changed() => {
@@ -116,9 +117,24 @@ impl Watch for WatchService {
                         continue;
                     }
                     _ = &mut closed_rx => break,
-                    next = inbound.next() => next,
+                    next = async {
+                        if inbound_open {
+                            inbound.next().await
+                        } else {
+                            std::future::pending().await
+                        }
+                    } => next,
                 };
-                let Some(Ok(req)) = item else { break };
+                let req = match item {
+                    Some(Ok(req)) => req,
+                    Some(Err(_)) => break,
+                    None => {
+                        // Client half-closed inbound (CloseSend); keep active watchers alive
+                        // until the outbound stream drops or server shuts down.
+                        inbound_open = false;
+                        continue;
+                    }
+                };
                 if hub_sink.is_failed() {
                     break;
                 }

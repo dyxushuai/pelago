@@ -64,3 +64,55 @@ fn encode_parts(tag: u8, from: Option<u32>, applied: Option<u64>, payload: &[u8]
     buf.put_slice(payload);
     buf.freeze()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn p13_peer_frame_roundtrip_and_fuzz(
+            from in any::<u32>(),
+            applied in any::<u64>(),
+            payload in prop::collection::vec(any::<u8>(), 0..256),
+            fuzz in prop::collection::vec(any::<u8>(), 0..256),
+        ) {
+            let _ = PeerFrame::decode(Bytes::from(fuzz));
+
+            let frames = vec![
+                PeerFrame::Consensus(Bytes::from(payload.clone())),
+                PeerFrame::SnapshotRequest { from },
+                PeerFrame::SnapshotResponse { from, data: Bytes::from(payload) },
+                PeerFrame::LearnerProgress { from, applied },
+            ];
+            for frame in frames {
+                let wire = frame.encode();
+                let len = u32::from_le_bytes(wire[..4].try_into().unwrap()) as usize;
+                prop_assert_eq!(len, wire.len() - 4);
+                let decoded = PeerFrame::decode(wire.slice(4..)).expect("valid roundtrip");
+                match (frame, decoded) {
+                    (PeerFrame::Consensus(a), PeerFrame::Consensus(b)) => prop_assert_eq!(a, b),
+                    (PeerFrame::SnapshotRequest { from: a }, PeerFrame::SnapshotRequest { from: b }) => {
+                        prop_assert_eq!(a, b);
+                    }
+                    (
+                        PeerFrame::SnapshotResponse { from: fa, data: da },
+                        PeerFrame::SnapshotResponse { from: fb, data: db },
+                    ) => {
+                        prop_assert_eq!((fa, da), (fb, db));
+                    }
+                    (
+                        PeerFrame::LearnerProgress { from: fa, applied: aa },
+                        PeerFrame::LearnerProgress { from: fb, applied: ab },
+                    ) => {
+                        prop_assert_eq!((fa, aa), (fb, ab));
+                    }
+                    _ => prop_assert!(false, "variant mismatch"),
+                }
+            }
+        }
+    }
+}

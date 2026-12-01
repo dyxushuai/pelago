@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use pelago_mvcc::{Applied, Command, HashKvResp, LeaseInfo, RangeReq, RangeResp};
 use pelago_watch::{StreamId, WatchSink, WatchSpec};
-use quepaxa::{DropReason, PersistId};
+use quepaxa::{DropReason, PersistId, ProposalId};
 use tokio::sync::oneshot;
 
 use crate::transport::PeerFrame;
@@ -27,6 +27,55 @@ pub(crate) enum PendingWrite {
     MembersReply(oneshot::Sender<MembersReply>),
     InternalAlarm,
     AutoCompact,
+}
+
+impl PendingWrite {
+    pub(crate) fn fail(self, err: NodeError) {
+        match self {
+            Self::Command(tx) => {
+                let _ = tx.send(Err(err));
+            }
+            Self::MemberAddLearner(tx) => {
+                let _ = tx.send(Err(err));
+            }
+            Self::MembersReply(tx) => {
+                let _ = tx.send(Err(err));
+            }
+            Self::InternalAlarm | Self::AutoCompact => {}
+        }
+    }
+}
+
+/// In-flight two-phase cluster membership reconfiguration state.
+pub(crate) enum PendingReconfig {
+    AddVoterMeta {
+        proposal_id: ProposalId,
+        reply: oneshot::Sender<MemberAddReply>,
+    },
+    AddVoterReconfig {
+        reconfig_id: ProposalId,
+        new_id: u32,
+        target_applied: Option<u64>,
+        reply: oneshot::Sender<MemberAddReply>,
+    },
+    MembersReconfig {
+        reconfig_id: ProposalId,
+        target_applied: Option<u64>,
+        reply: oneshot::Sender<MembersReply>,
+    },
+}
+
+impl PendingReconfig {
+    pub(crate) fn fail(self, err: NodeError) {
+        match self {
+            Self::AddVoterMeta { reply, .. } | Self::AddVoterReconfig { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+            Self::MembersReconfig { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+        }
+    }
 }
 
 /// Completion events sent back from the WAL and snapshot worker threads.

@@ -32,6 +32,9 @@ impl ReplicaRuntime {
     ) {
         if replace {
             self.flush_pending_disk();
+            if self.peer_snap_persist.is_some() {
+                self.peer_snap_persist = Some(id);
+            }
             let _ = self.disk_tx.send(DiskJob::Persist { id, records, then, replace: true });
             return;
         }

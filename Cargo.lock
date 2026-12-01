@@ -972,6 +972,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "pelago-mvcc",
+ "proptest",
  "tokio",
 ]
 

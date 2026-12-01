@@ -131,13 +131,13 @@ impl Wal {
         for tmp in tmps {
             let _ = fs::remove_file(tmp);
         }
-        let (seq, active_path) = if let Some(latest) = segments.pop() {
+        let (seq, active_path, created_new) = if let Some(latest) = segments.pop() {
             for (_, old) in segments {
                 let _ = fs::remove_file(old);
             }
-            latest
+            (latest.0, latest.1, false)
         } else {
-            (1, dir.join("wal-0000000000000001.log"))
+            (1, dir.join("wal-0000000000000001.log"), true)
         };
         let mut file = OpenOptions::new()
             .create(true)
@@ -145,6 +145,9 @@ impl Wal {
             .write(true)
             .truncate(false)
             .open(&active_path)?;
+        if created_new {
+            sync_dir(dir)?;
+        }
         let records = read_and_recover_log(&mut file)?;
         file.seek(SeekFrom::End(0))?;
         Ok((Self { dir: dir.to_path_buf(), active_path, seq, file }, records))
@@ -329,6 +332,13 @@ fn read_and_recover_log(file: &mut File) -> io::Result<Vec<Bytes>> {
         let len_crc = u32::from_le_bytes(rem[4..8].try_into().expect("4 bytes"));
         let data_crc = u32::from_le_bytes(rem[8..12].try_into().expect("4 bytes"));
         if crc32fast::hash(&len_bytes) != len_crc {
+            // A torn EOF 12-byte header (optionally followed by zero-padded trailing blocks)
+            // is truncated safely; non-zero bytes after a corrupt header indicate mid-log damage.
+            let after_hdr = &rem[HEADER_LEN..];
+            if after_hdr.is_empty() || after_hdr.iter().all(|&b| b == 0) {
+                truncate_at = Some(pos);
+                break;
+            }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("corrupt WAL header checksum at byte {pos}"),

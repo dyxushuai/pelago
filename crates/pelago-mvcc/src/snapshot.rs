@@ -9,7 +9,7 @@ use crate::codec::Reader;
 use crate::command::MemberMeta;
 use crate::compact::CompactGarbage;
 use crate::key_index::{KeyHistory, RevKeys, VersionEntry};
-use crate::lease::{LeaseRecord, LeaseTable};
+use crate::lease::{LeaseRecord, LeaseTable, MAX_LEASE_TTL};
 use crate::store::Store;
 use crate::types::{Error, KeyValue, Revision};
 
@@ -30,12 +30,7 @@ pub struct StoreSnapshot {
 }
 
 impl Store {
-    /// Captures a lightweight point-in-time view of this store for off-thread snapshot encoding.
-    ///
-    /// Shares per-key history buffers via `Arc` (zero value-byte copying) and omits the
-    /// transient `rev_index`, which is reconstructed during snapshot decode.
-    #[must_use]
-    pub fn snapshot_view(&self) -> StoreSnapshot {
+    fn snapshot_view_raw(&self) -> StoreSnapshot {
         StoreSnapshot {
             revision: self.revision,
             compacted_rev: self.compacted_rev,
@@ -46,6 +41,17 @@ impl Store {
             next_member_id: self.next_member_id,
             pending_reconfigs: self.pending_reconfigs.clone(),
         }
+    }
+
+    /// Captures a lightweight point-in-time view of this store for off-thread snapshot encoding.
+    ///
+    /// Flushes any pending deferred compaction first so unpruned `< compacted_rev` entries can
+    /// never leak into snapshots, then shares per-key history buffers via `Arc` (zero value-byte
+    /// copying) and omits the transient `rev_index`, which is reconstructed during snapshot decode.
+    #[must_use]
+    pub fn snapshot_view(&mut self) -> StoreSnapshot {
+        self.flush_compaction();
+        self.snapshot_view_raw()
     }
 }
 
@@ -75,7 +81,13 @@ impl From<Error> for SnapshotError {
 /// Encodes the full MVCC store (history, compaction point, leases, and membership) with a CRC32 trailer.
 #[must_use]
 pub fn encode_snapshot(store: &Store) -> Bytes {
-    encode_snapshot_view(&store.snapshot_view())
+    if store.has_pending_compaction() {
+        let mut flushed = store.clone();
+        flushed.flush_compaction();
+        encode_snapshot_view(&flushed.snapshot_view_raw())
+    } else {
+        encode_snapshot_view(&store.snapshot_view_raw())
+    }
 }
 
 /// Encodes a [`StoreSnapshot`] captured by [`Store::snapshot_view`] with a CRC32 trailer.
@@ -210,6 +222,9 @@ pub fn decode_snapshot_body(body: &[u8]) -> Result<Store, SnapshotError> {
         let id = r.i64()?;
         let ttl_secs = r.i64()?;
         let epoch = r.u64()?;
+        if id <= 0 || ttl_secs <= 0 || ttl_secs > MAX_LEASE_TTL {
+            return Err(SnapshotError::Corrupt("invalid lease id or ttl"));
+        }
         if epoch == 0 || (epoch >= next_epoch && next_epoch < u64::MAX) {
             return Err(SnapshotError::Corrupt("invalid lease epoch"));
         }
@@ -218,7 +233,9 @@ pub fn decode_snapshot_body(body: &[u8]) -> Result<Store, SnapshotError> {
         for _ in 0..key_count {
             keys.insert(r.bytes()?);
         }
-        raw_leases.insert(id, LeaseRecord { id, ttl_secs, epoch, keys });
+        if raw_leases.insert(id, LeaseRecord { id, ttl_secs, epoch, keys }).is_some() {
+            return Err(SnapshotError::Corrupt("duplicate lease id in snapshot"));
+        }
     }
 
     let key_count = r.u32()? as usize;
@@ -227,12 +244,21 @@ pub fn decode_snapshot_body(body: &[u8]) -> Result<Store, SnapshotError> {
     let mut approx_bytes = 0usize;
     for _ in 0..key_count {
         let key = r.bytes()?;
+        if key.is_empty() {
+            return Err(SnapshotError::Corrupt("empty key in snapshot"));
+        }
         let entry_count = r.u32()? as usize;
+        if entry_count == 0 {
+            return Err(SnapshotError::Corrupt("empty key history in snapshot"));
+        }
         let mut entries = Vec::with_capacity(entry_count.min(64));
         let mut prev_rev: Option<Revision> = None;
         for _ in 0..entry_count {
             let main = r.i64()?;
             let sub = r.i64()?;
+            if main <= 0 || main > revision {
+                return Err(SnapshotError::Corrupt("entry revision out of bounds"));
+            }
             let rev = Revision::new(main, sub);
             if prev_rev.is_some_and(|p| rev <= p) {
                 return Err(SnapshotError::Corrupt("non-monotonic key history revisions"));
@@ -266,7 +292,9 @@ pub fn decode_snapshot_body(body: &[u8]) -> Result<Store, SnapshotError> {
         let hist = KeyHistory::from_entries(entries);
         approx_bytes =
             approx_bytes.saturating_add(key.len()).saturating_add(hist.entries_approx_bytes());
-        keys.insert(key, hist);
+        if keys.insert(key, hist).is_some() {
+            return Err(SnapshotError::Corrupt("duplicate key in snapshot"));
+        }
     }
     let alarm_count = r.u32()? as usize;
     let mut alarms = BTreeSet::new();
@@ -287,7 +315,10 @@ pub fn decode_snapshot_body(body: &[u8]) -> Result<Store, SnapshotError> {
             1 => true,
             _ => return Err(SnapshotError::Corrupt("invalid is_learner bool")),
         };
-        member_meta.insert(id, MemberMeta { name, peer_urls, client_urls, is_learner });
+        if member_meta.insert(id, MemberMeta { name, peer_urls, client_urls, is_learner }).is_some()
+        {
+            return Err(SnapshotError::Corrupt("duplicate member metadata in snapshot"));
+        }
     }
 
     let pending_count = r.u32()? as usize;
