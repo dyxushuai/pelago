@@ -21,7 +21,25 @@ impl ReplicaRuntime {
     fn fence_local(&mut self) {
         self.fenced = true;
         self.fenced_flag.store(true, Ordering::Release);
+        self.pending_disk = None;
+        self.peer_snap_persist = None;
+        self.nospace_alarm_pending = false;
         self.watch_hub.fail_all_streams("replica is fenced after a storage failure");
+        for (_, pw) in self.pending_writes.drain() {
+            if matches!(pw, PendingWrite::AutoCompact) {
+                self.auto_compactor.on_finished();
+            }
+            pw.fail(NodeError::Fenced);
+        }
+        for (_, task) in self.pending_reads.drain() {
+            task.send_err(NodeError::Fenced);
+        }
+        for task in self.deferred_reads.drain(..) {
+            task.send_err(NodeError::Fenced);
+        }
+        if let Some(reconfig) = self.pending_reconfig.take() {
+            reconfig.fail(NodeError::Fenced);
+        }
     }
 
     pub(crate) fn handle_disk_done(&mut self, done: DiskDone) {
@@ -38,6 +56,12 @@ impl ReplicaRuntime {
                     && !self.fenced
                 {
                     warn!("node {}: replica.handle(Persisted) failed: {e}", self.cfg.id);
+                }
+                if ok && !self.fenced && self.peer_snap_persist.is_some_and(|need| id.0 >= need.0) {
+                    self.peer_snap_persist = None;
+                    for task in std::mem::take(&mut self.deferred_reads) {
+                        self.exec_read_task(task);
+                    }
                 }
                 self.drain_actions();
             }
@@ -71,6 +95,7 @@ impl ReplicaRuntime {
                             through: snap.through,
                             bytes: raw_bytes,
                         });
+                        self.peer_snap_persist = Some(quepaxa::PersistId(u64::MAX));
                         self.store = snap.store;
                         self.sync_peer_table_after_reconfig(&[]);
                         self.watch_hub.on_snapshot(&self.store);
@@ -94,11 +119,18 @@ impl ReplicaRuntime {
             }
             DiskDone::SnapshotWriteFailed => {
                 self.fence_local();
+                let now = self.now_ts();
+                let _ = self.replica.handle(now, Input::StorageFailed(quepaxa::PersistId(0)));
+                self.drain_actions();
             }
         }
     }
 
     pub(crate) fn start_read_barrier(&mut self, task: ReadTask) {
+        if self.fenced {
+            task.send_err(NodeError::Fenced);
+            return;
+        }
         let now = self.now_ts();
         match self.replica.read_barrier(now) {
             Ok(id) => {
@@ -159,14 +191,23 @@ impl ReplicaRuntime {
         cmd: Command,
         reply: tokio::sync::oneshot::Sender<Result<pelago_mvcc::Applied, NodeError>>,
     ) {
+        if self.fenced {
+            let _ = reply.send(Err(NodeError::Fenced));
+            return;
+        }
         if cmd.always_puts() {
             if self.store.has_nospace_alarm() {
                 let _ = reply.send(Err(NodeError::NoSpace));
                 return;
             }
             if self.cfg.quota_backend_bytes > 0 {
-                let projected = (self.store.approx_size_bytes().max(0) as u64)
-                    .saturating_add(cmd.estimated_write_bytes());
+                let est = cmd.estimated_write_bytes();
+                let mut projected =
+                    (self.store.approx_size_bytes().max(0) as u64).saturating_add(est);
+                if projected > self.cfg.quota_backend_bytes && self.store.has_pending_compaction() {
+                    self.flush_compaction_to_worker();
+                    projected = (self.store.approx_size_bytes().max(0) as u64).saturating_add(est);
+                }
                 if projected > self.cfg.quota_backend_bytes {
                     if self.maybe_trigger_nospace_alarm() {
                         self.drain_actions();
@@ -215,6 +256,12 @@ impl ReplicaRuntime {
         loop {
             let mut actions = Vec::new();
             self.replica.poll_actions(&mut actions);
+            if self.fenced {
+                if actions.is_empty() {
+                    break;
+                }
+                continue;
+            }
             if actions.is_empty() {
                 if self.advance_pending_reconfig() {
                     continue;
@@ -335,58 +382,14 @@ impl ReplicaRuntime {
         self.maybe_schedule_snapshot();
     }
 
-    pub(crate) fn flush_compact_garbage(&mut self) {
-        if let Some(garbage) = self.store.take_garbage() {
-            let _ = self.snap_tx.send(SnapJob::DropGarbage(garbage));
-        }
-    }
-
-    pub(crate) fn step_background_compaction(&mut self) {
-        if !self.store.has_pending_compaction() {
-            return;
-        }
-        let still_running = self.store.step_compaction(64);
-        self.flush_compact_garbage();
-        if !still_running {
-            self.maybe_schedule_snapshot();
-        }
-    }
-
-    pub(crate) fn flush_compaction_to_worker(&mut self) {
-        if self.store.has_pending_compaction() {
-            self.store.flush_compaction();
-            self.flush_compact_garbage();
-        }
-    }
-
-    pub(crate) fn maybe_schedule_snapshot(&mut self) {
-        // Snapshot only after every Commit in `actions` has been applied and no background
-        // compaction is mid-flight so `snapshot_view()` is minimal and consistent with `emitted_index`.
-        if !self.snapshotting
-            && !self.store.has_pending_compaction()
-            && self.cfg.snapshot_every > 0
-            && self.applied > 0
-            && self.applied == self.replica.emitted_index()
-            && self.applied >= self.last_snapshot + self.cfg.snapshot_every
-        {
-            self.schedule_snapshot();
-        }
-    }
-
     fn fail_pending_write(&mut self, id: quepaxa::ProposalId, err: NodeError) -> bool {
-        match self.pending_writes.remove(&id) {
-            Some(PendingWrite::Command(tx)) => {
-                let _ = tx.send(Err(err));
-            }
-            Some(PendingWrite::MemberAddLearner(tx)) => {
-                let _ = tx.send(Err(err));
-            }
-            Some(PendingWrite::MembersReply(tx)) => {
-                let _ = tx.send(Err(err));
-            }
-            Some(PendingWrite::InternalAlarm) => self.nospace_alarm_pending = false,
-            Some(PendingWrite::AutoCompact) => self.auto_compactor.on_finished(),
-            None => return false,
+        let Some(pw) = self.pending_writes.remove(&id) else {
+            return false;
+        };
+        match pw {
+            PendingWrite::InternalAlarm => self.nospace_alarm_pending = false,
+            PendingWrite::AutoCompact => self.auto_compactor.on_finished(),
+            other => other.fail(err),
         }
         true
     }
@@ -458,16 +461,6 @@ impl ReplicaRuntime {
                 let _ = reply.send(Ok((rev, self.current_alarms())));
             }
         }
-    }
-
-    pub(crate) fn schedule_snapshot(&mut self) {
-        debug_assert_eq!(self.applied, self.replica.emitted_index());
-        let through = self.applied - 1;
-        let core = self.replica.core_state();
-        let snapshot = self.store.snapshot_view();
-        self.last_snapshot = self.applied;
-        self.snapshotting = true;
-        let _ = self.snap_tx.send(SnapJob::SaveLocal { through, core, snapshot });
     }
 
     pub(crate) fn current_alarms(&self) -> Vec<(u64, u8)> {

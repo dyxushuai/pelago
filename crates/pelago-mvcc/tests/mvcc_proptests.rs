@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use pelago_mvcc::{
     Command, CompactReq, Compare, CompareOp, CompareTarget, DeleteRangeReq, Error, KeyRange,
-    KeyValue, PutReq, RangeReq, Reply, Store, TxnOp, TxnReq, decode_snapshot, encode_snapshot,
+    KeyValue, MAX_LEASE_TTL, MemberMeta, PutReq, RangeReq, Reply, SnapshotError, SortOrder,
+    SortTarget, Store, TxnOp, TxnReq, decode_snapshot, decode_snapshot_body, encode_snapshot,
 };
 use proptest::prelude::*;
 
@@ -364,6 +365,778 @@ proptest! {
                     };
                     let got_h = store.range(&req).unwrap();
                     prop_assert_eq!(got_h.kvs, model.range(&req));
+                }
+            }
+        }
+    }
+}
+
+// ---------- P-1: Deferred compaction + chunked KeyHistory snapshot sealing ----------
+
+#[derive(Clone, Debug)]
+enum DeferredOp {
+    Put { key: u8, val: Vec<u8> },
+    Delete { key: u8 },
+    Compact,
+    StepCompact(usize),
+    FlushCompact,
+    SnapshotViewAndSeal,
+    SnapshotRoundTrip,
+}
+
+fn deferred_op_strategy() -> impl Strategy<Value = DeferredOp> {
+    prop_oneof![
+        4 => (0u8..6, prop::collection::vec(any::<u8>(), 0..24))
+            .prop_map(|(key, val)| DeferredOp::Put { key, val }),
+        2 => (0u8..6).prop_map(|key| DeferredOp::Delete { key }),
+        2 => Just(DeferredOp::Compact),
+        3 => (1usize..=8).prop_map(DeferredOp::StepCompact),
+        1 => Just(DeferredOp::FlushCompact),
+        2 => Just(DeferredOp::SnapshotViewAndSeal),
+        1 => Just(DeferredOp::SnapshotRoundTrip),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    #[test]
+    fn p1_deferred_compact_and_chunked_snapshot_sealing_matches_sync(
+        ops in prop::collection::vec(deferred_op_strategy(), 1..140)
+    ) {
+        let mut sync_store = Store::new();
+        let mut def_store = Store::new();
+        let mut held_views = Vec::new();
+        let all_req = RangeReq {
+            key: Bytes::from_static(b"\0"),
+            range_end: Bytes::from_static(b"\0"),
+            ..Default::default()
+        };
+
+        for op in ops {
+            match op {
+                DeferredOp::Put { key, val } => {
+                    let cmd = Command::Put(PutReq {
+                        key: Bytes::from(format!("/p1/{key}")),
+                        value: Bytes::from(val),
+                        ..Default::default()
+                    });
+                    let r1 = sync_store.apply(&cmd);
+                    let r2 = def_store.apply_deferred_compact(&cmd);
+                    prop_assert_eq!(r1, r2);
+                }
+                DeferredOp::Delete { key } => {
+                    let cmd = Command::DeleteRange(DeleteRangeReq {
+                        key: Bytes::from(format!("/p1/{key}")),
+                        ..Default::default()
+                    });
+                    let r1 = sync_store.apply(&cmd);
+                    let r2 = def_store.apply_deferred_compact(&cmd);
+                    prop_assert_eq!(r1, r2);
+                }
+                DeferredOp::Compact => {
+                    let target = sync_store.revision();
+                    if target > sync_store.compacted_revision() {
+                        let cmd = Command::Compact(CompactReq { revision: target });
+                        prop_assert_eq!(
+                            sync_store.apply(&cmd),
+                            def_store.apply_deferred_compact(&cmd)
+                        );
+                    }
+                }
+                DeferredOp::StepCompact(n) => {
+                    def_store.step_compaction(n);
+                    let _ = def_store.take_garbage();
+                }
+                DeferredOp::FlushCompact => {
+                    def_store.flush_compaction();
+                    let _ = def_store.take_garbage();
+                }
+                DeferredOp::SnapshotViewAndSeal => {
+                    // Capturing snapshot_view must flush pending compaction and share chunks via Arc.
+                    let view = def_store.snapshot_view();
+                    prop_assert!(!def_store.has_pending_compaction());
+                    prop_assert_eq!(def_store.approx_size_bytes(), sync_store.approx_size_bytes());
+                    let encoded = pelago_mvcc::encode_snapshot_view(&view);
+                    let decoded = decode_snapshot(&encoded).unwrap();
+                    prop_assert_eq!(decoded.approx_size_bytes(), sync_store.approx_size_bytes());
+                    prop_assert_eq!(decoded.hash_kv(0).unwrap(), sync_store.hash_kv(0).unwrap());
+                    // Keep the last 2 views alive across subsequent writes to force tail sealing.
+                    if held_views.len() >= 2 {
+                        held_views.remove(0);
+                    }
+                    held_views.push(view);
+                }
+                DeferredOp::SnapshotRoundTrip => {
+                    let enc_sync = encode_snapshot(&sync_store);
+                    let enc_def = encode_snapshot(&def_store);
+                    let dec_sync = decode_snapshot(&enc_sync).unwrap();
+                    let dec_def = decode_snapshot(&enc_def).unwrap();
+                    prop_assert_eq!(dec_def.hash_kv(0).unwrap(), dec_sync.hash_kv(0).unwrap());
+                    prop_assert_eq!(dec_def.approx_size_bytes(), dec_sync.approx_size_bytes());
+                    def_store = dec_def;
+                }
+            }
+
+            // HashKV and Range must agree even mid-deferred-compaction.
+            prop_assert_eq!(def_store.hash_kv(0).unwrap(), sync_store.hash_kv(0).unwrap());
+            prop_assert_eq!(def_store.range(&all_req).unwrap(), sync_store.range(&all_req).unwrap());
+            if !def_store.has_pending_compaction() {
+                prop_assert_eq!(def_store.approx_size_bytes(), sync_store.approx_size_bytes());
+            }
+        }
+
+        def_store.flush_compaction();
+        prop_assert_eq!(def_store.approx_size_bytes(), sync_store.approx_size_bytes());
+        prop_assert_eq!(def_store.hash_kv(0).unwrap(), sync_store.hash_kv(0).unwrap());
+    }
+}
+
+// ---------- P-2: Nested Txn isolation, duplicate keys, and atomic rollback ----------
+
+#[derive(Clone, Debug)]
+enum TxnLeaf {
+    Put { key: u8, val: u8 },
+    PutBadEmptyKey,
+    PutBadLease,
+    PutIgnoreValMissing,
+    Delete { key: u8 },
+    Range { key: u8 },
+}
+
+fn txn_leaf_strategy() -> impl Strategy<Value = TxnLeaf> {
+    prop_oneof![
+        5 => (0u8..5, any::<u8>()).prop_map(|(key, val)| TxnLeaf::Put { key, val }),
+        1 => Just(TxnLeaf::PutBadEmptyKey),
+        1 => Just(TxnLeaf::PutBadLease),
+        1 => Just(TxnLeaf::PutIgnoreValMissing),
+        2 => (0u8..5).prop_map(|key| TxnLeaf::Delete { key }),
+        2 => (0u8..5).prop_map(|key| TxnLeaf::Range { key }),
+    ]
+}
+
+fn leaf_to_op(leaf: &TxnLeaf) -> TxnOp {
+    match leaf {
+        TxnLeaf::Put { key, val } => TxnOp::Put(PutReq {
+            key: Bytes::from(format!("/txn/{key}")),
+            value: Bytes::from(vec![*val]),
+            prev_kv: true,
+            ..Default::default()
+        }),
+        TxnLeaf::PutBadEmptyKey => TxnOp::Put(PutReq { key: Bytes::new(), ..Default::default() }),
+        TxnLeaf::PutBadLease => TxnOp::Put(PutReq {
+            key: Bytes::from_static(b"/txn/0"),
+            lease: 999_999,
+            ..Default::default()
+        }),
+        TxnLeaf::PutIgnoreValMissing => TxnOp::Put(PutReq {
+            key: Bytes::from_static(b"/txn/never-exists"),
+            ignore_value: true,
+            ..Default::default()
+        }),
+        TxnLeaf::Delete { key } => TxnOp::DeleteRange(DeleteRangeReq {
+            key: Bytes::from(format!("/txn/{key}")),
+            prev_kv: true,
+            ..Default::default()
+        }),
+        TxnLeaf::Range { key } => {
+            TxnOp::Range(RangeReq { key: Bytes::from(format!("/txn/{key}")), ..Default::default() })
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    #[test]
+    fn p2_nested_txn_isolation_dup_key_and_atomic_rollback(
+        seed_puts in prop::collection::vec((0u8..5, any::<u8>()), 0..10),
+        cmp_key in 0u8..5,
+        cmp_op_idx in 0u8..4,
+        cmp_target_idx in 0u8..5,
+        cmp_val in 0i64..4,
+        outer_ok in prop::collection::vec(txn_leaf_strategy(), 1..5),
+        inner_ok in prop::collection::vec(txn_leaf_strategy(), 0..3),
+        outer_fail in prop::collection::vec(txn_leaf_strategy(), 1..4),
+    ) {
+        let mut store = Store::new();
+        for (k, v) in seed_puts {
+            store
+                .apply(&Command::Put(PutReq {
+                    key: Bytes::from(format!("/txn/{k}")),
+                    value: Bytes::from(vec![v]),
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+        let before_rev = store.revision();
+        let before_hash = store.hash_kv(0).unwrap();
+        let before_bytes = store.approx_size_bytes();
+
+        let op = match cmp_op_idx {
+            0 => CompareOp::Equal,
+            1 => CompareOp::NotEqual,
+            2 => CompareOp::Greater,
+            _ => CompareOp::Less,
+        };
+        let target = match cmp_target_idx {
+            0 => CompareTarget::Version(cmp_val),
+            1 => CompareTarget::CreateRevision(cmp_val),
+            2 => CompareTarget::ModRevision(cmp_val),
+            3 => CompareTarget::Value(Bytes::from(vec![cmp_val as u8])),
+            _ => CompareTarget::Lease(cmp_val),
+        };
+        let mut success_ops: Vec<TxnOp> = outer_ok.iter().map(leaf_to_op).collect();
+        if !inner_ok.is_empty() {
+            success_ops.push(TxnOp::Txn(TxnReq {
+                compare: vec![Compare {
+                    key: Bytes::from(format!("/txn/{cmp_key}")),
+                    range_end: Bytes::new(),
+                    op: CompareOp::Greater,
+                    target: CompareTarget::Version(0),
+                }],
+                success: inner_ok.iter().map(leaf_to_op).collect(),
+                failure: vec![TxnOp::Put(PutReq {
+                    key: Bytes::from_static(b"/txn/inner-else"),
+                    value: Bytes::from_static(b"x"),
+                    ..Default::default()
+                })],
+            }));
+        }
+        let failure_ops: Vec<TxnOp> = outer_fail.iter().map(leaf_to_op).collect();
+        let txn = TxnReq {
+            compare: vec![Compare {
+                key: Bytes::from(format!("/txn/{cmp_key}")),
+                range_end: Bytes::new(),
+                op,
+                target,
+            }],
+            success: success_ops,
+            failure: failure_ops,
+        };
+
+        match store.apply(&Command::Txn(txn)) {
+            Err(_) => {
+                // Failed Txn must leave Store bit-for-bit unchanged (atomic rollback).
+                prop_assert_eq!(store.revision(), before_rev);
+                prop_assert_eq!(store.hash_kv(0).unwrap(), before_hash);
+                prop_assert_eq!(store.approx_size_bytes(), before_bytes);
+            }
+            Ok(applied) => {
+                // Successful Txn advances revision by at most 1, and snapshot round-trips cleanly.
+                prop_assert!(
+                    store.revision() == before_rev || store.revision() == before_rev + 1
+                );
+                if !applied.events.is_empty() {
+                    prop_assert_eq!(store.revision(), before_rev + 1);
+                }
+                let round = decode_snapshot(&encode_snapshot(&store)).unwrap();
+                prop_assert_eq!(round.hash_kv(0).unwrap(), store.hash_kv(0).unwrap());
+                prop_assert_eq!(round.approx_size_bytes(), store.approx_size_bytes());
+            }
+        }
+    }
+}
+
+// ---------- P-3: NOSPACE alarm enforcement and recovery ----------
+
+#[derive(Clone, Debug)]
+enum QuotaOp {
+    Put(u8),
+    TxnWithPut(u8),
+    TxnReadOnly(u8),
+    Delete(u8),
+    Compact,
+    ActivateAlarm(u64, u8),
+    DeactivateAlarm(u64, u8),
+}
+
+fn quota_op_strategy() -> impl Strategy<Value = QuotaOp> {
+    prop_oneof![
+        3 => (0u8..4).prop_map(QuotaOp::Put),
+        2 => (0u8..4).prop_map(QuotaOp::TxnWithPut),
+        1 => (0u8..4).prop_map(QuotaOp::TxnReadOnly),
+        2 => (0u8..4).prop_map(QuotaOp::Delete),
+        1 => Just(QuotaOp::Compact),
+        2 => (1u64..=3, 1u8..=2).prop_map(|(m, a)| QuotaOp::ActivateAlarm(m, a)),
+        2 => (0u64..=3, 0u8..=2).prop_map(|(m, a)| QuotaOp::DeactivateAlarm(m, a)),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    #[test]
+    fn p3_nospace_alarm_enforcement_and_recovery(
+        ops in prop::collection::vec(quota_op_strategy(), 1..80)
+    ) {
+        let mut store = Store::new();
+        for op in ops {
+            let nospace = store.has_nospace_alarm();
+            let rev_before = store.revision();
+            match op {
+                QuotaOp::Put(k) => {
+                    let res = store.apply(&Command::Put(PutReq {
+                        key: Bytes::from(format!("/q/{k}")),
+                        value: Bytes::from_static(b"v"),
+                        ..Default::default()
+                    }));
+                    if nospace {
+                        prop_assert_eq!(res.unwrap_err(), Error::NoSpace);
+                        prop_assert_eq!(store.revision(), rev_before);
+                    } else {
+                        prop_assert!(res.is_ok());
+                    }
+                }
+                QuotaOp::TxnWithPut(k) => {
+                    let res = store.apply(&Command::Txn(TxnReq {
+                        compare: Vec::new(),
+                        success: vec![TxnOp::Put(PutReq {
+                            key: Bytes::from(format!("/q/{k}")),
+                            value: Bytes::from_static(b"v"),
+                            ..Default::default()
+                        })],
+                        failure: Vec::new(),
+                    }));
+                    if nospace {
+                        prop_assert_eq!(res.unwrap_err(), Error::NoSpace);
+                        prop_assert_eq!(store.revision(), rev_before);
+                    } else {
+                        prop_assert!(res.is_ok());
+                    }
+                }
+                QuotaOp::TxnReadOnly(k) => {
+                    let res = store.apply(&Command::Txn(TxnReq {
+                        compare: Vec::new(),
+                        success: vec![TxnOp::Range(RangeReq {
+                            key: Bytes::from(format!("/q/{k}")),
+                            ..Default::default()
+                        })],
+                        failure: Vec::new(),
+                    }));
+                    prop_assert!(res.is_ok());
+                }
+                QuotaOp::Delete(k) => {
+                    let res = store.apply(&Command::DeleteRange(DeleteRangeReq {
+                        key: Bytes::from(format!("/q/{k}")),
+                        ..Default::default()
+                    }));
+                    prop_assert!(res.is_ok());
+                }
+                QuotaOp::Compact => {
+                    let target = store.revision();
+                    if target > store.compacted_revision() {
+                        let ok =
+                            store.apply(&Command::Compact(CompactReq { revision: target })).is_ok();
+                        prop_assert!(ok);
+                    }
+                }
+                QuotaOp::ActivateAlarm(member_id, alarm) => {
+                    store.apply(&Command::AlarmActivate { member_id, alarm }).unwrap();
+                }
+                QuotaOp::DeactivateAlarm(member_id, alarm) => {
+                    store.apply(&Command::AlarmDeactivate { member_id, alarm }).unwrap();
+                }
+            }
+        }
+    }
+}
+
+// ---------- P-4: Range fast paths vs brute-force oracle ----------
+
+fn naive_range_oracle(
+    all_kvs_at_rev: &[KeyValue],
+    req: &RangeReq,
+    store_rev: i64,
+) -> pelago_mvcc::RangeResp {
+    let range = KeyRange::new(req.key.clone(), req.range_end.clone());
+    let mut matched: Vec<KeyValue> = all_kvs_at_rev
+        .iter()
+        .filter(|kv| range.matches(&kv.key))
+        .filter(|kv| req.min_mod_revision <= 0 || kv.mod_revision >= req.min_mod_revision)
+        .filter(|kv| req.max_mod_revision <= 0 || kv.mod_revision <= req.max_mod_revision)
+        .filter(|kv| req.min_create_revision <= 0 || kv.create_revision >= req.min_create_revision)
+        .filter(|kv| req.max_create_revision <= 0 || kv.create_revision <= req.max_create_revision)
+        .cloned()
+        .collect();
+    let count = matched.len() as i64;
+    if req.count_only {
+        return pelago_mvcc::RangeResp { revision: store_rev, kvs: Vec::new(), more: false, count };
+    }
+    match req.sort_order {
+        SortOrder::None => {}
+        SortOrder::Ascend => matched.sort_by(|a, b| match req.sort_target {
+            SortTarget::Key => a.key.cmp(&b.key),
+            SortTarget::Version => a.version.cmp(&b.version).then_with(|| a.key.cmp(&b.key)),
+            SortTarget::Create => {
+                a.create_revision.cmp(&b.create_revision).then_with(|| a.key.cmp(&b.key))
+            }
+            SortTarget::Mod => a.mod_revision.cmp(&b.mod_revision).then_with(|| a.key.cmp(&b.key)),
+            SortTarget::Value => a.value.cmp(&b.value).then_with(|| a.key.cmp(&b.key)),
+        }),
+        SortOrder::Descend => matched.sort_by(|a, b| match req.sort_target {
+            SortTarget::Key => b.key.cmp(&a.key),
+            SortTarget::Version => b.version.cmp(&a.version).then_with(|| b.key.cmp(&a.key)),
+            SortTarget::Create => {
+                b.create_revision.cmp(&a.create_revision).then_with(|| b.key.cmp(&a.key))
+            }
+            SortTarget::Mod => b.mod_revision.cmp(&a.mod_revision).then_with(|| b.key.cmp(&a.key)),
+            SortTarget::Value => b.value.cmp(&a.value).then_with(|| b.key.cmp(&a.key)),
+        }),
+    }
+    let more = if req.limit > 0 && (matched.len() as i64) > req.limit {
+        matched.truncate(req.limit as usize);
+        true
+    } else {
+        false
+    };
+    if req.keys_only {
+        for kv in &mut matched {
+            kv.value = Bytes::new();
+        }
+    }
+    pelago_mvcc::RangeResp { revision: store_rev, kvs: matched, more, count }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    #[test]
+    fn p4_range_fast_paths_match_naive_oracle(
+        mutations in prop::collection::vec((0u8..16, prop::option::of(0u8..8)), 1..40),
+        queries in prop::collection::vec(
+            (0u8..5, 0u8..16, 0u8..16, 0i64..10, any::<bool>(), 0u8..3, 0u8..5, any::<bool>(), any::<bool>(), 0i64..6, 0i64..6),
+            1..20
+        ),
+    ) {
+        let mut store = Store::new();
+        let mut snapshots_by_rev: BTreeMap<i64, Vec<KeyValue>> = BTreeMap::new();
+        let full = RangeReq {
+            key: Bytes::from_static(b"\0"),
+            range_end: Bytes::from_static(b"\0"),
+            ..Default::default()
+        };
+        snapshots_by_rev.insert(1, Vec::new());
+
+        for (k, v_opt) in mutations {
+            let key = Bytes::from(format!("/r/{k:02}"));
+            match v_opt {
+                Some(v) => {
+                    store
+                        .apply(&Command::Put(PutReq {
+                            key,
+                            value: Bytes::from(vec![v; (v as usize % 4) + 1]),
+                            ..Default::default()
+                        }))
+                        .unwrap();
+                }
+                None => {
+                    store
+                        .apply(&Command::DeleteRange(DeleteRangeReq { key, ..Default::default() }))
+                        .unwrap();
+                }
+            }
+            snapshots_by_rev.insert(store.revision(), store.range(&full).unwrap().kvs);
+        }
+
+        let cur_rev = store.revision();
+        for (kind, k1, k2, limit, hist_flag, order_i, target_i, keys_only, count_only, min_m, max_m) in queries {
+            let (key, range_end) = match kind {
+                0 => (Bytes::from(format!("/r/{k1:02}")), Bytes::new()),
+                1 => (Bytes::from(format!("/r/{k1:02}")), Bytes::from(format!("/r/{k2:02}"))),
+                2 => (Bytes::from(format!("/r/{k1:02}")), Bytes::from_static(b"\0")),
+                3 => (Bytes::from_static(b"\0"), Bytes::from_static(b"\0")),
+                _ => (Bytes::from_static(b"/r/0"), Bytes::from_static(b"/r/1")),
+            };
+            let target_rev = if hist_flag && cur_rev > 1 {
+                1 + (k1 as i64 % cur_rev)
+            } else {
+                0
+            };
+            let req = RangeReq {
+                key,
+                range_end,
+                limit,
+                revision: target_rev,
+                sort_order: match order_i {
+                    0 => SortOrder::None,
+                    1 => SortOrder::Ascend,
+                    _ => SortOrder::Descend,
+                },
+                sort_target: match target_i {
+                    0 => SortTarget::Key,
+                    1 => SortTarget::Version,
+                    2 => SortTarget::Create,
+                    3 => SortTarget::Mod,
+                    _ => SortTarget::Value,
+                },
+                keys_only,
+                count_only,
+                min_mod_revision: if min_m > 2 { min_m } else { 0 },
+                max_mod_revision: if max_m > 3 { max_m + 4 } else { 0 },
+                min_create_revision: 0,
+                max_create_revision: 0,
+            };
+            let lookup_rev = if target_rev <= 0 { cur_rev } else { target_rev };
+            let oracle_kvs = snapshots_by_rev
+                .range(..=lookup_rev)
+                .next_back()
+                .map(|(_, v)| v.as_slice())
+                .unwrap_or(&[]);
+            let expected = naive_range_oracle(oracle_kvs, &req, cur_rev);
+            let actual = store.range(&req).unwrap();
+            prop_assert_eq!(actual, expected);
+        }
+    }
+}
+
+// ---------- P-5: Full Command/Snapshot fuzz & lease bounds ----------
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn p5_command_and_snapshot_decoders_never_panic_on_arbitrary_bytes(
+        raw in prop::collection::vec(any::<u8>(), 0..512)
+    ) {
+        let _ = Command::decode(&raw);
+        let _ = decode_snapshot(&raw);
+        let _ = decode_snapshot_body(&raw);
+    }
+
+    #[test]
+    fn p5_command_all_variants_roundtrip(
+        key in prop::collection::vec(any::<u8>(), 1..16),
+        val in prop::collection::vec(any::<u8>(), 0..16),
+        id in 0i64..1000,
+        ttl in 1i64..1000,
+        epoch in 1u64..1000,
+        node_id in 0u32..100,
+        is_learner in any::<bool>(),
+    ) {
+        let cmds = vec![
+            Command::Put(PutReq {
+                key: Bytes::from(key.clone()),
+                value: Bytes::from(val.clone()),
+                lease: id,
+                prev_kv: is_learner,
+                ignore_value: !is_learner,
+                ignore_lease: is_learner,
+            }),
+            Command::DeleteRange(DeleteRangeReq {
+                key: Bytes::from(key.clone()),
+                range_end: Bytes::from(val.clone()),
+                prev_kv: is_learner,
+            }),
+            Command::Txn(TxnReq {
+                compare: vec![Compare {
+                    key: Bytes::from(key.clone()),
+                    range_end: Bytes::new(),
+                    op: CompareOp::Equal,
+                    target: CompareTarget::Value(Bytes::from(val.clone())),
+                }],
+                success: vec![TxnOp::Put(PutReq {
+                    key: Bytes::from(key.clone()),
+                    value: Bytes::from(val),
+                    ..Default::default()
+                })],
+                failure: vec![TxnOp::Range(RangeReq {
+                    key: Bytes::from(key),
+                    ..Default::default()
+                })],
+            }),
+            Command::Compact(CompactReq { revision: id + 1 }),
+            Command::LeaseGrant { id, ttl_secs: ttl },
+            Command::LeaseRevoke { id: id + 1 },
+            Command::LeaseKeepAlive { id: id + 1 },
+            Command::LeaseExpire { id: id + 1, expected_epoch: epoch },
+            Command::AlarmActivate { member_id: epoch, alarm: 1 },
+            Command::AlarmDeactivate { member_id: epoch, alarm: 1 },
+            Command::MemberMetaUpsert {
+                id: node_id,
+                meta: MemberMeta {
+                    name: format!("n{node_id}"),
+                    peer_urls: vec!["http://127.0.0.1:2380".into()],
+                    client_urls: vec!["http://127.0.0.1:2379".into()],
+                    is_learner,
+                },
+            },
+            Command::MemberMetaRemove { id: node_id },
+            Command::MemberAdd {
+                min_id: node_id,
+                meta: MemberMeta {
+                    name: format!("m{node_id}"),
+                    peer_urls: vec!["http://127.0.0.1:2381".into()],
+                    client_urls: Vec::new(),
+                    is_learner,
+                },
+            },
+        ];
+        for cmd in cmds {
+            let encoded = cmd.encode();
+            let decoded = Command::decode(&encoded).unwrap();
+            prop_assert_eq!(decoded, cmd);
+        }
+    }
+
+    #[test]
+    fn p5_lease_bounds_enforced(
+        bad_ttl in prop_oneof![i64::MIN..=0i64, (MAX_LEASE_TTL + 1)..=i64::MAX],
+        bad_id in i64::MIN..=-1i64,
+    ) {
+        let mut store = Store::new();
+        let err = store.apply(&Command::LeaseGrant { id: 0, ttl_secs: bad_ttl }).unwrap_err();
+        if bad_ttl <= 0 {
+            prop_assert_eq!(err, Error::InvalidTtl(bad_ttl));
+        } else {
+            prop_assert_eq!(err, Error::LeaseTtlTooLarge(bad_ttl));
+        }
+        let id_err = store.apply(&Command::LeaseGrant { id: bad_id, ttl_secs: 10 }).unwrap_err();
+        prop_assert_eq!(id_err, Error::InvalidLeaseId(bad_id));
+    }
+}
+
+#[test]
+fn p5_decode_snapshot_body_rejects_duplicate_keys_and_empty_histories() {
+    use bytes::{BufMut, BytesMut};
+
+    // Helper to build a minimal snapshot body with custom key section.
+    let build_body = |entries_fn: &dyn Fn(&mut BytesMut)| -> BytesMut {
+        let mut b = BytesMut::new();
+        b.put_i64_le(2); // revision
+        b.put_i64_le(0); // compacted_rev
+        b.put_i64_le(1); // lease next_id
+        b.put_u64_le(1); // lease next_epoch
+        b.put_u32_le(0); // 0 leases
+        entries_fn(&mut b);
+        b.put_u32_le(0); // 0 alarms
+        b.put_u32_le(0); // next_member_id
+        b.put_u32_le(0); // 0 member_meta
+        b.put_u32_le(0); // 0 pending_reconfigs
+        b
+    };
+
+    // 1. Empty key history (entry_count == 0).
+    let empty_hist = build_body(&|b| {
+        b.put_u32_le(1); // 1 key
+        b.put_u32_le(1);
+        b.put_slice(b"k");
+        b.put_u32_le(0); // 0 entries -> must be rejected!
+    });
+    assert!(matches!(decode_snapshot_body(&empty_hist), Err(SnapshotError::Corrupt(_))));
+
+    // 2. Duplicate key in snapshot.
+    let dup_key = build_body(&|b| {
+        b.put_u32_le(2); // 2 keys with same name "k"
+        for rev in [1i64, 2i64] {
+            b.put_u32_le(1);
+            b.put_slice(b"k");
+            b.put_u32_le(1); // 1 entry
+            b.put_i64_le(rev);
+            b.put_i64_le(0);
+            b.put_u8(2); // Delete
+            b.put_i64_le(rev);
+        }
+    });
+    assert!(matches!(decode_snapshot_body(&dup_key), Err(SnapshotError::Corrupt(_))));
+
+    // 3. Empty key bytes.
+    let empty_key = build_body(&|b| {
+        b.put_u32_le(1);
+        b.put_u32_le(0); // empty key
+        b.put_u32_le(1);
+        b.put_i64_le(2);
+        b.put_i64_le(0);
+        b.put_u8(2);
+        b.put_i64_le(2);
+    });
+    assert!(matches!(decode_snapshot_body(&empty_key), Err(SnapshotError::Corrupt(_))));
+}
+
+// ---------- P-12a: Membership & pending reconfigs across snapshots ----------
+
+#[derive(Clone, Debug)]
+enum MemberOp {
+    Add { min_id: u32, learner: bool },
+    Remove { idx: usize },
+    ScheduleReconfig { slot: u64, voters: Vec<u32> },
+    ActivateThrough { applied: u64 },
+    Snapshot,
+}
+
+fn member_op_strategy() -> impl Strategy<Value = MemberOp> {
+    prop_oneof![
+        3 => (0u32..5, any::<bool>()).prop_map(|(min_id, learner)| MemberOp::Add { min_id, learner }),
+        2 => (0usize..6).prop_map(|idx| MemberOp::Remove { idx }),
+        2 => (1u64..20, prop::collection::vec(0u32..8, 1..5))
+            .prop_map(|(slot, voters)| MemberOp::ScheduleReconfig { slot, voters }),
+        2 => (1u64..25).prop_map(|applied| MemberOp::ActivateThrough { applied }),
+        2 => Just(MemberOp::Snapshot),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    #[test]
+    fn p12a_membership_and_reconfig_persist_across_snapshots(
+        ops in prop::collection::vec(member_op_strategy(), 1..60)
+    ) {
+        let mut store = Store::new();
+        let mut allocated_ids = std::collections::BTreeSet::new();
+        let mut max_id: Option<u32> = None;
+
+        for op in ops {
+            match op {
+                MemberOp::Add { min_id, learner } => {
+                    let applied = store
+                        .apply(&Command::MemberAdd {
+                            min_id,
+                            meta: MemberMeta {
+                                name: format!("m-{min_id}"),
+                                peer_urls: vec!["http://127.0.0.1:2380".into()],
+                                client_urls: Vec::new(),
+                                is_learner: learner,
+                            },
+                        })
+                        .unwrap();
+                    let Reply::MemberAdd { id, .. } = applied.reply else {
+                        panic!("expected MemberAdd reply");
+                    };
+                    prop_assert!(id >= min_id);
+                    prop_assert!(allocated_ids.insert(id), "member id {id} was reused");
+                    if let Some(prev) = max_id {
+                        prop_assert!(id > prev, "member id {id} not monotonic after {prev}");
+                    }
+                    max_id = Some(id);
+                }
+                MemberOp::Remove { idx } => {
+                    let ids: Vec<u32> = store.member_meta().keys().copied().collect();
+                    if !ids.is_empty() {
+                        let target = ids[idx % ids.len()];
+                        store.apply(&Command::MemberMetaRemove { id: target }).unwrap();
+                        prop_assert!(!store.member_meta().contains_key(&target));
+                    }
+                }
+                MemberOp::ScheduleReconfig { slot, voters } => {
+                    store.schedule_reconfig(slot, voters.clone());
+                    for v in voters {
+                        prop_assert!(store.is_pending_voter(v));
+                    }
+                }
+                MemberOp::ActivateThrough { applied } => {
+                    let _ = store.activate_reconfigs_through(applied);
+                }
+                MemberOp::Snapshot => {
+                    let meta_before = store.member_meta().clone();
+                    let pending_check: Vec<(u32, bool)> =
+                        (0u32..10).map(|id| (id, store.is_pending_voter(id))).collect();
+                    let snap = encode_snapshot(&store);
+                    store = decode_snapshot(&snap).unwrap();
+                    prop_assert_eq!(store.member_meta(), &meta_before);
+                    for (id, was_pending) in pending_check {
+                        prop_assert_eq!(store.is_pending_voter(id), was_pending);
+                    }
                 }
             }
         }

@@ -102,6 +102,44 @@ impl KeyHistory {
         self.sealed.iter().flat_map(|c| c.iter()).chain(self.tail.iter())
     }
 
+    fn compacted_start(&self, compact_rev: i64) -> (usize, usize) {
+        if let Some(&(first, _)) = self.tail.first()
+            && first.main < compact_rev
+        {
+            let split = self.tail.partition_point(|(r, _)| r.main < compact_rev);
+            let keep_from = match &self.tail[split - 1].1 {
+                VersionEntry::Put(_) => split - 1,
+                VersionEntry::Delete { .. } => split,
+            };
+            return (self.sealed.len(), keep_from);
+        }
+        let c_split = self.sealed.partition_point(|c| c[0].0.main < compact_rev);
+        if c_split == 0 {
+            return (0, 0);
+        }
+        let c_idx = c_split - 1;
+        let chunk = &self.sealed[c_idx];
+        let split = chunk.partition_point(|(r, _)| r.main < compact_rev);
+        let keep_from = match &chunk[split - 1].1 {
+            VersionEntry::Put(_) => split - 1,
+            VersionEntry::Delete { .. } => split,
+        };
+        if keep_from >= chunk.len() { (c_idx + 1, 0) } else { (c_idx, keep_from) }
+    }
+
+    pub(crate) fn iter_entries_from(
+        &self,
+        compact_rev: i64,
+    ) -> impl Iterator<Item = &(Revision, VersionEntry)> {
+        let (first_chunk, first_idx) = self.compacted_start(compact_rev);
+        let tail_start = if first_chunk == self.sealed.len() { first_idx } else { 0 };
+        let sealed_iter = self.sealed[first_chunk..].iter().enumerate().flat_map(move |(i, c)| {
+            let start = if i == 0 { first_idx } else { 0 };
+            c[start..].iter()
+        });
+        sealed_iter.chain(self.tail[tail_start..].iter())
+    }
+
     pub(crate) fn entries_approx_bytes(&self) -> usize {
         self.approx_bytes
     }
@@ -225,31 +263,7 @@ impl KeyHistory {
     }
 
     pub(crate) fn needs_compact(&self, compact_rev: i64) -> bool {
-        if self.total_entries == 0 {
-            return true;
-        }
-        if let Some(&(first, _)) = self.tail.first()
-            && first.main < compact_rev
-        {
-            let split = self.tail.partition_point(|(r, _)| r.main < compact_rev);
-            let keep_from = match &self.tail[split - 1].1 {
-                VersionEntry::Put(_) => split - 1,
-                VersionEntry::Delete { .. } => split,
-            };
-            return !self.sealed.is_empty() || keep_from > 0;
-        }
-        let c_split = self.sealed.partition_point(|c| c[0].0.main < compact_rev);
-        if c_split == 0 {
-            return false;
-        }
-        let c_idx = c_split - 1;
-        let chunk = &self.sealed[c_idx];
-        let split = chunk.partition_point(|(r, _)| r.main < compact_rev);
-        let keep_from = match &chunk[split - 1].1 {
-            VersionEntry::Put(_) => split - 1,
-            VersionEntry::Delete { .. } => split,
-        };
-        c_idx > 0 || keep_from > 0
+        self.total_entries == 0 || self.compacted_start(compact_rev) != (0, 0)
     }
 
     pub(crate) fn compact_for_key(

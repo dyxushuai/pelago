@@ -16,10 +16,11 @@ use tracing::debug;
 
 use crate::auto_compactor::{AutoCompaction, AutoCompactor};
 use crate::disk_writer::{DiskJob, PendingPersist, run_disk_writer};
-use crate::events::{DiskDone, Ev, PendingWrite, ReadTask, wire_cluster_id, wire_member_id};
+use crate::events::{
+    DiskDone, Ev, PendingReconfig, PendingWrite, ReadTask, wire_cluster_id, wire_member_id,
+};
 use crate::fault::FaultState;
 use crate::lease_schedule::LeaseSchedule;
-use crate::membership::PendingReconfig;
 use crate::peer_table::PeerTable;
 use crate::snapshot_worker::{SnapJob, run_snapshot_worker};
 use crate::transport::PeerFrame;
@@ -56,9 +57,11 @@ pub(crate) struct ReplicaRuntime {
     pub(crate) fenced_flag: Arc<AtomicBool>,
     pub(crate) nospace_alarm_pending: bool,
     pub(crate) pending_peer_snap: Option<u64>,
+    pub(crate) peer_snap_persist: Option<quepaxa::PersistId>,
     pub(crate) pending_disk: Option<PendingPersist>,
     pub(crate) pending_writes: HashMap<ProposalId, PendingWrite>,
     pub(crate) pending_reads: HashMap<ProposalId, ReadTask>,
+    pub(crate) deferred_reads: Vec<ReadTask>,
     pub(crate) pending_reconfig: Option<PendingReconfig>,
     pub(crate) last_reconfig_from: Option<u64>,
     pub(crate) learner_applied: HashMap<u32, (u64, Instant)>,
@@ -158,9 +161,11 @@ impl ReplicaRuntime {
             fenced_flag,
             nospace_alarm_pending: false,
             pending_peer_snap: None,
+            peer_snap_persist: None,
             pending_disk: None,
             pending_writes: HashMap::new(),
             pending_reads: HashMap::new(),
+            deferred_reads: Vec::new(),
             pending_reconfig: None,
             last_reconfig_from: None,
             learner_applied: HashMap::new(),
@@ -392,13 +397,13 @@ impl ReplicaRuntime {
             Ev::Peer(frame) => self.handle_peer_frame(frame),
             Ev::Propose { cmd, reply } => self.handle_propose(cmd, reply),
             Ev::Read { task, serializable } => match (&task, serializable, self.fenced) {
-                (ReadTask::Alarms { .. }, _, true)
-                | (ReadTask::Alarms { .. } | ReadTask::Members { .. }, true, _) => {
-                    self.exec_read_task(task);
+                (ReadTask::Alarms { .. }, _, true) => self.exec_read_task(task),
+                (_, _, true) => task.send_err(NodeError::Fenced),
+                (_, true, false) if self.peer_snap_persist.is_some() => {
+                    self.deferred_reads.push(task);
                 }
-                (_, true, true) => task.send_err(NodeError::Fenced),
                 (_, true, false) => self.exec_read_task(task),
-                (_, false, _) => self.start_read_barrier(task),
+                (_, false, false) => self.start_read_barrier(task),
             },
             Ev::WatchCreate { stream_id, spec, sink, reply } => {
                 if self.fenced {
@@ -463,6 +468,7 @@ impl ReplicaRuntime {
                     let _ = reply.send(Err(NodeError::Fenced));
                     return;
                 }
+                self.flush_compaction_to_worker();
                 if self.applied > 0
                     && self.applied == self.replica.emitted_index()
                     && !self.snapshotting

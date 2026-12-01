@@ -10,7 +10,8 @@ use quepaxa::{DropReason, NodeId, OutboundClass, ProposalId, Slot};
 use tokio::sync::oneshot;
 
 use crate::events::{
-    MemberAddReply, MembersReply, PendingWrite, map_drop_reason, map_quepaxa_err, wire_member_id,
+    MemberAddReply, MembersReply, PendingReconfig, PendingWrite, map_drop_reason, map_quepaxa_err,
+    wire_member_id,
 };
 use crate::peer_table::parse_peer_urls;
 use crate::runtime::ReplicaRuntime;
@@ -20,24 +21,6 @@ use crate::{MemberInfo, NodeError};
 const LEARNER_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const LEARNER_PROGRESS_MIN_GAP: Duration = Duration::from_millis(25);
 const LEARNER_PROGRESS_TTL: Duration = Duration::from_secs(5);
-
-pub(crate) enum PendingReconfig {
-    AddVoterMeta {
-        proposal_id: ProposalId,
-        reply: oneshot::Sender<MemberAddReply>,
-    },
-    AddVoterReconfig {
-        reconfig_id: ProposalId,
-        new_id: u32,
-        target_applied: Option<u64>,
-        reply: oneshot::Sender<MemberAddReply>,
-    },
-    MembersReconfig {
-        reconfig_id: ProposalId,
-        target_applied: Option<u64>,
-        reply: oneshot::Sender<MembersReply>,
-    },
-}
 
 fn wire_to_internal_id(wire_id: u64) -> Result<u32, NodeError> {
     if wire_id == 0 {

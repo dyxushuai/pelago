@@ -94,16 +94,14 @@ pub(crate) struct StreamState {
 
 impl StreamState {
     pub(crate) fn allocate_id(&mut self, requested: Option<i64>) -> Option<i64> {
-        if let Some(id) = requested {
+        if let Some(id) = requested.filter(|&id| id != 0) {
             if id < 0 || self.watchers.contains_key(&id) {
                 return None;
             }
-            if id > 0 {
-                if id >= self.next_id {
-                    self.next_id = id.saturating_add(1);
-                }
-                return Some(id);
+            if id >= self.next_id {
+                self.next_id = id.saturating_add(1);
             }
+            return Some(id);
         }
         while self.watchers.contains_key(&self.next_id) || self.next_id < 0 {
             self.next_id = self.next_id.checked_add(1).unwrap_or(0);

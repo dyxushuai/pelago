@@ -49,7 +49,7 @@ fn wal_segment_rotation_crash_recovery_picks_highest_segment() {
 #[test]
 fn p3_snapshot_store_initializes_newest_from_disk_and_blocks_downgrade() {
     let tmp = tempfile::tempdir().unwrap();
-    let store = pelago_mvcc::Store::new();
+    let mut store = pelago_mvcc::Store::new();
     let view = store.snapshot_view();
     let slot10 = encode_node_snapshot_view(10, &Bytes::from_static(b"c10"), &view);
     let slot5 = encode_node_snapshot_view(5, &Bytes::from_static(b"c05"), &view);
@@ -124,7 +124,7 @@ fn p3_disk_writer_saves_snapshot_before_wal_replace_and_aborts_on_failure() {
     assert_eq!(recovered, vec![Bytes::from_static(b"pre-existing")]);
 
     // Normal path: SavePeerSnapshot + Persist(replace=true) persists both in order.
-    let store = pelago_mvcc::Store::new();
+    let mut store = pelago_mvcc::Store::new();
     let snap_bytes =
         encode_node_snapshot_view(8, &Bytes::from_static(b"c08"), &store.snapshot_view());
     let snapshots2 = SnapshotStore::new(&wal_dir);
@@ -246,6 +246,78 @@ proptest! {
                 fs::write(&log_path, &raw).unwrap();
                 let err = Wal::open(tmp.path()).err().expect("expected mid-log corruption error");
                 prop_assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            }
+        }
+    }
+
+    #[test]
+    fn p8_wal_multi_segment_rotation_tmp_cleanup_and_torn_eof_header(
+        batches in prop::collection::vec(
+            (any::<bool>(), prop::collection::vec(prop::collection::vec(1u8..=250u8, 4..32), 1..4)),
+            1..10
+        ),
+        torn_hdr_len in 1usize..=HEADER_LEN,
+        zero_pad in 0usize..64,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut wal, initial) = Wal::open(tmp.path()).unwrap();
+        prop_assert!(initial.is_empty());
+
+        let mut expected: Vec<Bytes> = Vec::new();
+        for (do_replace, recs) in batches {
+            let brecs: Vec<Bytes> = recs.into_iter().map(Bytes::from).collect();
+            if do_replace {
+                let _old = wal.replace(&brecs).unwrap();
+                expected = brecs;
+            } else {
+                wal.append(&brecs).unwrap();
+                expected.extend(brecs);
+            }
+        }
+        let log_path = wal.active_path().to_path_buf();
+        drop(wal);
+
+        // Leave a stale .tmp file and append a torn 12-byte EOF header + trailing zeros (P4).
+        fs::write(tmp.path().join("wal-9999999999999999.tmp"), b"orphan-tmp").unwrap();
+        let mut raw = fs::read(&log_path).unwrap();
+        let mut torn_hdr = [0u8; HEADER_LEN];
+        for (i, b) in torn_hdr.iter_mut().take(torn_hdr_len).enumerate() {
+            *b = (i as u8).wrapping_add(0x41);
+        }
+        raw.extend_from_slice(&torn_hdr);
+        raw.extend(std::iter::repeat_n(0u8, zero_pad));
+        fs::write(&log_path, &raw).unwrap();
+
+        let (wal2, recovered) = Wal::open(tmp.path()).unwrap();
+        prop_assert_eq!(recovered, expected);
+        prop_assert_eq!(wal2.active_path(), log_path);
+        prop_assert!(!tmp.path().join("wal-9999999999999999.tmp").exists());
+    }
+
+    #[test]
+    fn p9_snapshot_store_monotonicity_across_restarts(
+        slots in prop::collection::vec(1u64..40, 1..25)
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = pelago_mvcc::Store::new();
+        let view = store.snapshot_view();
+        let mut ss = SnapshotStore::new(tmp.path());
+        let mut max_saved: Option<u64> = None;
+
+        for (step, slot) in slots.into_iter().enumerate() {
+            let blob = encode_node_snapshot_view(slot, &Bytes::from_static(b"core"), &view);
+            let saved = ss.save(slot, &blob).unwrap();
+            let should_save = max_saved.is_none_or(|m| slot > m);
+            prop_assert_eq!(saved, should_save);
+            if should_save {
+                max_saved = Some(slot);
+            }
+            if step % 4 == 0 {
+                ss = SnapshotStore::new(tmp.path());
+            }
+            if let Some(m) = max_saved {
+                let on_disk = ss.load().unwrap().expect("snapshot on disk");
+                prop_assert_eq!(peek_node_snapshot_through(&on_disk), Some(m));
             }
         }
     }

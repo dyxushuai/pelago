@@ -17,4 +17,5 @@ tokio.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
+proptest.workspace = true
 

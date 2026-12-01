@@ -308,3 +308,40 @@ async fn lease_ttl_bounds_hash_kv_monotonic_replay_and_wal_corruption_refusal() 
     let restart = ClusterNode::start(cfg, tokio::runtime::Handle::current());
     assert!(restart.is_err(), "corrupted WAL must refuse startup rather than silently truncating");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_grpc_half_close_keeps_watchers_alive() {
+    let cluster = TestCluster::start([0x78; 16], 1, 500).await;
+    let mut client = cluster.client(0).await;
+
+    let (wtx, wrx) = mpsc::channel::<WatchRequest>(4);
+    let mut stream = client.watch_mut().watch(ReceiverStream::new(wrx)).await.unwrap().into_inner();
+    wtx.send(watch_req(b"/half/".as_slice(), b"/half0".as_slice(), 0, false, false, 0))
+        .await
+        .unwrap();
+
+    let created = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .expect("watch create timed out")
+        .expect("stream closed prematurely")
+        .expect("watch create status error");
+    assert!(created.created);
+
+    // Client half-closes inbound stream (gRPC CloseSend) while keeping outbound open.
+    drop(wtx);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Writes must still be delivered over the still-open outbound stream!
+    client.put(b"/half/a", b"v1", 0).await.unwrap();
+    let ev_resp = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .expect("live watch event after CloseSend timed out")
+        .expect("outbound stream closed after CloseSend")
+        .expect("watch event status error");
+    assert_eq!(ev_resp.events.len(), 1);
+    assert_eq!(ev_resp.events[0].kv.as_ref().unwrap().key.as_ref(), b"/half/a");
+    assert_eq!(ev_resp.events[0].kv.as_ref().unwrap().value.as_ref(), b"v1");
+
+    drop(stream);
+    cluster.shutdown().await;
+}

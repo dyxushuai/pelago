@@ -160,8 +160,13 @@ impl Store {
         let mut hasher = crc32fast::Hasher::new();
         hasher.update(b"pelago-mvcc-hashkv-v1");
         hasher.update(&self.compacted_rev.to_le_bytes());
+        let compact_filter = self.pending_compact.is_some().then_some(self.compacted_rev);
         for (key, hist) in &self.keys {
-            for (r, entry) in hist.iter_entries() {
+            let entries: Box<dyn Iterator<Item = _> + '_> = match compact_filter {
+                Some(cr) => Box::new(hist.iter_entries_from(cr)),
+                None => Box::new(hist.iter_entries()),
+            };
+            for (r, entry) in entries {
                 if r.main > target_rev {
                     break;
                 }

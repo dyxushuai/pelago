@@ -180,4 +180,52 @@ mod tests {
         c.on_finished();
         assert_eq!(c.tick(t0 + Duration::from_millis(800), 12, 7, true), None);
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn p10_auto_compactor_monotonic_and_no_spin(
+            is_periodic in proptest::prelude::any::<bool>(),
+            param in 50u64..1000,
+            steps in proptest::prelude::prop::collection::vec(
+                (1u64..400, 0i64..20, proptest::prelude::any::<bool>(), proptest::prelude::any::<bool>()),
+                1..40
+            ),
+        ) {
+            let t0 = Instant::now();
+            let policy = if is_periodic {
+                AutoCompaction::Periodic { retention: Duration::from_millis(param) }
+            } else {
+                AutoCompaction::Revision { keep_revisions: (param % 25 + 1) as i64 }
+            };
+            let mut comp = AutoCompactor::new(Some(policy), t0, 1);
+            let mut now = t0;
+            let mut rev = 1i64;
+            let mut compacted = 0i64;
+            let mut last_target = 0i64;
+            let mut inflight = false;
+
+            for (dt_ms, rev_delta, can_propose, finish_prev) in steps {
+                now += Duration::from_millis(dt_ms);
+                rev += rev_delta;
+                if finish_prev && inflight {
+                    comp.on_finished();
+                    inflight = false;
+                }
+                let out = comp.tick(now, rev, compacted, can_propose);
+                if let Some(target) = out {
+                    proptest::prop_assert!(!inflight, "proposed while in_flight");
+                    proptest::prop_assert!(can_propose);
+                    proptest::prop_assert!(target > compacted && target <= rev);
+                    proptest::prop_assert!(target >= last_target);
+                    last_target = target;
+                    compacted = target;
+                    inflight = true;
+                } else if let Some(dl) = comp.next_deadline() {
+                    proptest::prop_assert!(dl > now, "deadline {dl:?} not strictly after {now:?} (spin risk)");
+                }
+            }
+        }
+    }
 }
