@@ -1,7 +1,9 @@
 //! Automatic periodic and revision-based MVCC compaction scheduler.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 /// Automatic MVCC compaction policy (matching upstream etcd v3 modes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

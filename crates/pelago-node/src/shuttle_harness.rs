@@ -6,7 +6,9 @@ use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use bytes::Bytes;
 use pelago_mvcc::{Command, CompactReq, Store};

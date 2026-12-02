@@ -1,7 +1,7 @@
 //! Consensus action draining, deterministic MVCC/Watch apply, reads, quota checks, and
 //! off-loop local snapshotting.
 
-use std::time::Instant;
+use tokio::time::Instant;
 
 use pelago_mvcc::{Command, Reply};
 use quepaxa::{Action, Input, OutboundClass};
@@ -26,7 +26,7 @@ impl ReplicaRuntime {
         self.peer_snap_persist = None;
         self.nospace_alarm_pending = false;
         self.watch_hub.fail_all_streams("replica is fenced after a storage failure");
-        for (_, pw) in self.pending_writes.drain() {
+        for (_, pw) in std::mem::take(&mut self.pending_writes) {
             if matches!(pw, PendingWrite::AutoCompact) {
                 self.auto_compactor.on_finished();
             }
@@ -40,7 +40,7 @@ impl ReplicaRuntime {
                 pw.fail(NodeError::Fenced);
             }
         }
-        for (_, task) in self.pending_reads.drain() {
+        for (_, task) in std::mem::take(&mut self.pending_reads) {
             task.send_err(NodeError::Fenced);
         }
         for task in self.deferred_reads.drain(..) {

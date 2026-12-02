@@ -78,75 +78,86 @@ pub(crate) fn run_disk_writer<W: WalStorage, S: SnapStorage>(
         while let Ok(more) = rx.try_recv() {
             batch.push(more);
         }
-
-        let mut appends: Vec<Bytes> = Vec::new();
-        let mut then_msgs: Vec<Outbound> = Vec::new();
-        let mut last_persist: Option<PersistId> = None;
-        let has_disk_write = batch
-            .iter()
-            .any(|j| matches!(j, DiskJob::Persist { .. } | DiskJob::SavePeerSnapshot { .. }));
-        let mut ok = !(has_disk_write && fault.take_wal_failure());
-        let mut saw_snap_save = false;
-        let mut stale_wals: Vec<PathBuf> = Vec::new();
-        let mut stop = false;
-
-        for job in batch {
-            match job {
-                DiskJob::SavePeerSnapshot { through, bytes } => {
-                    saw_snap_save = true;
-                    if ok && let Err(e) = snapshots.save(through, &bytes) {
-                        error!("peer snapshot save failed at slot {through}: {e}");
-                        ok = false;
-                    }
-                }
-                DiskJob::Persist { id, records, then, replace } => {
-                    if ok {
-                        if replace {
-                            appends.clear();
-                            match wal.replace(&records) {
-                                Ok(old_path) => stale_wals.push(old_path),
-                                Err(_) => ok = false,
-                            }
-                        } else {
-                            appends.extend(records);
-                        }
-                    }
-                    then_msgs.extend(then);
-                    last_persist = Some(id);
-                }
-                DiskJob::Stop => stop = true,
-            }
-        }
-
-        if let Some(id) = last_persist {
-            ok = ok && (appends.is_empty() || wal.append(&appends).is_ok());
-            if ok {
-                // Structural persist-before-send: gated messages leave only after fsync.
-                for outbound in then_msgs {
-                    peers.send_outbound(outbound);
-                }
-            } else {
-                error!("WAL persistence failed at persist id {}", id.0);
-            }
-            if disk_done_tx.send(DiskDone::Persisted { id, ok }).is_err() || !ok {
-                return;
-            }
-        } else if saw_snap_save && !ok {
-            let _ = disk_done_tx.send(DiskDone::SnapshotWriteFailed);
-            return;
-        }
-
-        if !stale_wals.is_empty()
-            && let Err(sync_mpsc::SendError(SnapJob::RemoveFiles(paths))) =
-                snap_tx.send(SnapJob::RemoveFiles(stale_wals))
+        if !process_disk_batch(&mut wal, &snapshots, batch, &snap_tx, &peers, &disk_done_tx, &fault)
         {
-            for path in paths {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-
-        if stop {
             return;
         }
     }
+}
+
+pub(crate) fn process_disk_batch<W: WalStorage, S: SnapStorage>(
+    wal: &mut W,
+    snapshots: &S,
+    batch: Vec<DiskJob>,
+    snap_tx: &JobSender<SnapJob>,
+    peers: &PeerTable,
+    disk_done_tx: &DiskDoneTx,
+    fault: &FaultState,
+) -> bool {
+    let mut appends: Vec<Bytes> = Vec::new();
+    let mut then_msgs: Vec<Outbound> = Vec::new();
+    let mut last_persist: Option<PersistId> = None;
+    let has_disk_write = batch
+        .iter()
+        .any(|j| matches!(j, DiskJob::Persist { .. } | DiskJob::SavePeerSnapshot { .. }));
+    let mut ok = !(has_disk_write && fault.take_wal_failure());
+    let mut saw_snap_save = false;
+    let mut stale_wals: Vec<PathBuf> = Vec::new();
+    let mut stop = false;
+
+    for job in batch {
+        match job {
+            DiskJob::SavePeerSnapshot { through, bytes } => {
+                saw_snap_save = true;
+                if ok && let Err(e) = snapshots.save(through, &bytes) {
+                    error!("peer snapshot save failed at slot {through}: {e}");
+                    ok = false;
+                }
+            }
+            DiskJob::Persist { id, records, then, replace } => {
+                if ok {
+                    if replace {
+                        appends.clear();
+                        match wal.replace(&records) {
+                            Ok(old_path) => stale_wals.push(old_path),
+                            Err(_) => ok = false,
+                        }
+                    } else {
+                        appends.extend(records);
+                    }
+                }
+                then_msgs.extend(then);
+                last_persist = Some(id);
+            }
+            DiskJob::Stop => stop = true,
+        }
+    }
+
+    if let Some(id) = last_persist {
+        ok = ok && (appends.is_empty() || wal.append(&appends).is_ok());
+        if ok {
+            // Structural persist-before-send: gated messages leave only after fsync.
+            for outbound in then_msgs {
+                peers.send_outbound(outbound);
+            }
+        } else {
+            error!("WAL persistence failed at persist id {}", id.0);
+        }
+        if disk_done_tx.send(DiskDone::Persisted { id, ok }).is_err() || !ok {
+            return false;
+        }
+    } else if saw_snap_save && !ok {
+        let _ = disk_done_tx.send(DiskDone::SnapshotWriteFailed);
+        return false;
+    }
+
+    if !stale_wals.is_empty()
+        && let Err(sync_mpsc::SendError(SnapJob::RemoveFiles(paths))) =
+            snap_tx.send(SnapJob::RemoveFiles(stale_wals))
+    {
+        for path in paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    !stop
 }

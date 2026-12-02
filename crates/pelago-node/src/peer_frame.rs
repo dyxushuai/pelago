@@ -1,12 +1,20 @@
 //! Wire frame definitions for peer-to-peer consensus, snapshot, and learner progress traffic.
 
+use std::future::Future;
 use std::io::IoSlice;
+use std::net::SocketAddr;
+use std::time::Duration;
 
 use bytes::Bytes;
 #[cfg(test)]
 use bytes::BytesMut;
-use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::sync::watch;
+use tokio_rustls::client::TlsStream as ClientTlsStream;
+
+use crate::tls::PeerTlsState;
+
+pub(crate) const SNAPSHOT_CHUNK: usize = 32 << 10;
 
 /// Wire frame exchanged between pelago peer nodes over TCP (or TLS).
 #[derive(Clone, Debug)]
@@ -67,9 +75,10 @@ impl WireFrame {
     }
 }
 
-pub(crate) async fn write_all_vectored(
-    stream: &mut TcpStream,
+pub(crate) async fn write_all_vectored_timed<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     frames: &[WireFrame],
+    stall_timeout: Duration,
 ) -> std::io::Result<()> {
     const MAX_IOV: usize = 64;
     let mut idx = 0;
@@ -104,7 +113,11 @@ pub(crate) async fn write_all_vectored(
             offset = 0;
             continue;
         }
-        let n = stream.write_vectored(&slices[..count]).await?;
+        let n = tokio::time::timeout(stall_timeout, stream.write_vectored(&slices[..count]))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "peer write timeout")
+            })??;
         if n == 0 {
             return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "short vectored write"));
         }
@@ -120,6 +133,26 @@ pub(crate) async fn write_all_vectored(
                 offset = 0;
             }
         }
+    }
+    Ok(())
+}
+
+pub(crate) async fn write_all_timed<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    mut buf: &[u8],
+    stall_timeout: Duration,
+) -> std::io::Result<()> {
+    const CHUNK: usize = 64 << 10;
+    while !buf.is_empty() {
+        let chunk_len = buf.len().min(CHUNK);
+        let n =
+            tokio::time::timeout(stall_timeout, stream.write(&buf[..chunk_len])).await.map_err(
+                |_| std::io::Error::new(std::io::ErrorKind::TimedOut, "peer write timeout"),
+            )??;
+        if n == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "short write"));
+        }
+        buf = &buf[n..];
     }
     Ok(())
 }
@@ -164,6 +197,130 @@ impl PeerFrame {
             }
             _ => None,
         }
+    }
+}
+
+pub(crate) async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|v| *v).await;
+}
+
+pub(crate) async fn sleep_or_shutdown(shutdown: &mut watch::Receiver<bool>, dur: Duration) -> bool {
+    tokio::select! {
+        biased;
+        () = wait_shutdown(shutdown) => true,
+        () = tokio::time::sleep(dur) => false,
+    }
+}
+
+pub(crate) enum OutboundConn<S> {
+    Plain(S),
+    Tls(Box<ClientTlsStream<S>>),
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> OutboundConn<S> {
+    pub(crate) async fn connect<F, Fut>(
+        addr: SocketAddr,
+        tls: Option<&PeerTlsState>,
+        dial: &F,
+    ) -> std::io::Result<Self>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = std::io::Result<S>>,
+    {
+        let stream = tokio::time::timeout(Duration::from_secs(2), dial())
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout"))??;
+        if let Some(tls_state) = tls {
+            let server_name = tls_state.server_name_for(addr);
+            let tls_stream = tokio::time::timeout(
+                Duration::from_secs(5),
+                tls_state.connector.connect(server_name, stream),
+            )
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TLS timeout"))??;
+            Ok(Self::Tls(Box::new(tls_stream)))
+        } else {
+            Ok(Self::Plain(stream))
+        }
+    }
+
+    async fn flush_timed(&mut self, stall_timeout: Duration) -> std::io::Result<()> {
+        tokio::time::timeout(stall_timeout, async {
+            match self {
+                Self::Plain(s) => s.flush().await,
+                Self::Tls(s) => s.flush().await,
+            }
+        })
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "peer flush timeout"))?
+    }
+
+    async fn write_all_stream(
+        &mut self,
+        buf: &[u8],
+        stall_timeout: Duration,
+    ) -> std::io::Result<()> {
+        match self {
+            Self::Plain(stream) => write_all_timed(stream, buf, stall_timeout).await,
+            Self::Tls(stream) => write_all_timed(&mut **stream, buf, stall_timeout).await,
+        }
+    }
+
+    pub(crate) async fn write_batch_timed(
+        &mut self,
+        frames: &[WireFrame],
+        tls_scratch: &mut Vec<u8>,
+        stall_timeout: Duration,
+    ) -> std::io::Result<()> {
+        match self {
+            Self::Plain(stream) => {
+                write_all_vectored_timed(stream, frames, stall_timeout).await?;
+            }
+            Self::Tls(stream) => {
+                tls_scratch.clear();
+                let total: usize = frames.iter().map(WireFrame::total_len).sum();
+                tls_scratch.reserve(total);
+                for f in frames {
+                    tls_scratch.extend_from_slice(f.header());
+                    tls_scratch.extend_from_slice(&f.payload);
+                }
+                write_all_timed(&mut **stream, tls_scratch, stall_timeout).await?;
+                if tls_scratch.capacity() > (4 << 20) {
+                    tls_scratch.clear();
+                    tls_scratch.shrink_to(64 << 10);
+                }
+            }
+        }
+        self.flush_timed(stall_timeout).await
+    }
+
+    pub(crate) async fn write_snapshot_paced(
+        &mut self,
+        frame: &WireFrame,
+        stall_timeout: Duration,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> std::io::Result<bool> {
+        let mut hdr_written = false;
+        let payload = &frame.payload;
+        if payload.is_empty() {
+            self.write_all_stream(frame.header(), stall_timeout).await?;
+            self.flush_timed(stall_timeout).await?;
+            return Ok(true);
+        }
+        for chunk in payload.chunks(SNAPSHOT_CHUNK) {
+            let started = tokio::time::Instant::now();
+            if !hdr_written {
+                self.write_all_stream(frame.header(), stall_timeout).await?;
+                hdr_written = true;
+            }
+            self.write_all_stream(chunk, stall_timeout).await?;
+            self.flush_timed(stall_timeout).await?;
+            let elapsed = started.elapsed();
+            if elapsed >= Duration::from_millis(1) && sleep_or_shutdown(shutdown, elapsed).await {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 

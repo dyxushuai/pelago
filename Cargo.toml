@@ -51,6 +51,7 @@ tonic = { version = "0.14.6", default-features = false, features = ["codegen", "
 tonic-prost = "0.14.6"
 tonic-prost-build = { version = "0.14.6", default-features = false, features = ["transport"] }
 tracing = "0.1"
+turmoil = "=0.7.2"
 
 pelago-proto = { path = "crates/pelago-proto" }
 pelago-mvcc = { path = "crates/pelago-mvcc" }

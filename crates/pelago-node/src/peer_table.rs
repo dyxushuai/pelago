@@ -11,7 +11,7 @@ use crate::NodeError;
 use crate::fault::FaultState;
 use crate::sync::{Arc, RwLock};
 use crate::tls::PeerTlsState;
-use crate::transport::{PeerFrame, PeerLink};
+use crate::transport::{PeerDialer, PeerFrame, PeerLink};
 
 /// Parses a single peer URL (`http://host:port`, `https://host:port`, `tcp://host:port`, or
 /// `host:port`) into a dialable [`SocketAddr`].
@@ -86,6 +86,7 @@ struct PeerTableInner {
     peers: RwLock<HashMap<u32, ManagedPeer>>,
     tls: Option<PeerTlsState>,
     fault: FaultState,
+    dialer: PeerDialer,
     rt: tokio::runtime::Handle,
 }
 
@@ -104,16 +105,31 @@ impl PeerTable {
         fault: FaultState,
         rt: tokio::runtime::Handle,
     ) -> Self {
+        Self::new_with_dialer(me, initial, tls, fault, PeerDialer::Tokio, rt)
+    }
+
+    pub(crate) fn new_with_dialer(
+        me: u32,
+        initial: &HashMap<u32, SocketAddr>,
+        tls: Option<PeerTlsState>,
+        fault: FaultState,
+        dialer: PeerDialer,
+        rt: tokio::runtime::Handle,
+    ) -> Self {
         let table = Self {
             inner: Arc::new(PeerTableInner {
                 me,
                 peers: RwLock::new(HashMap::with_capacity(initial.len())),
                 tls,
                 fault,
+                dialer,
                 rt,
             }),
         };
-        for (&id, &addr) in initial {
+        let mut ordered: Vec<(u32, SocketAddr)> =
+            initial.iter().map(|(&id, &addr)| (id, addr)).collect();
+        ordered.sort_unstable_by_key(|(id, _)| *id);
+        for (id, addr) in ordered {
             table.upsert(id, addr);
         }
         table
@@ -134,12 +150,13 @@ impl PeerTable {
             return;
         }
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let link = PeerLink::spawn(
+        let link = PeerLink::spawn_with_dialer(
             id,
             addr,
             self.inner.tls.clone(),
             shutdown_rx,
             self.inner.fault.clone(),
+            self.inner.dialer.clone(),
             &self.inner.rt,
         );
         if let Some(old) = guard.insert(id, ManagedPeer { link, addr, shutdown_tx }) {
@@ -156,7 +173,9 @@ impl PeerTable {
 
     pub(crate) fn retain_ids(&self, keep: &HashSet<u32>) {
         let mut guard = self.inner.peers.write().expect("peer table lock poisoned");
-        let drop_ids: Vec<u32> = guard.keys().copied().filter(|id| !keep.contains(id)).collect();
+        let mut drop_ids: Vec<u32> =
+            guard.keys().copied().filter(|id| !keep.contains(id)).collect();
+        drop_ids.sort_unstable();
         for id in drop_ids {
             if let Some(old) = guard.remove(&id) {
                 let _ = old.shutdown_tx.send(true);
