@@ -1,0 +1,62 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  tla-persistence:
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: ./verification/tla/run.sh
+
+  coredns-compat:
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rui314/setup-mold@v1
+        if: runner.environment != 'self-hosted'
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
+      - uses: actions/setup-go@v5
+        if: runner.environment != 'self-hosted'
+        with:
+          go-version-file: tests/coredns/go.mod
+      - run: ./scripts/check-coredns.sh
+
+  kube-apiserver-compat:
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rui314/setup-mold@v1
+        if: runner.environment != 'self-hosted'
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
+      - uses: actions/setup-go@v5
+        if: runner.environment != 'self-hosted'
+        with:
+          go-version-file: tests/kube-apiserver/go.mod
+      - run: ./scripts/check-kube-apiserver.sh
+
+  nightly-ok:
+    if: always()
+    needs: [tla-persistence, coredns-compat, kube-apiserver-compat]
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
+    steps:
+      - uses: re-actors/alls-green@release/v1
+        with:
+          jobs: ${{ toJSON(needs) }}
