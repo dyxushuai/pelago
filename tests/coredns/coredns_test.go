@@ -44,6 +44,57 @@ func resolvePelagodBin(t *testing.T) string {
 	return ""
 }
 
+func startCoreDNS(t *testing.T, tmpDir, corefilePath string) func() string {
+	t.Helper()
+	if bin := os.Getenv("PELAGO_COREDNS_BIN"); bin != "" {
+		logPath := filepath.Join(tmpDir, "coredns.log")
+		logFile, err := os.Create(logPath)
+		if err != nil {
+			t.Fatalf("create coredns log: %v", err)
+		}
+		cmd := exec.Command(bin, "-conf", corefilePath)
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+		if err := cmd.Start(); err != nil {
+			_ = logFile.Close()
+			t.Fatalf("start coredns binary: %v", err)
+		}
+		t.Cleanup(func() {
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+				_, _ = cmd.Process.Wait()
+			}
+			_ = logFile.Close()
+		})
+		return func() string {
+			b, _ := os.ReadFile(logPath)
+			return string(b)
+		}
+	}
+
+	containerName := fmt.Sprintf("plg-coredns-e2e-%d", os.Getpid())
+	_ = exec.Command("docker", "rm", "-f", containerName).Run()
+	t.Cleanup(func() {
+		_ = exec.Command("docker", "rm", "-f", containerName).Run()
+	})
+
+	startCoredns := exec.Command(
+		"docker", "run", "-d", "--rm",
+		"--name", containerName,
+		"--network", "host",
+		"-v", corefilePath+":/etc/coredns/Corefile:ro",
+		corednsImage,
+		"-conf", "/etc/coredns/Corefile",
+	)
+	if out, err := startCoredns.CombinedOutput(); err != nil {
+		t.Fatalf("start coredns container: %v\n%s", err, out)
+	}
+	return func() string {
+		logs, _ := exec.Command("docker", "logs", containerName).CombinedOutput()
+		return string(logs)
+	}
+}
+
 func TestRealCoreDNSEtcdPluginAgainstThreeNodePelago(t *testing.T) {
 	if os.Getenv("PELAGO_RUN_COREDNS") != "1" {
 		t.Skip("set PELAGO_RUN_COREDNS=1 (or run ./scripts/check-coredns.sh) to run Docker CoreDNS integration test")
@@ -141,23 +192,7 @@ func TestRealCoreDNSEtcdPluginAgainstThreeNodePelago(t *testing.T) {
 		t.Fatalf("write Corefile: %v", err)
 	}
 
-	containerName := fmt.Sprintf("plg-coredns-e2e-%d", os.Getpid())
-	_ = exec.Command("docker", "rm", "-f", containerName).Run()
-	t.Cleanup(func() {
-		_ = exec.Command("docker", "rm", "-f", containerName).Run()
-	})
-
-	startCoredns := exec.Command(
-		"docker", "run", "-d", "--rm",
-		"--name", containerName,
-		"--network", "host",
-		"-v", corefilePath+":/etc/coredns/Corefile:ro",
-		corednsImage,
-		"-conf", "/etc/coredns/Corefile",
-	)
-	if out, err := startCoredns.CombinedOutput(); err != nil {
-		t.Fatalf("start coredns container: %v\n%s", err, out)
-	}
+	readLogs := startCoreDNS(t, tmpDir, corefilePath)
 
 	dnsAddr := fmt.Sprintf("127.0.0.1:%d", dnsPort)
 	resolver := &net.Resolver{
@@ -178,8 +213,7 @@ func TestRealCoreDNSEtcdPluginAgainstThreeNodePelago(t *testing.T) {
 		time.Sleep(150 * time.Millisecond)
 	}
 	if err != nil {
-		logs, _ := exec.Command("docker", "logs", containerName).CombinedOutput()
-		t.Fatalf("CoreDNS LookupHost failed: %v\ncoredns logs:\n%s", err, logs)
+		t.Fatalf("CoreDNS LookupHost failed: %v\ncoredns logs:\n%s", err, readLogs())
 	}
 	slices.Sort(addrs)
 	if !slices.Equal(addrs, []string{"10.42.0.10", "10.42.0.11"}) {
@@ -192,8 +226,7 @@ func TestRealCoreDNSEtcdPluginAgainstThreeNodePelago(t *testing.T) {
 	}
 	txts, err := resolver.LookupTXT(ctx, "note.txt.pelago.local")
 	if err != nil || !slices.Contains(txts, "pelago-dns-v1") {
-		logs, _ := exec.Command("docker", "logs", containerName).CombinedOutput()
-		t.Fatalf("CoreDNS LookupTXT failed: err=%v txts=%v\ncoredns logs:\n%s", err, txts, logs)
+		t.Fatalf("CoreDNS LookupTXT failed: err=%v txts=%v\ncoredns logs:\n%s", err, txts, readLogs())
 	}
 
 	// Dynamic update + deletion reflected through CoreDNS.
