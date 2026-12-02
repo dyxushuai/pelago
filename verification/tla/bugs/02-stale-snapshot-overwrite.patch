@@ -1,0 +1,20 @@
+--- Persistence.tla
++++ Persistence.tla
+@@ -181,7 +181,7 @@
+ DiskWriterSavePeerSnapOk ==
+     /\ nodeUp /\ diskWriterUp /\ Len(diskQueue) > 0 /\ diskQueue[1].kind = "SavePeerSnap"
+     /\ LET job == diskQueue[1]
+-       IN /\ IF snapStoreNewest < job.through
++       IN /\ IF TRUE
+              THEN /\ diskSnap' = [present |-> TRUE, through |-> job.through,
+                                   rev |-> job.rev, compactedRev |-> job.compactedRev]
+                   /\ snapStoreNewest' = job.through
+@@ -281,7 +281,7 @@
+ SnapshotWorkerSaveLocalDone ==
+     /\ nodeUp /\ Len(snapQueue) > 0 /\ snapQueue[1].kind = "SaveLocal"
+     /\ LET job == snapQueue[1]
+-       IN /\ IF snapStoreNewest < job.through
++       IN /\ IF TRUE
+              THEN /\ diskSnap' = [present |-> TRUE, through |-> job.through,
+                                   rev |-> job.rev, compactedRev |-> job.compactedRev]
+                   /\ snapStoreNewest' = job.through

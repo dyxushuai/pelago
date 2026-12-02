@@ -1,0 +1,20 @@
+--- Persistence.tla
++++ Persistence.tla
+@@ -243,7 +243,7 @@
+     /\ memApplied' = s
+     /\ memEmitted' = Max(s, memEmitted)
+     /\ memStore' = ApplyMvccDeferred(memStore, committed[s])
+-    /\ IF peerSnapEpoch = 0
++    /\ IF TRUE
+        THEN /\ maxClientAcked' = Max(maxClientAcked, s)
+             /\ UNCHANGED deferredWriteAck
+        ELSE /\ deferredWriteAck' = Max(deferredWriteAck, s)
+@@ -259,7 +259,7 @@
+                    memEmitted, memFloor, memSnapVars, queueVars>>
+ 
+ LinearizableRead ==
+-    /\ nodeUp /\ ~fenced /\ peerSnapEpoch = 0 /\ memApplied > maxObservedRead.slot
++    /\ nodeUp /\ ~fenced /\ memApplied > maxObservedRead.slot
+     /\ maxObservedRead' = [slot |-> memApplied, rev |-> memStore.rev,
+                            compactedRev |-> memStore.compactedRev]
+     /\ UNCHANGED <<committed, maxClientAcked, diskVars, memStateVars, queueVars>>

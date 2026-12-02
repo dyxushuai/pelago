@@ -10,7 +10,8 @@ use tracing::{debug, warn};
 
 use crate::disk_writer::DiskJob;
 use crate::events::{
-    DiskDone, PendingWrite, ReadTask, map_drop_reason, map_quepaxa_err, wire_member_id,
+    DeferredWrite, DiskDone, PendingWrite, ReadTask, map_drop_reason, map_quepaxa_err,
+    wire_member_id,
 };
 use crate::runtime::ReplicaRuntime;
 use crate::snapshot_worker::SnapJob;
@@ -30,6 +31,14 @@ impl ReplicaRuntime {
                 self.auto_compactor.on_finished();
             }
             pw.fail(NodeError::Fenced);
+        }
+        for dw in self.deferred_writes.drain(..) {
+            if let Some(pw) = dw.pending {
+                if matches!(pw, PendingWrite::AutoCompact) {
+                    self.auto_compactor.on_finished();
+                }
+                pw.fail(NodeError::Fenced);
+            }
         }
         for (_, task) in self.pending_reads.drain() {
             task.send_err(NodeError::Fenced);
@@ -59,6 +68,9 @@ impl ReplicaRuntime {
                 }
                 if ok && !self.fenced && self.peer_snap_persist.is_some_and(|need| id.0 >= need.0) {
                     self.peer_snap_persist = None;
+                    for dw in std::mem::take(&mut self.deferred_writes) {
+                        self.deliver_pending_write(dw.id, dw.pending, dw.res);
+                    }
                     for task in std::mem::take(&mut self.deferred_reads) {
                         self.exec_read_task(task);
                     }
@@ -427,12 +439,26 @@ impl ReplicaRuntime {
         true
     }
 
-    fn resolve_pending_write(
+    pub(crate) fn resolve_pending_write(
         &mut self,
         id: quepaxa::ProposalId,
         res: Result<pelago_mvcc::Applied, NodeError>,
     ) {
-        match self.pending_writes.remove(&id) {
+        let pending = self.pending_writes.remove(&id);
+        if self.peer_snap_persist.is_some() {
+            self.deferred_writes.push(DeferredWrite { id, pending, res });
+            return;
+        }
+        self.deliver_pending_write(id, pending, res);
+    }
+
+    fn deliver_pending_write(
+        &mut self,
+        id: quepaxa::ProposalId,
+        pending: Option<PendingWrite>,
+        res: Result<pelago_mvcc::Applied, NodeError>,
+    ) {
+        match pending {
             Some(PendingWrite::Command(tx)) => {
                 let _ = tx.send(res);
             }
