@@ -245,11 +245,13 @@ async fn distributed_lock_and_election_recipes() {
 
     // 1. Distributed Lock mutual exclusion + handoff on unlock.
     let l1 = c0.lease_grant(10).await.unwrap().id;
-    let l2 = c1.lease_grant(1).await.unwrap().id;
     let l3 = c2.lease_grant(10).await.unwrap().id;
 
     let guard1 = c0.lock("/locks/deploy", l1).await.unwrap();
 
+    // Grant l2 only once guard1 is already held so heavy CPU load cannot expire a short lease
+    // before contender 2 even submits its lock request.
+    let l2 = c1.lease_grant(2).await.unwrap().id;
     let mut c1_bg = c1.clone();
     let lock2_task = tokio::spawn(async move { c1_bg.lock("/locks/deploy", l2).await.unwrap() });
     tokio::time::sleep(Duration::from_millis(150)).await;
@@ -261,8 +263,8 @@ async fn distributed_lock_and_election_recipes() {
         .expect("contender 2 should acquire after unlock")
         .unwrap();
 
-    // Contender 3 waits for guard2's 1s lease to expire automatically without unlock!
-    let guard3 = tokio::time::timeout(Duration::from_secs(5), c2.lock("/locks/deploy", l3))
+    // Contender 3 waits for guard2's 2s lease to expire automatically without unlock!
+    let guard3 = tokio::time::timeout(Duration::from_secs(6), c2.lock("/locks/deploy", l3))
         .await
         .expect("contender 3 should acquire after lease expiry")
         .unwrap();
