@@ -1,0 +1,11 @@
+--- Persistence.tla
++++ Persistence.tla
+@@ -436,7 +436,7 @@
+                          THEN [rev |-> diskSnap.rev, compactedRev |-> diskSnap.compactedRev,
+                                pendingCompact |-> FALSE]
+                          ELSE [rev |-> 1, compactedRev |-> 0, pendingCompact |-> FALSE]
+-       IN /\ walTornTail' = FALSE
++       IN /\ walTornTail' = walTornTail
+           /\ walTmpExists' = FALSE
+           /\ walStaleSegExists' = FALSE
+           /\ diskSnapTmp' = FALSE

@@ -29,6 +29,13 @@ pub(crate) enum PendingWrite {
     AutoCompact,
 }
 
+/// Write resolution deferred while an installed peer snapshot awaits disk persistence.
+pub(crate) struct DeferredWrite {
+    pub(crate) id: ProposalId,
+    pub(crate) pending: Option<PendingWrite>,
+    pub(crate) res: Result<Applied, NodeError>,
+}
+
 impl PendingWrite {
     pub(crate) fn fail(self, err: NodeError) {
         match self {

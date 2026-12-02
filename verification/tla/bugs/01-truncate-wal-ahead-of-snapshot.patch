@@ -1,0 +1,11 @@
+--- Persistence.tla
++++ Persistence.tla
+@@ -358,7 +358,7 @@
+     /\ nodeUp /\ Len(diskDone) > 0 /\ diskDone[1].kind = "LocalSnapshotDone"
+     /\ LET d == diskDone[1]
+        IN /\ snapshotting' = FALSE
+-          /\ IF d.saved /\ ~fenced
++          /\ IF ~fenced
+              THEN /\ hasSnapshot' = TRUE
+                   /\ IF d.through > memFloor /\ d.through <= memEmitted
+                      THEN /\ memFloor' = d.through

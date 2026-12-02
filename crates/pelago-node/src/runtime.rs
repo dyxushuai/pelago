@@ -17,7 +17,9 @@ use tracing::debug;
 use crate::NodeError;
 use crate::auto_compactor::{AutoCompaction, AutoCompactor};
 use crate::disk_writer::{DiskJob, PendingPersist, run_disk_writer};
-use crate::events::{DiskDone, Ev, PendingReconfig, PendingWrite, ReadTask, wire_member_id};
+use crate::events::{
+    DeferredWrite, DiskDone, Ev, PendingReconfig, PendingWrite, ReadTask, wire_member_id,
+};
 use crate::fault::FaultState;
 use crate::lease_schedule::LeaseSchedule;
 use crate::peer_table::PeerTable;
@@ -63,6 +65,7 @@ pub(crate) struct ReplicaRuntime {
     pub(crate) peer_snap_persist: Option<quepaxa::PersistId>,
     pub(crate) pending_disk: Option<PendingPersist>,
     pub(crate) pending_writes: HashMap<ProposalId, PendingWrite>,
+    pub(crate) deferred_writes: Vec<DeferredWrite>,
     pub(crate) pending_reads: HashMap<ProposalId, ReadTask>,
     pub(crate) deferred_reads: Vec<ReadTask>,
     pub(crate) pending_reconfig: Option<PendingReconfig>,
@@ -170,6 +173,7 @@ impl ReplicaRuntime {
             peer_snap_persist: None,
             pending_disk: None,
             pending_writes: HashMap::new(),
+            deferred_writes: Vec::new(),
             pending_reads: HashMap::new(),
             deferred_reads: Vec::new(),
             pending_reconfig: None,

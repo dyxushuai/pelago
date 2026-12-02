@@ -412,3 +412,47 @@ fn peer_snapshot_defers_linearizable_read_ready_until_persisted() {
     let _ = w.join();
     let _ = s.join();
 }
+
+#[test]
+fn peer_snapshot_defers_pending_write_replies_until_persisted() {
+    use crate::events::PendingWrite;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut rt, w, s) = test_runtime(tmp.path(), vec![NodeId(0)]);
+    let mk_applied = || pelago_mvcc::Applied {
+        revision: 2,
+        reply: pelago_mvcc::Reply::Put(pelago_mvcc::PutResp { revision: 2, prev_kv: None }),
+        events: Vec::new(),
+        lease_change: None,
+        compacted_rev: None,
+    };
+
+    rt.peer_snap_persist = Some(quepaxa::PersistId(42));
+    let (wtx, mut wrx) = oneshot::channel();
+    rt.pending_writes.insert(ProposalId(1), PendingWrite::Command(wtx));
+    rt.resolve_pending_write(ProposalId(1), Ok(mk_applied()));
+    assert!(wrx.try_recv().is_err(), "write reply must wait for peer snapshot persistence");
+    assert_eq!(rt.deferred_writes.len(), 1);
+
+    rt.handle_disk_done(DiskDone::Persisted { id: quepaxa::PersistId(41), ok: true });
+    assert!(wrx.try_recv().is_err(), "earlier PersistId must not release deferred write");
+
+    rt.handle_disk_done(DiskDone::Persisted { id: quepaxa::PersistId(42), ok: true });
+    assert!(wrx.try_recv().unwrap().is_ok());
+    assert!(rt.deferred_writes.is_empty());
+    assert!(rt.peer_snap_persist.is_none());
+
+    // Snapshot persistence failure must fence the node and reject deferred write replies.
+    rt.peer_snap_persist = Some(quepaxa::PersistId(99));
+    let (wtx2, mut wrx2) = oneshot::channel();
+    rt.pending_writes.insert(ProposalId(2), PendingWrite::Command(wtx2));
+    rt.resolve_pending_write(ProposalId(2), Ok(mk_applied()));
+    assert_eq!(rt.deferred_writes.len(), 1);
+    rt.handle_disk_done(DiskDone::SnapshotWriteFailed);
+    assert!(matches!(wrx2.try_recv().unwrap(), Err(crate::NodeError::Fenced)));
+    assert!(rt.deferred_writes.is_empty());
+
+    rt.stop_workers();
+    let _ = w.join();
+    let _ = s.join();
+}
