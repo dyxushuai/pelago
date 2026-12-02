@@ -14,5 +14,12 @@ else
   cargo test --workspace --no-fail-fast
 fi
 
+echo "==> shuttle tests (pelago-node)"
+if command -v cargo-nextest >/dev/null 2>&1; then
+  cargo nextest run -p pelago-node --features shuttle --no-fail-fast
+else
+  cargo test -p pelago-node --features shuttle --no-fail-fast
+fi
+
 echo "==> cargo doc --workspace --no-deps"
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps

@@ -64,8 +64,7 @@ fn p3_snapshot_store_initializes_newest_from_disk_and_blocks_downgrade() {
 
 #[test]
 fn p3_disk_writer_saves_snapshot_before_wal_replace_and_aborts_on_failure() {
-    use std::sync::mpsc as std_mpsc;
-    use tokio::sync::mpsc;
+    use crate::sync::{JobSender, disk_done_channel, mpsc as sync_mpsc};
 
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
     let tmp = tempfile::tempdir().unwrap();
@@ -79,8 +78,8 @@ fn p3_disk_writer_saves_snapshot_before_wal_replace_and_aborts_on_failure() {
         crate::fault::FaultState::default(),
         rt.handle().clone(),
     );
-    let (disk_tx, disk_rx) = std_mpsc::channel();
-    let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+    let (disk_tx, disk_rx) = sync_mpsc::channel();
+    let (done_tx, mut done_rx) = disk_done_channel();
     let wal_dir = tmp.path().to_path_buf();
 
     // Force `SnapshotStore::save` failure by occupying `snapshot.tmp` with a directory.
@@ -101,12 +100,12 @@ fn p3_disk_writer_saves_snapshot_before_wal_replace_and_aborts_on_failure() {
         .unwrap();
     disk_tx.send(crate::disk_writer::DiskJob::Stop).unwrap();
 
-    let (snap_tx, _snap_rx) = std_mpsc::channel();
+    let (snap_tx, _snap_rx) = sync_mpsc::channel();
     crate::disk_writer::run_disk_writer(
         wal,
         snapshots,
         disk_rx,
-        snap_tx,
+        JobSender::unbounded(snap_tx),
         peers.clone(),
         done_tx,
         crate::fault::FaultState::default(),
@@ -128,8 +127,8 @@ fn p3_disk_writer_saves_snapshot_before_wal_replace_and_aborts_on_failure() {
     let snap_bytes =
         encode_node_snapshot_view(8, &Bytes::from_static(b"c08"), &store.snapshot_view());
     let snapshots2 = SnapshotStore::new(&wal_dir);
-    let (disk_tx2, disk_rx2) = std_mpsc::channel();
-    let (done_tx2, mut done_rx2) = mpsc::unbounded_channel();
+    let (disk_tx2, disk_rx2) = sync_mpsc::channel();
+    let (done_tx2, mut done_rx2) = disk_done_channel();
     disk_tx2
         .send(crate::disk_writer::DiskJob::SavePeerSnapshot {
             through: 8,
@@ -145,12 +144,12 @@ fn p3_disk_writer_saves_snapshot_before_wal_replace_and_aborts_on_failure() {
         })
         .unwrap();
     disk_tx2.send(crate::disk_writer::DiskJob::Stop).unwrap();
-    let (snap_tx2, snap_rx2) = std_mpsc::channel();
+    let (snap_tx2, snap_rx2) = sync_mpsc::channel();
     crate::disk_writer::run_disk_writer(
         wal2,
         snapshots2.clone(),
         disk_rx2,
-        snap_tx2,
+        JobSender::unbounded(snap_tx2),
         peers,
         done_tx2,
         crate::fault::FaultState::default(),

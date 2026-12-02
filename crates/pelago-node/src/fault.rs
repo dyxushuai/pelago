@@ -5,8 +5,8 @@
 #[cfg(feature = "test-util")]
 mod enabled {
     use std::collections::HashSet;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+
+    use crate::sync::{Arc, AtomicBool, Mutex, Ordering};
 
     #[derive(Debug, Default)]
     struct Inner {

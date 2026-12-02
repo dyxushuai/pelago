@@ -4,10 +4,10 @@
 //! On recovery, a genuine torn tail (short frame or trailing zeroed sector) is truncated;
 //! mid-log checksum failures return an error rather than silently discarding committed state.
 
+use crate::sync::{Arc, Mutex};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use pelago_mvcc::{
@@ -118,7 +118,7 @@ impl Wal {
     }
 
     /// Active WAL segment file path (for tests verifying on-disk framing).
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "shuttle")))]
     pub(crate) fn active_path(&self) -> &Path {
         &self.active_path
     }
@@ -270,6 +270,49 @@ impl SnapshotStore {
     }
 }
 
+/// Storage abstraction for WAL append and atomic segment rotation (`Wal` in production,
+/// deterministic in-memory logs in `shuttle` tests).
+pub(crate) trait WalStorage {
+    fn append(&mut self, records: &[Bytes]) -> io::Result<()>;
+    fn replace(&mut self, records: &[Bytes]) -> io::Result<PathBuf>;
+    fn load_bootstrap_store(&self) -> Result<Option<Store>, String>;
+}
+
+/// Storage abstraction for monotonic atomic snapshot persistence.
+pub(crate) trait SnapStorage: Clone {
+    fn load(&self) -> io::Result<Option<Bytes>>;
+    fn save(&self, through: u64, bytes: &[u8]) -> io::Result<bool>;
+    fn mark_loaded(&self, through: u64);
+}
+
+impl WalStorage for Wal {
+    fn append(&mut self, records: &[Bytes]) -> io::Result<()> {
+        Wal::append(self, records)
+    }
+
+    fn replace(&mut self, records: &[Bytes]) -> io::Result<PathBuf> {
+        Wal::replace(self, records)
+    }
+
+    fn load_bootstrap_store(&self) -> Result<Option<Store>, String> {
+        load_bootstrap_store(self.dir())
+    }
+}
+
+impl SnapStorage for SnapshotStore {
+    fn load(&self) -> io::Result<Option<Bytes>> {
+        SnapshotStore::load(self)
+    }
+
+    fn save(&self, through: u64, bytes: &[u8]) -> io::Result<bool> {
+        SnapshotStore::save(self, through, bytes)
+    }
+
+    fn mark_loaded(&self, through: u64) {
+        SnapshotStore::mark_loaded(self, through);
+    }
+}
+
 /// Validates a `Maintenance.Snapshot` (`PLGSNAP` v5) blob and atomically writes it as the
 /// initial `bootstrap.snap` seed in `data_dir`, returning the restored MVCC revision.
 ///
@@ -406,6 +449,6 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     d.sync_all()
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "shuttle")))]
 #[path = "wal_tests.rs"]
 mod tests;

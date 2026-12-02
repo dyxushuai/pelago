@@ -15,7 +15,14 @@ mod peer_table;
 #[cfg(test)]
 mod perf_bench_tests;
 mod runtime;
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_dfs_tests;
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_harness;
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_pct_tests;
 mod snapshot_worker;
+mod sync;
 mod tls;
 mod transport;
 mod wal;
@@ -23,9 +30,6 @@ mod wal;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::thread;
 use std::time::Duration;
 
 use pelago_mvcc::{Error as MvccError, LeaseInfo};
@@ -43,6 +47,7 @@ pub use crate::handle::NodeHandle;
 pub use crate::metrics::{ConsensusMetrics, NodeMetrics};
 use crate::peer_table::PeerTable;
 use crate::runtime::{ReplicaRuntime, RuntimeConfig};
+use crate::sync::{Arc, AtomicBool, disk_done_channel, thread, unbounded_job_channel};
 pub use crate::tls::PeerTlsConfig;
 use crate::tls::PeerTlsState;
 use crate::transport::PeerMesh;
@@ -332,14 +337,16 @@ impl ClusterNode {
         };
 
         let fenced = Arc::new(AtomicBool::new(false));
-        let (disk_done_tx, disk_done_rx) = mpsc::unbounded_channel();
+        let (disk_done_tx, disk_done_rx) = disk_done_channel();
 
-        let (runtime, writer_thread, snap_thread) = ReplicaRuntime::new(
+        let (runtime, writer_thread, snap_thread) = ReplicaRuntime::with_storage(
             rt_cfg,
             replica,
             wal,
             snapshots,
             peers.clone(),
+            unbounded_job_channel(),
+            unbounded_job_channel(),
             disk_done_tx,
             fault.clone(),
             Arc::clone(&fenced),

@@ -1,14 +1,12 @@
 //! Cloneable async handle to a running [`crate::ClusterNode`].
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use bytes::Bytes;
 use pelago_mvcc::{Applied, Command, HashKvResp, LeaseInfo, RangeReq, RangeResp};
 use pelago_watch::{StreamId, WatchSink, WatchSpec};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::events::{Ev, ReadTask};
+use crate::sync::{Arc, AtomicBool, Ordering};
 use crate::{LeaseTtlReply, MemberInfo, NodeError, NodeMetrics};
 
 /// Cloneable async handle to a running [`crate::ClusterNode`].

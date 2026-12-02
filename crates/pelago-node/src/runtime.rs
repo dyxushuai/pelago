@@ -2,10 +2,6 @@
 //! and off-loop snapshot worker thread.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::mpsc as std_mpsc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use pelago_mvcc::{Command, CompactReq, Store};
@@ -17,15 +13,14 @@ use tracing::debug;
 use crate::NodeError;
 use crate::auto_compactor::{AutoCompaction, AutoCompactor};
 use crate::disk_writer::{DiskJob, PendingPersist, run_disk_writer};
-use crate::events::{
-    DeferredWrite, DiskDone, Ev, PendingReconfig, PendingWrite, ReadTask, wire_member_id,
-};
+use crate::events::{DeferredWrite, Ev, PendingReconfig, PendingWrite, ReadTask, wire_member_id};
 use crate::fault::FaultState;
 use crate::lease_schedule::LeaseSchedule;
 use crate::peer_table::PeerTable;
 use crate::snapshot_worker::{SnapJob, run_snapshot_worker};
+use crate::sync::{Arc, AtomicBool, DiskDoneRx, DiskDoneTx, JobSender, mpsc as sync_mpsc, thread};
 use crate::transport::PeerFrame;
-use crate::wal::{SnapshotStore, Wal, decode_node_snapshot};
+use crate::wal::{SnapStorage, WalStorage, decode_node_snapshot};
 
 pub(crate) struct RuntimeConfig {
     pub(crate) cluster_id: [u8; 16],
@@ -49,8 +44,8 @@ pub(crate) struct ReplicaRuntime {
     pub(crate) lease_schedule: LeaseSchedule,
     pub(crate) auto_compactor: AutoCompactor,
     pub(crate) peers: PeerTable,
-    pub(crate) disk_tx: std_mpsc::Sender<DiskJob>,
-    pub(crate) snap_tx: std_mpsc::Sender<SnapJob>,
+    pub(crate) disk_tx: JobSender<DiskJob>,
+    pub(crate) snap_tx: JobSender<SnapJob>,
     pub(crate) applied: u64,
     pub(crate) last_snapshot: u64,
     pub(crate) revs_since_snapshot: u64,
@@ -77,13 +72,15 @@ pub(crate) struct ReplicaRuntime {
 
 impl ReplicaRuntime {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub(crate) fn with_storage<W: WalStorage + Send + 'static, S: SnapStorage + Send + 'static>(
         cfg: RuntimeConfig,
         replica: Replica,
-        wal: Wal,
-        snapshots: SnapshotStore,
+        wal: W,
+        snapshots: S,
         peers: PeerTable,
-        disk_done_tx: mpsc::UnboundedSender<DiskDone>,
+        (disk_tx, disk_rx): (JobSender<DiskJob>, sync_mpsc::Receiver<DiskJob>),
+        (snap_tx, snap_rx): (JobSender<SnapJob>, sync_mpsc::Receiver<SnapJob>),
+        disk_done_tx: DiskDoneTx,
         fault: FaultState,
         fenced_flag: Arc<AtomicBool>,
     ) -> Result<(Self, thread::JoinHandle<()>, thread::JoinHandle<()>), NodeError> {
@@ -104,7 +101,8 @@ impl ReplicaRuntime {
                 (snap.store, through + 1, true, Some((through, core)))
             }
             None => {
-                let store = crate::wal::load_bootstrap_store(wal.dir())
+                let store = wal
+                    .load_bootstrap_store()
                     .map_err(NodeError::Storage)?
                     .unwrap_or_else(Store::new);
                 (store, 0, false, None)
@@ -117,8 +115,6 @@ impl ReplicaRuntime {
         let auto_compactor = AutoCompactor::new(cfg.auto_compaction, now_inst, store.revision());
         peers.sync_from_meta(store.member_meta());
 
-        let (disk_tx, disk_rx) = std_mpsc::channel();
-        let (snap_tx, snap_rx) = std_mpsc::channel();
         let writer_peers = peers.clone();
         let snap_peers = peers.clone();
         let snap_done_tx = disk_done_tx.clone();
@@ -228,7 +224,7 @@ impl ReplicaRuntime {
         mut self,
         mut events_rx: mpsc::Receiver<Ev>,
         mut peer_rx: mpsc::Receiver<PeerFrame>,
-        mut disk_done_rx: mpsc::UnboundedReceiver<DiskDone>,
+        mut disk_done_rx: DiskDoneRx,
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
         self.drain_actions();
@@ -296,7 +292,7 @@ impl ReplicaRuntime {
         self.stop_workers();
     }
 
-    fn drain_disk_done(&mut self, disk_done_rx: &mut mpsc::UnboundedReceiver<DiskDone>) {
+    fn drain_disk_done(&mut self, disk_done_rx: &mut DiskDoneRx) {
         while let Ok(done) = disk_done_rx.try_recv() {
             self.handle_disk_done(done);
         }
@@ -411,7 +407,7 @@ impl ReplicaRuntime {
         self.flush_pending_disk();
     }
 
-    fn handle_event(&mut self, ev: Ev) {
+    pub(crate) fn handle_event(&mut self, ev: Ev) {
         match ev {
             Ev::Peer(frame) => self.handle_peer_frame(frame),
             Ev::Propose { cmd, reply } => self.handle_propose(cmd, reply),

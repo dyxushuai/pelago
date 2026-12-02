@@ -1,7 +1,6 @@
 //! Consensus action draining, deterministic MVCC/Watch apply, reads, quota checks, and
 //! off-loop local snapshotting.
 
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use pelago_mvcc::{Command, Reply};
@@ -15,6 +14,7 @@ use crate::events::{
 };
 use crate::runtime::ReplicaRuntime;
 use crate::snapshot_worker::SnapJob;
+use crate::sync::Ordering;
 use crate::transport::PeerFrame;
 use crate::{LeaseTtlReply, NodeError};
 

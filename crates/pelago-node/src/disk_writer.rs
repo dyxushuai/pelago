@@ -2,11 +2,9 @@
 //! background snapshot encoding and disk I/O.
 
 use std::path::PathBuf;
-use std::sync::mpsc as std_mpsc;
 
 use bytes::Bytes;
 use quepaxa::{Outbound, PersistId};
-use tokio::sync::mpsc;
 use tracing::error;
 
 use crate::events::DiskDone;
@@ -14,7 +12,8 @@ use crate::fault::FaultState;
 use crate::peer_table::PeerTable;
 use crate::runtime::ReplicaRuntime;
 use crate::snapshot_worker::SnapJob;
-use crate::wal::{SnapshotStore, Wal};
+use crate::sync::{DiskDoneTx, JobSender, mpsc as sync_mpsc};
+use crate::wal::{SnapStorage, WalStorage};
 
 pub(crate) struct PendingPersist {
     pub(crate) id: PersistId,
@@ -65,13 +64,13 @@ pub(crate) enum DiskJob {
 
 /// Persists WAL batches with group commit and releases gated outbound messages strictly after
 /// `sync_data()` on a dedicated OS thread without ever waiting on snapshot I/O.
-pub(crate) fn run_disk_writer(
-    mut wal: Wal,
-    snapshots: SnapshotStore,
-    rx: std_mpsc::Receiver<DiskJob>,
-    snap_tx: std_mpsc::Sender<SnapJob>,
+pub(crate) fn run_disk_writer<W: WalStorage, S: SnapStorage>(
+    mut wal: W,
+    snapshots: S,
+    rx: sync_mpsc::Receiver<DiskJob>,
+    snap_tx: JobSender<SnapJob>,
     peers: PeerTable,
-    disk_done_tx: mpsc::UnboundedSender<DiskDone>,
+    disk_done_tx: DiskDoneTx,
     fault: FaultState,
 ) {
     while let Ok(first) = rx.recv() {
@@ -138,7 +137,7 @@ pub(crate) fn run_disk_writer(
         }
 
         if !stale_wals.is_empty()
-            && let Err(std_mpsc::SendError(SnapJob::RemoveFiles(paths))) =
+            && let Err(sync_mpsc::SendError(SnapJob::RemoveFiles(paths))) =
                 snap_tx.send(SnapJob::RemoveFiles(stale_wals))
         {
             for path in paths {
