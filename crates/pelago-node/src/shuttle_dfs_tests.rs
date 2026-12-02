@@ -60,7 +60,7 @@ fn dfs_flush_and_persist_acks_in_order_without_lost_wakeup() {
         }
         disk_tx.send(DiskJob::Stop).unwrap();
 
-        let mut acks = Vec::new();
+        let mut acks: Vec<(u64, bool)> = Vec::new();
         while !acks.iter().any(|&(id, ok)| id == count || !ok) {
             let Some(DiskDone::Persisted { id, ok }) = done_rx.recv_sync() else {
                 panic!("disk_done closed before final persist {count}");
