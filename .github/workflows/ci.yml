@@ -18,39 +18,46 @@ env:
 
 jobs:
   lint:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
       - run: shellcheck -x bench/*.sh scripts/*.sh
 
   test:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: rui314/setup-mold@v1
+        if: runner.environment != 'self-hosted'
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       - uses: taiki-e/install-action@v2
+        if: runner.environment != 'self-hosted'
         with:
           tool: cargo-nextest
       - run: cargo nextest run --workspace --no-fail-fast
       - run: cargo nextest run -p pelago-node --features shuttle --no-fail-fast
 
   etcd-compat:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: rui314/setup-mold@v1
+        if: runner.environment != 'self-hosted'
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       - uses: actions/setup-go@v5
+        if: runner.environment != 'self-hosted'
         with:
           go-version-file: tests/etcd-compat/go.mod
       - run: scripts/check-etcd-compat.sh
@@ -58,7 +65,7 @@ jobs:
   ci-ok:
     if: always()
     needs: [lint, test, etcd-compat]
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     steps:
       - uses: re-actors/alls-green@release/v1
         with:
