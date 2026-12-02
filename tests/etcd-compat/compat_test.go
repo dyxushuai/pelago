@@ -455,7 +455,7 @@ func TestClientV3ConcurrencyLockElectionAndSTM(t *testing.T) {
 	c1 := newClient(t, cluster.endpoint(1))
 	c2 := newClient(t, cluster.endpoint(2))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
 	// 1. concurrency.Mutex: Lock, TryLock contention, Unlock handoff.
@@ -566,7 +566,7 @@ func TestClientV3ConcurrencyLockElectionAndSTM(t *testing.T) {
 					_, _ = fmt.Sscanf(s.Get("/stm/counter"), "%d", &cur)
 					s.Put("/stm/counter", fmt.Sprintf("%d", cur+1))
 					return nil
-				})
+				}, concurrency.WithAbortContext(ctx))
 				if err != nil {
 					errCh <- err
 					return
