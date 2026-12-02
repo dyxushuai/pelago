@@ -212,6 +212,83 @@ func apiDo(t *testing.T, cli *http.Client, method, url, contentType string, body
 // TestRealKubeApiserverAgainstThreeNodeMTLSCluster boots an unmodified upstream
 // Kubernetes v1.32.2 kube-apiserver container backed by a live 3-node mTLS pelagod cluster
 // and validates real Kubernetes API CRUD, optimistic CAS, paginated List, Watch + bookmarks,
+func startKubeApiserver(t *testing.T, pki *kubePKI, dataRoot string, apiPort int, etcdServers []string) {
+	t.Helper()
+	bin := os.Getenv("PELAGO_KUBE_APISERVER_BIN")
+	pkiDir := "/pki"
+	if bin != "" {
+		pkiDir = pki.dir
+	}
+	flags := []string{
+		"--bind-address=127.0.0.1",
+		"--advertise-address=10.96.0.1",
+		fmt.Sprintf("--secure-port=%d", apiPort),
+		"--etcd-servers=" + strings.Join(etcdServers, ","),
+		"--etcd-cafile=" + pkiDir + "/ca.crt",
+		"--etcd-certfile=" + pkiDir + "/etcd.crt",
+		"--etcd-keyfile=" + pkiDir + "/etcd.key",
+		"--tls-cert-file=" + pkiDir + "/apiserver.crt",
+		"--tls-private-key-file=" + pkiDir + "/apiserver.key",
+		"--client-ca-file=" + pkiDir + "/ca.crt",
+		"--service-account-key-file=" + pkiDir + "/sa.pub",
+		"--service-account-signing-key-file=" + pkiDir + "/sa.key",
+		"--service-account-issuer=https://kubernetes.default.svc",
+		"--authorization-mode=RBAC",
+		"--service-cluster-ip-range=10.96.0.0/16",
+		"--allow-privileged=true",
+		"--event-ttl=1h",
+		"--v=2",
+	}
+
+	if bin != "" {
+		logPath := filepath.Join(dataRoot, "kube-apiserver.log")
+		logFile, err := os.Create(logPath)
+		if err != nil {
+			t.Fatalf("create kube-apiserver log: %v", err)
+		}
+		cmd := exec.Command(bin, flags...)
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+		if err := cmd.Start(); err != nil {
+			_ = logFile.Close()
+			t.Fatalf("start kube-apiserver binary: %v", err)
+		}
+		t.Cleanup(func() {
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+				_, _ = cmd.Process.Wait()
+			}
+			_ = logFile.Close()
+			if t.Failed() {
+				logs, _ := os.ReadFile(logPath)
+				t.Logf("=== kube-apiserver logs ===\n%s", logs)
+			}
+		})
+		return
+	}
+
+	containerName := fmt.Sprintf("plg-kube-apiserver-%d", time.Now().UnixNano())
+	_ = exec.Command("docker", "rm", "-f", containerName).Run()
+	dockerArgs := append([]string{
+		"run", "-d", "--rm",
+		"--name", containerName,
+		"--network", "host",
+		"-v", pki.dir + ":/pki:ro",
+		kubeImage,
+		"kube-apiserver",
+	}, flags...)
+	if out, err := exec.Command("docker", dockerArgs...).CombinedOutput(); err != nil {
+		t.Fatalf("start kube-apiserver container: %v\n%s", err, out)
+	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			logs, _ := exec.Command("docker", "logs", "--tail", "120", containerName).CombinedOutput()
+			t.Logf("=== kube-apiserver logs ===\n%s", logs)
+		}
+		_ = exec.Command("docker", "rm", "-f", containerName).Run()
+	})
+}
+
 // Lease leader election, TTL Events, and live pelagod member kill failover.
 func TestRealKubeApiserverAgainstThreeNodeMTLSCluster(t *testing.T) {
 	if os.Getenv("PELAGO_RUN_KUBE_APISERVER") != "1" {
@@ -299,46 +376,9 @@ func TestRealKubeApiserverAgainstThreeNodeMTLSCluster(t *testing.T) {
 		}
 	}
 
-	// Launch real kube-apiserver v1.32.2 container (isolated name plg-kube-apiserver).
+	// Launch real kube-apiserver v1.32.2 (native binary when provided, else Docker container).
 	apiPort := freePort(t)
-	containerName := fmt.Sprintf("plg-kube-apiserver-%d", time.Now().UnixNano())
-	_ = exec.Command("docker", "rm", "-f", containerName).Run()
-	dockerArgs := []string{
-		"run", "-d", "--rm",
-		"--name", containerName,
-		"--network", "host",
-		"-v", pki.dir + ":/pki:ro",
-		kubeImage,
-		"kube-apiserver",
-		"--bind-address=127.0.0.1",
-		"--advertise-address=10.96.0.1",
-		fmt.Sprintf("--secure-port=%d", apiPort),
-		"--etcd-servers=" + strings.Join(etcdServers, ","),
-		"--etcd-cafile=/pki/ca.crt",
-		"--etcd-certfile=/pki/etcd.crt",
-		"--etcd-keyfile=/pki/etcd.key",
-		"--tls-cert-file=/pki/apiserver.crt",
-		"--tls-private-key-file=/pki/apiserver.key",
-		"--client-ca-file=/pki/ca.crt",
-		"--service-account-key-file=/pki/sa.pub",
-		"--service-account-signing-key-file=/pki/sa.key",
-		"--service-account-issuer=https://kubernetes.default.svc",
-		"--authorization-mode=RBAC",
-		"--service-cluster-ip-range=10.96.0.0/16",
-		"--allow-privileged=true",
-		"--event-ttl=1h",
-		"--v=2",
-	}
-	if out, err := exec.Command("docker", dockerArgs...).CombinedOutput(); err != nil {
-		t.Fatalf("start kube-apiserver container: %v\n%s", err, out)
-	}
-	t.Cleanup(func() {
-		if t.Failed() {
-			logs, _ := exec.Command("docker", "logs", "--tail", "120", containerName).CombinedOutput()
-			t.Logf("=== kube-apiserver logs ===\n%s", logs)
-		}
-		_ = exec.Command("docker", "rm", "-f", containerName).Run()
-	})
+	startKubeApiserver(t, pki, dataRoot, apiPort, etcdServers)
 
 	apiBase := fmt.Sprintf("https://127.0.0.1:%d", apiPort)
 
