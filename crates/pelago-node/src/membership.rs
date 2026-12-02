@@ -475,6 +475,6 @@ impl ReplicaRuntime {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "shuttle")))]
 #[path = "membership_tests.rs"]
 mod tests;

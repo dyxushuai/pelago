@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::{Arc, RwLock};
 
 use pelago_mvcc::MemberMeta;
 use quepaxa::{Outbound, OutboundClass};
@@ -10,6 +9,7 @@ use tokio::sync::watch;
 
 use crate::NodeError;
 use crate::fault::FaultState;
+use crate::sync::{Arc, RwLock};
 use crate::tls::PeerTlsState;
 use crate::transport::{PeerFrame, PeerLink};
 

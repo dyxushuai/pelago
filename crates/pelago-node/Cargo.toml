@@ -13,6 +13,7 @@ workspace = true
 [features]
 default = []
 test-util = []
+shuttle = ["dep:shuttle"]
 
 [dependencies]
 bytes.workspace = true
@@ -23,6 +24,7 @@ pelago-watch.workspace = true
 quepaxa.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
+shuttle = { version = "=0.9.8", optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true

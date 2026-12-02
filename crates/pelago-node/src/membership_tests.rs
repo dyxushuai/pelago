@@ -1,24 +1,23 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use proptest::prelude::*;
 use quepaxa::{
     Action, Config as QuepaxaConfig, DropReason, NodeId, ProposalId, Replica, Timestamp,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use crate::events::{DiskDone, PendingReconfig};
 use crate::fault::FaultState;
 use crate::peer_table::PeerTable;
 use crate::runtime::{ReplicaRuntime, RuntimeConfig};
+use crate::sync::{Arc, AtomicBool, disk_done_channel, unbounded_job_channel};
 use crate::wal::{SnapshotStore, Wal};
 
 fn test_runtime(
     dir: &std::path::Path,
     members: Vec<NodeId>,
-) -> (ReplicaRuntime, std::thread::JoinHandle<()>, std::thread::JoinHandle<()>) {
+) -> (ReplicaRuntime, crate::sync::thread::JoinHandle<()>, crate::sync::thread::JoinHandle<()>) {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let _guard = rt.enter();
     let qcfg = QuepaxaConfig::new([0x11; 16], NodeId(0), members, [0x22; 32]);
@@ -31,7 +30,7 @@ fn test_runtime(
     let addr: SocketAddr = "127.0.0.1:19999".parse().unwrap();
     let peers_map = HashMap::from([(0u32, addr)]);
     let peers = PeerTable::new(0, &peers_map, None, FaultState::default(), rt.handle().clone());
-    let (disk_done_tx, _disk_done_rx) = mpsc::unbounded_channel::<DiskDone>();
+    let (disk_done_tx, _disk_done_rx) = disk_done_channel();
     let cfg = RuntimeConfig {
         cluster_id: [0x11; 16],
         id: 0,
@@ -44,12 +43,14 @@ fn test_runtime(
         quota_backend_bytes: 0,
         auto_compaction: None,
     };
-    ReplicaRuntime::new(
+    ReplicaRuntime::with_storage(
         cfg,
         replica,
         wal,
         snapshots,
         peers,
+        unbounded_job_channel(),
+        unbounded_job_channel(),
         disk_done_tx,
         FaultState::default(),
         Arc::new(AtomicBool::new(false)),

@@ -41,6 +41,7 @@ jobs:
         with:
           tool: cargo-nextest
       - run: cargo nextest run --workspace --no-fail-fast
+      - run: cargo nextest run -p pelago-node --features shuttle --no-fail-fast
 
   etcd-compat:
     runs-on: ubuntu-24.04

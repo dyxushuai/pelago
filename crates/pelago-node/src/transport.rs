@@ -448,6 +448,6 @@ async fn reader_loop<S: AsyncRead + Unpin>(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "shuttle")))]
 #[path = "transport_tests.rs"]
 mod tests;

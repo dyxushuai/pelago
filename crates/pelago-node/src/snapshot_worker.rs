@@ -5,19 +5,19 @@
 //! single-threaded replica event loop and the hot-path WAL `fdatasync` thread.
 
 use std::path::PathBuf;
-use std::sync::mpsc as std_mpsc;
 
 use bytes::Bytes;
 use pelago_mvcc::{CompactGarbage, StoreSnapshot, encode_snapshot_view};
 use quepaxa::OutboundClass;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use tracing::warn;
 
 use crate::NodeError;
 use crate::events::DiskDone;
 use crate::peer_table::PeerTable;
+use crate::sync::{DiskDoneTx, mpsc as sync_mpsc};
 use crate::transport::PeerFrame;
-use crate::wal::{SnapshotStore, decode_node_snapshot, encode_node_snapshot_view};
+use crate::wal::{SnapStorage, decode_node_snapshot, encode_node_snapshot_view};
 
 pub(crate) enum SnapJob {
     SaveLocal {
@@ -42,12 +42,12 @@ pub(crate) enum SnapJob {
     Stop,
 }
 
-pub(crate) fn run_snapshot_worker(
+pub(crate) fn run_snapshot_worker<S: SnapStorage>(
     self_id: u32,
-    snapshots: SnapshotStore,
-    rx: std_mpsc::Receiver<SnapJob>,
+    snapshots: S,
+    rx: sync_mpsc::Receiver<SnapJob>,
     peers: PeerTable,
-    disk_done_tx: mpsc::UnboundedSender<DiskDone>,
+    disk_done_tx: DiskDoneTx,
 ) {
     while let Ok(job) = rx.recv() {
         match job {
