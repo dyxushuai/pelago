@@ -50,71 +50,83 @@ pub(crate) fn run_snapshot_worker<S: SnapStorage>(
     disk_done_tx: DiskDoneTx,
 ) {
     while let Ok(job) = rx.recv() {
-        match job {
-            SnapJob::SaveLocal { through, core, snapshot } => {
-                let bytes = encode_node_snapshot_view(through, &core, &snapshot);
-                let saved = match snapshots.save(through, &bytes) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        warn!("node {self_id}: local snapshot save failed: {e}");
-                        false
-                    }
-                };
-                if disk_done_tx.send(DiskDone::LocalSnapshotDone { through, core, saved }).is_err()
-                {
-                    return;
-                }
-            }
-            SnapJob::DecodePeer { through, bytes } => {
-                let snap = match decode_node_snapshot(&bytes) {
-                    Ok(snap) if snap.through != through => {
-                        warn!(
-                            "node {self_id}: peer snapshot header through {through} != payload {}",
-                            snap.through
-                        );
-                        None
-                    }
-                    Ok(snap) => Some(Box::new(snap)),
-                    Err(e) => {
-                        warn!("node {self_id}: ignoring invalid peer snapshot: {e}");
-                        None
-                    }
-                };
-                if disk_done_tx
-                    .send(DiskDone::PeerSnapshotDecoded { through, snap, raw_bytes: bytes })
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            SnapJob::ServePeer { to } => match snapshots.load() {
-                Ok(Some(data)) => {
-                    peers.send_frame(
-                        to,
-                        PeerFrame::SnapshotResponse { from: self_id, data },
-                        OutboundClass::Bulk,
-                    );
-                }
-                Ok(None) => {}
-                Err(e) => warn!("node {self_id}: failed to load snapshot.bin for peer {to}: {e}"),
-            },
-            SnapJob::Export { revision, snapshot, reply } => {
-                let bytes = encode_snapshot_view(&snapshot);
-                let _ = reply.send(Ok((revision, bytes)));
-            }
-            SnapJob::RemoveFiles(paths) => {
-                for path in paths {
-                    if let Err(e) = std::fs::remove_file(&path)
-                        && e.kind() != std::io::ErrorKind::NotFound
-                    {
-                        warn!("node {self_id}: failed to remove stale {}: {e}", path.display());
-                    }
-                }
-            }
-            SnapJob::DropGarbage(garbage) => drop(garbage),
-            SnapJob::Stop => return,
+        if !process_snap_job(self_id, &snapshots, job, &peers, &disk_done_tx) {
+            return;
         }
     }
+}
+
+pub(crate) fn process_snap_job<S: SnapStorage>(
+    self_id: u32,
+    snapshots: &S,
+    job: SnapJob,
+    peers: &PeerTable,
+    disk_done_tx: &DiskDoneTx,
+) -> bool {
+    match job {
+        SnapJob::SaveLocal { through, core, snapshot } => {
+            let bytes = encode_node_snapshot_view(through, &core, &snapshot);
+            let saved = match snapshots.save(through, &bytes) {
+                Ok(s) => s,
+                Err(e) => {
+                    warn!("node {self_id}: local snapshot save failed: {e}");
+                    false
+                }
+            };
+            if disk_done_tx.send(DiskDone::LocalSnapshotDone { through, core, saved }).is_err() {
+                return false;
+            }
+        }
+        SnapJob::DecodePeer { through, bytes } => {
+            let snap = match decode_node_snapshot(&bytes) {
+                Ok(snap) if snap.through != through => {
+                    warn!(
+                        "node {self_id}: peer snapshot header through {through} != payload {}",
+                        snap.through
+                    );
+                    None
+                }
+                Ok(snap) => Some(Box::new(snap)),
+                Err(e) => {
+                    warn!("node {self_id}: ignoring invalid peer snapshot: {e}");
+                    None
+                }
+            };
+            if disk_done_tx
+                .send(DiskDone::PeerSnapshotDecoded { through, snap, raw_bytes: bytes })
+                .is_err()
+            {
+                return false;
+            }
+        }
+        SnapJob::ServePeer { to } => match snapshots.load() {
+            Ok(Some(data)) => {
+                peers.send_frame(
+                    to,
+                    PeerFrame::SnapshotResponse { from: self_id, data },
+                    OutboundClass::Bulk,
+                );
+            }
+            Ok(None) => {}
+            Err(e) => warn!("node {self_id}: failed to load snapshot.bin for peer {to}: {e}"),
+        },
+        SnapJob::Export { revision, snapshot, reply } => {
+            let bytes = encode_snapshot_view(&snapshot);
+            let _ = reply.send(Ok((revision, bytes)));
+        }
+        SnapJob::RemoveFiles(paths) => {
+            for path in paths {
+                if let Err(e) = std::fs::remove_file(&path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    warn!("node {self_id}: failed to remove stale {}: {e}", path.display());
+                }
+            }
+        }
+        SnapJob::DropGarbage(garbage) => drop(garbage),
+        SnapJob::Stop => return false,
+    }
+    true
 }
 
 impl crate::runtime::ReplicaRuntime {
@@ -192,7 +204,7 @@ impl crate::runtime::ReplicaRuntime {
         self.last_snapshot = self.applied;
         self.revs_since_snapshot = 0;
         self.wal_bytes_since_snapshot = 0;
-        self.last_snapshot_at = std::time::Instant::now();
+        self.last_snapshot_at = tokio::time::Instant::now();
         self.snapshotting = true;
         let _ = self.snap_tx.send(SnapJob::SaveLocal { through, core, snapshot });
     }

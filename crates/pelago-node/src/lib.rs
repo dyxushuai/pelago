@@ -8,6 +8,8 @@ mod events;
 mod fault;
 mod handle;
 mod lease_schedule;
+#[cfg(all(test, not(feature = "shuttle")))]
+mod linearizability;
 mod membership;
 mod metrics;
 mod peer_frame;
@@ -21,10 +23,20 @@ mod shuttle_dfs_tests;
 mod shuttle_harness;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_pct_tests;
+#[cfg(all(test, not(feature = "shuttle")))]
+mod sim_net;
 mod snapshot_worker;
 mod sync;
 mod tls;
 mod transport;
+#[cfg(all(test, not(feature = "shuttle")))]
+mod turmoil_chaos_tests;
+#[cfg(all(test, not(feature = "shuttle")))]
+mod turmoil_sim_client;
+#[cfg(all(test, not(feature = "shuttle")))]
+mod turmoil_sim_harness;
+#[cfg(all(test, not(feature = "shuttle")))]
+mod turmoil_sim_tests;
 mod wal;
 
 use std::collections::HashMap;
@@ -252,62 +264,14 @@ impl ClusterNode {
         let mut seed = [0u8; 32];
         getrandom::fill(&mut seed).map_err(|e| NodeError::Consensus(format!("rng failed: {e}")))?;
 
-        let members: Vec<NodeId> = if let Some(ref init) = cfg.initial_members {
-            if init.is_empty() {
-                return Err(NodeError::InvalidArgument(
-                    "initial_members must not be empty".to_owned(),
-                ));
-            }
-            let mut ids: Vec<NodeId> = init.iter().map(|&id| NodeId(id)).collect();
-            ids.sort_unstable();
-            ids
-        } else {
-            let mut ids: Vec<NodeId> = cfg.peers.keys().map(|&id| NodeId(id)).collect();
-            if !ids.contains(&NodeId(cfg.id)) {
-                ids.push(NodeId(cfg.id));
-            }
-            ids.sort_unstable();
-            ids
-        };
-
-        const MILLI_NS: u64 = 1_000_000;
-        let mut qcfg = QuepaxaConfig::new(cfg.cluster_id, NodeId(cfg.id), members.clone(), seed);
-        if let Some(order) = cfg.leader_order {
-            qcfg.leader_order =
-                order.into_iter().map(NodeId).filter(|id| members.contains(id)).collect();
-        }
-        if let Some(ms) = cfg.retransmit_ms {
-            qcfg.retransmit_interval = ms.saturating_mul(MILLI_NS);
-        }
-        qcfg.follow_interval = qcfg.retransmit_interval;
-        if let Some(ms) = cfg.hedge_min_ms {
-            qcfg.hedge_min = ms.saturating_mul(MILLI_NS);
-        }
-        if let Some(ms) = cfg.hedge_max_ms {
-            qcfg.hedge_max = ms.saturating_mul(MILLI_NS);
-        }
-        if let Some(slots) = cfg.max_in_flight_slots {
-            qcfg.max_in_flight_slots = slots;
-        }
-        if let Some(tune) = cfg.tune_in_flight_slots {
-            qcfg.tune_in_flight_slots = tune;
-        }
-        if let Some(placement) = cfg.placement {
-            qcfg.placement = placement;
-        }
-        if let Some((sustain_ms, hold_ms)) = cfg.placement_periods_ms {
-            qcfg.placement_sustain = sustain_ms.saturating_mul(MILLI_NS);
-            qcfg.placement_hold = hold_ms.saturating_mul(MILLI_NS);
-        }
-        let replica = Replica::new(qcfg, records, Timestamp(0))
-            .map_err(|e| NodeError::Consensus(e.to_string()))?;
+        let peer_scheme = if peer_tls_state.is_some() { "https" } else { "tcp" };
+        let (replica, rt_cfg) = build_replica_and_rt_cfg(cfg.clone(), records, seed, peer_scheme)?;
 
         let (events_tx, events_rx) = mpsc::channel(4096);
         let (peer_tx, peer_rx) = mpsc::channel(4096);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let fault = FaultState::default();
 
-        let peer_scheme = if peer_tls_state.is_some() { "https" } else { "tcp" };
         let mesh = PeerMesh::start(
             cfg.listen_peer,
             peer_tls_state.clone(),
@@ -319,22 +283,6 @@ impl ClusterNode {
         .map_err(|e| NodeError::Storage(format!("bind peer {}: {e}", cfg.listen_peer)))?;
         let peers =
             PeerTable::new(cfg.id, &cfg.peers, peer_tls_state, fault.clone(), tokio_rt.clone());
-
-        let peer_urls: HashMap<u32, String> =
-            cfg.peers.iter().map(|(&id, addr)| (id, format!("{peer_scheme}://{addr}"))).collect();
-
-        let rt_cfg = RuntimeConfig {
-            cluster_id: cfg.cluster_id,
-            id: cfg.id,
-            peer_urls,
-            client_urls: cfg.client_urls,
-            snapshot_every: cfg.snapshot_every,
-            snapshot_wal_bytes: cfg.snapshot_wal_bytes,
-            snapshot_min_interval: cfg.snapshot_min_interval,
-            progress_notify_interval: cfg.progress_notify_interval,
-            quota_backend_bytes: cfg.quota_backend_bytes,
-            auto_compaction: cfg.auto_compaction,
-        };
 
         let fenced = Arc::new(AtomicBool::new(false));
         let (disk_done_tx, disk_done_rx) = disk_done_channel();
@@ -419,4 +367,76 @@ impl Drop for ClusterNode {
             task.abort();
         }
     }
+}
+
+pub(crate) fn build_replica_and_rt_cfg(
+    cfg: NodeConfig,
+    records: Vec<bytes::Bytes>,
+    seed: [u8; 32],
+    peer_scheme: &str,
+) -> Result<(Replica, RuntimeConfig), NodeError> {
+    let members: Vec<NodeId> = if let Some(ref init) = cfg.initial_members {
+        if init.is_empty() {
+            return Err(NodeError::InvalidArgument("initial_members must not be empty".to_owned()));
+        }
+        let mut ids: Vec<NodeId> = init.iter().map(|&id| NodeId(id)).collect();
+        ids.sort_unstable();
+        ids
+    } else {
+        let mut ids: Vec<NodeId> = cfg.peers.keys().map(|&id| NodeId(id)).collect();
+        if !ids.contains(&NodeId(cfg.id)) {
+            ids.push(NodeId(cfg.id));
+        }
+        ids.sort_unstable();
+        ids
+    };
+
+    const MILLI_NS: u64 = 1_000_000;
+    let mut qcfg = QuepaxaConfig::new(cfg.cluster_id, NodeId(cfg.id), members.clone(), seed);
+    if let Some(order) = cfg.leader_order {
+        qcfg.leader_order =
+            order.into_iter().map(NodeId).filter(|id| members.contains(id)).collect();
+    }
+    if let Some(ms) = cfg.retransmit_ms {
+        qcfg.retransmit_interval = ms.saturating_mul(MILLI_NS);
+    }
+    qcfg.follow_interval = qcfg.retransmit_interval;
+    if let Some(ms) = cfg.hedge_min_ms {
+        qcfg.hedge_min = ms.saturating_mul(MILLI_NS);
+    }
+    if let Some(ms) = cfg.hedge_max_ms {
+        qcfg.hedge_max = ms.saturating_mul(MILLI_NS);
+    }
+    if let Some(slots) = cfg.max_in_flight_slots {
+        qcfg.max_in_flight_slots = slots;
+    }
+    if let Some(tune) = cfg.tune_in_flight_slots {
+        qcfg.tune_in_flight_slots = tune;
+    }
+    if let Some(placement) = cfg.placement {
+        qcfg.placement = placement;
+    }
+    if let Some((sustain_ms, hold_ms)) = cfg.placement_periods_ms {
+        qcfg.placement_sustain = sustain_ms.saturating_mul(MILLI_NS);
+        qcfg.placement_hold = hold_ms.saturating_mul(MILLI_NS);
+    }
+    let replica = Replica::new(qcfg, records, Timestamp(0))
+        .map_err(|e| NodeError::Consensus(e.to_string()))?;
+
+    let peer_urls: HashMap<u32, String> =
+        cfg.peers.iter().map(|(&id, addr)| (id, format!("{peer_scheme}://{addr}"))).collect();
+
+    let rt_cfg = RuntimeConfig {
+        cluster_id: cfg.cluster_id,
+        id: cfg.id,
+        peer_urls,
+        client_urls: cfg.client_urls,
+        snapshot_every: cfg.snapshot_every,
+        snapshot_wal_bytes: cfg.snapshot_wal_bytes,
+        snapshot_min_interval: cfg.snapshot_min_interval,
+        progress_notify_interval: cfg.progress_notify_interval,
+        quota_backend_bytes: cfg.quota_backend_bytes,
+        auto_compaction: cfg.auto_compaction,
+    };
+    Ok((replica, rt_cfg))
 }

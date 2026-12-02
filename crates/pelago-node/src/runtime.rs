@@ -1,8 +1,10 @@
 //! Single-owner QuePaxa replica event loop, ordered MVCC/Watch applier, isolated WAL writer,
 //! and off-loop snapshot worker thread.
 
-use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use pelago_mvcc::{Command, CompactReq, Store};
 use pelago_watch::WatchHub;
@@ -59,9 +61,9 @@ pub(crate) struct ReplicaRuntime {
     pub(crate) pending_peer_snap: Option<u64>,
     pub(crate) peer_snap_persist: Option<quepaxa::PersistId>,
     pub(crate) pending_disk: Option<PendingPersist>,
-    pub(crate) pending_writes: HashMap<ProposalId, PendingWrite>,
+    pub(crate) pending_writes: BTreeMap<ProposalId, PendingWrite>,
     pub(crate) deferred_writes: Vec<DeferredWrite>,
-    pub(crate) pending_reads: HashMap<ProposalId, ReadTask>,
+    pub(crate) pending_reads: BTreeMap<ProposalId, ReadTask>,
     pub(crate) deferred_reads: Vec<ReadTask>,
     pub(crate) pending_reconfig: Option<PendingReconfig>,
     pub(crate) last_reconfig_from: Option<u64>,
@@ -72,18 +74,16 @@ pub(crate) struct ReplicaRuntime {
 
 impl ReplicaRuntime {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn with_storage<W: WalStorage + Send + 'static, S: SnapStorage + Send + 'static>(
+    pub(crate) fn build_core<W: WalStorage, S: SnapStorage>(
         cfg: RuntimeConfig,
         replica: Replica,
-        wal: W,
-        snapshots: S,
+        wal: &W,
+        snapshots: &S,
         peers: PeerTable,
-        (disk_tx, disk_rx): (JobSender<DiskJob>, sync_mpsc::Receiver<DiskJob>),
-        (snap_tx, snap_rx): (JobSender<SnapJob>, sync_mpsc::Receiver<SnapJob>),
-        disk_done_tx: DiskDoneTx,
-        fault: FaultState,
+        disk_tx: JobSender<DiskJob>,
+        snap_tx: JobSender<SnapJob>,
         fenced_flag: Arc<AtomicBool>,
-    ) -> Result<(Self, thread::JoinHandle<()>, thread::JoinHandle<()>), NodeError> {
+    ) -> Result<Self, NodeError> {
         let start = Instant::now();
         let loaded_snap = match snapshots.load().map_err(|e| NodeError::Storage(e.to_string()))? {
             Some(raw) => {
@@ -115,35 +115,6 @@ impl ReplicaRuntime {
         let auto_compactor = AutoCompactor::new(cfg.auto_compaction, now_inst, store.revision());
         peers.sync_from_meta(store.member_meta());
 
-        let writer_peers = peers.clone();
-        let snap_peers = peers.clone();
-        let snap_done_tx = disk_done_tx.clone();
-        let self_id = cfg.id;
-
-        let writer_snaps = snapshots.clone();
-        let writer_snap_tx = snap_tx.clone();
-        let writer_handle = thread::Builder::new()
-            .name(format!("pelago-wal-{self_id}"))
-            .spawn(move || {
-                run_disk_writer(
-                    wal,
-                    writer_snaps,
-                    disk_rx,
-                    writer_snap_tx,
-                    writer_peers,
-                    disk_done_tx,
-                    fault,
-                )
-            })
-            .map_err(|e| NodeError::Storage(format!("spawn wal writer thread: {e}")))?;
-
-        let snap_handle = thread::Builder::new()
-            .name(format!("pelago-snap-{self_id}"))
-            .spawn(move || {
-                run_snapshot_worker(self_id, snapshots, snap_rx, snap_peers, snap_done_tx)
-            })
-            .map_err(|e| NodeError::Storage(format!("spawn snapshot worker thread: {e}")))?;
-
         let mut rt = Self {
             cfg,
             start,
@@ -168,9 +139,9 @@ impl ReplicaRuntime {
             pending_peer_snap: None,
             peer_snap_persist: None,
             pending_disk: None,
-            pending_writes: HashMap::new(),
+            pending_writes: BTreeMap::new(),
             deferred_writes: Vec::new(),
-            pending_reads: HashMap::new(),
+            pending_reads: BTreeMap::new(),
             deferred_reads: Vec::new(),
             pending_reconfig: None,
             last_reconfig_from: None,
@@ -192,6 +163,61 @@ impl ReplicaRuntime {
             rt.drain_actions();
             rt.flush_pending_disk();
         }
+        Ok(rt)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_storage<W: WalStorage + Send + 'static, S: SnapStorage + Send + 'static>(
+        cfg: RuntimeConfig,
+        replica: Replica,
+        wal: W,
+        snapshots: S,
+        peers: PeerTable,
+        (disk_tx, disk_rx): (JobSender<DiskJob>, sync_mpsc::Receiver<DiskJob>),
+        (snap_tx, snap_rx): (JobSender<SnapJob>, sync_mpsc::Receiver<SnapJob>),
+        disk_done_tx: DiskDoneTx,
+        fault: FaultState,
+        fenced_flag: Arc<AtomicBool>,
+    ) -> Result<(Self, thread::JoinHandle<()>, thread::JoinHandle<()>), NodeError> {
+        let self_id = cfg.id;
+        let rt = Self::build_core(
+            cfg,
+            replica,
+            &wal,
+            &snapshots,
+            peers.clone(),
+            disk_tx,
+            snap_tx.clone(),
+            fenced_flag,
+        )?;
+
+        let writer_peers = peers.clone();
+        let snap_peers = peers;
+        let snap_done_tx = disk_done_tx.clone();
+        let writer_snaps = snapshots.clone();
+
+        let writer_handle = thread::Builder::new()
+            .name(format!("pelago-wal-{self_id}"))
+            .spawn(move || {
+                run_disk_writer(
+                    wal,
+                    writer_snaps,
+                    disk_rx,
+                    snap_tx,
+                    writer_peers,
+                    disk_done_tx,
+                    fault,
+                )
+            })
+            .map_err(|e| NodeError::Storage(format!("spawn wal writer thread: {e}")))?;
+
+        let snap_handle = thread::Builder::new()
+            .name(format!("pelago-snap-{self_id}"))
+            .spawn(move || {
+                run_snapshot_worker(self_id, snapshots, snap_rx, snap_peers, snap_done_tx)
+            })
+            .map_err(|e| NodeError::Storage(format!("spawn snapshot worker thread: {e}")))?;
+
         Ok((rt, writer_handle, snap_handle))
     }
 

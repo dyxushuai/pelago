@@ -3,7 +3,9 @@
 //! support.
 
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use pelago_mvcc::{Applied, Command, MemberMeta, Reply};
 use quepaxa::{DropReason, NodeId, OutboundClass, ProposalId, Slot};

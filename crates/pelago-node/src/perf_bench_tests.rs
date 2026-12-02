@@ -1,6 +1,6 @@
 //! Repeatable release microbenchmarks for `pelago-node` (`LeaseSchedule`, snapshots, `Wal::open`).
 
-use std::time::Instant;
+use tokio::time::Instant;
 
 use bytes::Bytes;
 use pelago_mvcc::{Command, LeaseChange, LeaseInfo, PutReq, Store};

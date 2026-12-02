@@ -4,7 +4,9 @@
 //! if its deterministic `epoch` still matches `expected_epoch`.
 
 use std::collections::{BTreeSet, HashMap};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use pelago_mvcc::{LeaseChange, LeaseInfo, MAX_LEASE_TTL};
 

@@ -289,7 +289,8 @@ fn p3_snapshot_write_failed_fences_replica_and_fails_all_pending_work() {
 
 #[test]
 fn snapshot_wal_bytes_and_min_interval_trigger_without_busy_spin() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    use tokio::time::Instant;
 
     let tmp = tempfile::tempdir().unwrap();
     let (mut rt, w, s) = test_runtime(tmp.path(), vec![NodeId(0)]);

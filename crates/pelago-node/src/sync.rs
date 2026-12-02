@@ -22,17 +22,17 @@ pub(crate) use std::{
 
 use crate::events::DiskDone;
 
-#[cfg(not(all(test, feature = "shuttle")))]
+#[cfg(not(test))]
 pub(crate) struct JobSender<T>(pub(crate) mpsc::Sender<T>);
 
-#[cfg(not(all(test, feature = "shuttle")))]
+#[cfg(not(test))]
 impl<T> Clone for JobSender<T> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
 }
 
-#[cfg(not(all(test, feature = "shuttle")))]
+#[cfg(not(test))]
 impl<T> JobSender<T> {
     #[inline]
     pub(crate) fn unbounded(tx: mpsc::Sender<T>) -> Self {
@@ -42,6 +42,40 @@ impl<T> JobSender<T> {
     #[inline]
     pub(crate) fn send(&self, val: T) -> Result<(), mpsc::SendError<T>> {
         self.0.send(val)
+    }
+}
+
+#[cfg(all(test, not(feature = "shuttle")))]
+pub(crate) enum JobSender<T> {
+    Std(mpsc::Sender<T>),
+    Tokio(tokio::sync::mpsc::UnboundedSender<T>),
+}
+
+#[cfg(all(test, not(feature = "shuttle")))]
+impl<T> Clone for JobSender<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Std(tx) => Self::Std(tx.clone()),
+            Self::Tokio(tx) => Self::Tokio(tx.clone()),
+        }
+    }
+}
+
+#[cfg(all(test, not(feature = "shuttle")))]
+impl<T> JobSender<T> {
+    pub(crate) fn unbounded(tx: mpsc::Sender<T>) -> Self {
+        Self::Std(tx)
+    }
+
+    pub(crate) fn tokio_unbounded(tx: tokio::sync::mpsc::UnboundedSender<T>) -> Self {
+        Self::Tokio(tx)
+    }
+
+    pub(crate) fn send(&self, val: T) -> Result<(), mpsc::SendError<T>> {
+        match self {
+            Self::Std(tx) => tx.send(val),
+            Self::Tokio(tx) => tx.send(val).map_err(|e| mpsc::SendError(e.0)),
+        }
     }
 }
 
