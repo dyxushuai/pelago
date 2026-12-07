@@ -57,8 +57,9 @@ fn bench_node_hot_paths() {
     let tmp = tempfile::tempdir().unwrap();
     {
         let (mut wal, _) = Wal::open(tmp.path()).unwrap();
-        let recs: Vec<Bytes> =
-            (0..2_000).map(|i| Bytes::from(vec![(i % 251) as u8; 128])).collect();
+        let recs: Vec<quepaxa::Frame> = (0..2_000)
+            .map(|i| quepaxa::Frame::from_bytes(Bytes::from(vec![(i % 251) as u8; 128])))
+            .collect();
         wal.append(&recs).unwrap();
     }
     let t3 = Instant::now();

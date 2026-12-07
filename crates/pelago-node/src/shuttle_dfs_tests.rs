@@ -4,7 +4,7 @@
 use bytes::Bytes;
 use pelago_mvcc::Store;
 use pelago_watch::StreamId;
-use quepaxa::{Outbound, PersistId};
+use quepaxa::{Frame, Outbound, PersistId};
 use tokio::sync::mpsc as tmpsc;
 
 use crate::disk_writer::{DiskJob, run_disk_writer};
@@ -52,7 +52,7 @@ fn dfs_flush_and_persist_acks_in_order_without_lost_wakeup() {
             disk_tx
                 .send(DiskJob::Persist {
                     id: PersistId(id),
-                    records: vec![Bytes::from(format!("rec-{id}"))],
+                    records: vec![Frame::from_bytes(Bytes::from(format!("rec-{id}")))],
                     then: Vec::new(),
                     replace: false,
                 })
@@ -108,7 +108,7 @@ fn dfs_bounded_backpressure_wakes_writer() {
         disk_tx
             .send(DiskJob::Persist {
                 id: PersistId(1),
-                records: vec![Bytes::from_static(b"r1")],
+                records: vec![Frame::from_bytes(Bytes::from_static(b"r1"))],
                 then: Vec::new(),
                 replace: false,
             })
@@ -217,7 +217,7 @@ fn dfs_storage_failure_fail_stops_writer_releases_waiters_and_fences_node() {
                 if disk_tx
                     .send(DiskJob::Persist {
                         id: PersistId(id),
-                        records: vec![Bytes::from(vec![id as u8; 4])],
+                        records: vec![Frame::from_bytes(Bytes::from(vec![id as u8; 4]))],
                         then: Vec::<Outbound>::new(),
                         replace: false,
                     })
@@ -260,7 +260,7 @@ fn dfs_storage_failure_fail_stops_writer_releases_waiters_and_fences_node() {
             .send(DiskJob::SavePeerSnapshot { through: 5, bytes: Bytes::from_static(b"snap") });
         let _ = disk_tx.send(DiskJob::Persist {
             id: PersistId(50),
-            records: vec![Bytes::from_static(b"post-snap")],
+            records: vec![Bytes::from_static(b"post-snap").into()],
             then: Vec::new(),
             replace: true,
         });
@@ -334,7 +334,7 @@ fn dfs_graceful_shutdown_cancellation_never_hangs_or_drops_callers() {
             disk_tx
                 .send(DiskJob::Persist {
                     id: PersistId(1),
-                    records: vec![Bytes::from_static(b"/sd/k")],
+                    records: vec![Bytes::from_static(b"/sd/k").into()],
                     then: Vec::new(),
                     replace: false,
                 })

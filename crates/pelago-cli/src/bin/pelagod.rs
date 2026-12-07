@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use pelago_node::{
     AutoCompaction, ClusterNode, DEFAULT_QUOTA_BACKEND_BYTES, NodeConfig, PeerTlsConfig,
+    PeerTransport, derive_cluster_id,
 };
 use pelago_server::{PelagoServer, ServerTlsOptions, serve_health_incoming};
 use tokio::net::TcpListener;
@@ -144,9 +145,21 @@ struct Args {
     #[arg(long, default_value = "periodic")]
     auto_compaction_mode: String,
 
+    /// Peer-to-peer consensus transport (`tcp` or `quic`).
+    #[arg(long, default_value = "tcp", value_parser = parse_peer_transport)]
+    peer_transport: PeerTransport,
+
     /// Automatic MVCC compaction retention (`0` disables; e.g. `1h`, `30m`, `5s` or revision count).
     #[arg(long, default_value = "0")]
     auto_compaction_retention: String,
+}
+
+fn parse_peer_transport(spec: &str) -> std::result::Result<PeerTransport, String> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "tcp" => Ok(PeerTransport::Tcp),
+        "quic" => Ok(PeerTransport::Quic),
+        other => Err(format!("invalid --peer-transport '{other}'; expected tcp or quic")),
+    }
 }
 
 fn parse_on_off(spec: &str) -> std::result::Result<bool, String> {
@@ -338,16 +351,6 @@ fn build_peer_tls(args: &Args) -> Result<Option<PeerTlsConfig>> {
     }
 }
 
-fn derive_cluster_id(name: &str) -> [u8; 16] {
-    // Stable FNV-1a 128-bit hash of the cluster name.
-    let mut h: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-    for &b in name.as_bytes() {
-        h ^= u128::from(b);
-        h = h.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
-    }
-    h.to_le_bytes()
-}
-
 async fn wait_shutdown_signal() {
     #[cfg(unix)]
     {
@@ -379,6 +382,7 @@ async fn main() -> Result<()> {
     cfg.progress_notify_interval = Duration::from_secs(args.progress_notify_secs.max(1));
     cfg.client_urls = client_urls;
     cfg.peer_tls = peer_tls;
+    cfg.peer_transport = args.peer_transport;
     cfg.leader_order =
         args.leader_order.as_deref().map(|s| parse_node_id_list("leader-order", s)).transpose()?;
     cfg.initial_members = args

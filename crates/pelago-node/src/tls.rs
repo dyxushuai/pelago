@@ -68,6 +68,8 @@ impl PeerTlsConfig {
 pub(crate) struct PeerTlsState {
     pub(crate) acceptor: TlsAcceptor,
     pub(crate) connector: TlsConnector,
+    pub(crate) server_config: Arc<ServerConfig>,
+    pub(crate) client_config: Arc<ClientConfig>,
     server_name: Option<ServerName<'static>>,
 }
 
@@ -108,9 +110,13 @@ impl PeerTlsState {
             None => None,
         };
 
+        let server_config = Arc::new(server_cfg);
+        let client_config = Arc::new(client_cfg);
         Ok(Self {
-            acceptor: TlsAcceptor::from(Arc::new(server_cfg)),
-            connector: TlsConnector::from(Arc::new(client_cfg)),
+            acceptor: TlsAcceptor::from(Arc::clone(&server_config)),
+            connector: TlsConnector::from(Arc::clone(&client_config)),
+            server_config,
+            client_config,
             server_name,
         })
     }

@@ -12,6 +12,7 @@ workspace = true
 
 [features]
 default = []
+io-uring = ["dep:io-uring"]
 test-util = []
 shuttle = ["dep:shuttle"]
 
@@ -22,6 +23,7 @@ getrandom.workspace = true
 pelago-mvcc.workspace = true
 pelago-watch.workspace = true
 quepaxa.workspace = true
+quinn.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 shuttle = { version = "=0.9.8", optional = true }
@@ -29,6 +31,12 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true

@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use bytes::Bytes;
-use quepaxa::{Outbound, PersistId};
+use quepaxa::{Frame, Outbound, PersistId};
 use tracing::error;
 
 use crate::events::DiskDone;
@@ -17,7 +17,7 @@ use crate::wal::{SnapStorage, WalStorage};
 
 pub(crate) struct PendingPersist {
     pub(crate) id: PersistId,
-    pub(crate) records: Vec<Bytes>,
+    pub(crate) records: Vec<Frame>,
     pub(crate) then: Vec<Outbound>,
 }
 
@@ -25,7 +25,7 @@ impl ReplicaRuntime {
     pub(crate) fn queue_persist(
         &mut self,
         id: PersistId,
-        records: Vec<Bytes>,
+        records: Vec<Frame>,
         then: Vec<Outbound>,
         replace: bool,
     ) {
@@ -58,7 +58,7 @@ impl ReplicaRuntime {
 
 pub(crate) enum DiskJob {
     SavePeerSnapshot { through: u64, bytes: Bytes },
-    Persist { id: PersistId, records: Vec<Bytes>, then: Vec<Outbound>, replace: bool },
+    Persist { id: PersistId, records: Vec<Frame>, then: Vec<Outbound>, replace: bool },
     Stop,
 }
 
@@ -94,7 +94,7 @@ pub(crate) fn process_disk_batch<W: WalStorage, S: SnapStorage>(
     disk_done_tx: &DiskDoneTx,
     fault: &FaultState,
 ) -> bool {
-    let mut appends: Vec<Bytes> = Vec::new();
+    let mut appends: Vec<Frame> = Vec::new();
     let mut then_msgs: Vec<Outbound> = Vec::new();
     let mut last_persist: Option<PersistId> = None;
     let has_disk_write = batch

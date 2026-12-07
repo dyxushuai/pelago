@@ -109,18 +109,57 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Re-initialize an offline node's data directory into a new cluster from a `snapshot.bin`
+    /// (`PLGNSNP2`) file via QuePaxa disaster recovery (`recover_new_cluster`).
+    RecoverCluster {
+        /// Path to a saved `snapshot.bin` (`PLGNSNP2`) file.
+        input: PathBuf,
+        #[arg(long)]
+        data_dir: PathBuf,
+        /// New cluster name (must differ from the snapshot's original cluster).
+        #[arg(long)]
+        cluster_name: String,
+        /// Numeric node ID of this recovered member.
+        #[arg(long)]
+        id: u32,
+        /// Comma-separated new cluster member IDs (accepts `0,1,2` or `0=host:port,...`).
+        #[arg(long)]
+        peers: String,
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    if let Cmd::SnapshotRestore { input, data_dir, force } = args.cmd {
-        let bytes =
-            std::fs::read(&input).with_context(|| format!("read snapshot {}", input.display()))?;
-        let rev = pelago_node::restore_bootstrap_snapshot(&bytes, &data_dir, force)
+    match args.cmd {
+        Cmd::SnapshotRestore { input, data_dir, force } => {
+            let bytes = std::fs::read(&input)
+                .with_context(|| format!("read snapshot {}", input.display()))?;
+            let rev = pelago_node::restore_bootstrap_snapshot(&bytes, &data_dir, force)
+                .map_err(anyhow::Error::msg)?;
+            println!("restored {} bytes to {} (revision={rev})", bytes.len(), data_dir.display());
+            return Ok(());
+        }
+        Cmd::RecoverCluster { input, data_dir, cluster_name, id, peers, force } => {
+            let bytes = std::fs::read(&input)
+                .with_context(|| format!("read snapshot {}", input.display()))?;
+            let cluster_id = pelago_node::derive_cluster_id(&cluster_name);
+            let members = parse_peer_id_list(&peers)?;
+            let rev = pelago_node::recover_cluster_from_snapshot(
+                &bytes, &data_dir, cluster_id, id, members, force,
+            )
             .map_err(anyhow::Error::msg)?;
-        println!("restored {} bytes to {} (revision={rev})", bytes.len(), data_dir.display());
-        return Ok(());
+            println!(
+                "recovered cluster '{}' ({} bytes) to {} (revision={rev})",
+                cluster_name,
+                bytes.len(),
+                data_dir.display()
+            );
+            return Ok(());
+        }
+        _ => {}
     }
     let tls_flags_set = args.cacert.is_some()
         || args.cert.is_some()
@@ -285,9 +324,26 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("write snapshot to {}", output.display()))?;
             println!("saved {} bytes to {}", bytes.len(), output.display());
         }
-        Cmd::SnapshotRestore { .. } => unreachable!("handled offline above"),
+        Cmd::SnapshotRestore { .. } | Cmd::RecoverCluster { .. } => {
+            unreachable!("handled offline above")
+        }
     }
     Ok(())
+}
+
+fn parse_peer_id_list(spec: &str) -> Result<Vec<u32>> {
+    let mut ids = Vec::new();
+    for item in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let id_str = item.split_once('=').map_or(item, |(id, _)| id).trim();
+        let id = id_str.parse::<u32>().with_context(|| format!("invalid peer id '{item}'"))?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if ids.is_empty() {
+        bail!("--peers must contain at least one member ID");
+    }
+    Ok(ids)
 }
 
 fn parse_member_id(raw: &str) -> Result<u64> {
