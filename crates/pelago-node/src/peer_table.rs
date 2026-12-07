@@ -86,7 +86,7 @@ struct PeerTableInner {
     peers: RwLock<HashMap<u32, ManagedPeer>>,
     tls: Option<PeerTlsState>,
     fault: FaultState,
-    dialer: PeerDialer,
+    dialer: RwLock<PeerDialer>,
     rt: tokio::runtime::Handle,
 }
 
@@ -98,6 +98,7 @@ pub(crate) struct PeerTable {
 }
 
 impl PeerTable {
+    #[cfg(test)]
     pub(crate) fn new(
         me: u32,
         initial: &HashMap<u32, SocketAddr>,
@@ -122,7 +123,7 @@ impl PeerTable {
                 peers: RwLock::new(HashMap::with_capacity(initial.len())),
                 tls,
                 fault,
-                dialer,
+                dialer: RwLock::new(dialer),
                 rt,
             }),
         };
@@ -150,13 +151,14 @@ impl PeerTable {
             return;
         }
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let dialer = self.inner.dialer.read().expect("peer dialer lock poisoned").clone();
         let link = PeerLink::spawn_with_dialer(
             id,
             addr,
             self.inner.tls.clone(),
             shutdown_rx,
             self.inner.fault.clone(),
-            self.inner.dialer.clone(),
+            dialer,
             &self.inner.rt,
         );
         if let Some(old) = guard.insert(id, ManagedPeer { link, addr, shutdown_tx }) {
@@ -206,9 +208,22 @@ impl PeerTable {
     }
 
     pub(crate) fn shutdown_all(&self) {
+        *self.inner.dialer.write().expect("peer dialer lock poisoned") = PeerDialer::Tokio;
         let mut guard = self.inner.peers.write().expect("peer table lock poisoned");
         for (_, peer) in guard.drain() {
             let _ = peer.shutdown_tx.send(true);
+        }
+    }
+
+    pub(crate) async fn shutdown_and_wait(&self) {
+        *self.inner.dialer.write().expect("peer dialer lock poisoned") = PeerDialer::Tokio;
+        let drained: Vec<_> = {
+            let mut guard = self.inner.peers.write().expect("peer table lock poisoned");
+            guard.drain().map(|(_, p)| p).collect()
+        };
+        for peer in drained {
+            let _ = peer.shutdown_tx.send(true);
+            peer.link.shutdown_and_wait().await;
         }
     }
 }

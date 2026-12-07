@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 use pelago_mvcc::{Applied, Command, PutReq, RangeReq, Store};
-use quepaxa::{Action, Config as QuepaxaConfig, Input, NodeId, Replica, Slot, Timestamp};
+use quepaxa::{Action, Config as QuepaxaConfig, Frame, Input, NodeId, Replica, Slot, Timestamp};
 use tokio::sync::{mpsc as tmpsc, oneshot};
 
 use crate::NodeError;
@@ -149,7 +149,7 @@ fn pct_peer_snapshot_deferral_and_wal_failure_p1_invariants() {
     let mut init_records = Vec::new();
     for a in init_acts {
         if let Action::Persist { records, .. } = a {
-            init_records.extend(records);
+            init_records.extend(records.into_iter().map(Frame::into_bytes));
         }
     }
     let mut leader_replica = Replica::new(

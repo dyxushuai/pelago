@@ -1,3 +1,5 @@
+use std::io::Write;
+
 use super::*;
 use proptest::prelude::*;
 
@@ -7,7 +9,11 @@ fn wal_append_recover_replace_and_torn_tail() {
     let (mut wal, initial) = Wal::open(tmp.path()).unwrap();
     assert!(initial.is_empty());
 
-    wal.append(&[Bytes::from_static(b"rec-1"), Bytes::from_static(b"rec-2")]).unwrap();
+    wal.append(&[
+        Frame::from_bytes(Bytes::from_static(b"rec-1")),
+        Frame::from_bytes(Bytes::from_static(b"rec-2")),
+    ])
+    .unwrap();
     // Append a torn partial tail and ensure recovery truncates only the tail.
     let log_path = wal.active_path().to_path_buf();
     drop(wal);
@@ -19,7 +25,7 @@ fn wal_append_recover_replace_and_torn_tail() {
     assert_eq!(recs, vec![Bytes::from_static(b"rec-1"), Bytes::from_static(b"rec-2")]);
 
     // Replace rotates to a newer segment atomically and supersedes the old segment.
-    let old_seg = wal.replace(&[Bytes::from_static(b"compacted")]).unwrap();
+    let old_seg = wal.replace(&[Frame::from_bytes(Bytes::from_static(b"compacted"))]).unwrap();
     assert_eq!(old_seg, log_path);
     assert_ne!(wal.active_path(), log_path);
     drop(wal);
@@ -31,9 +37,9 @@ fn wal_append_recover_replace_and_torn_tail() {
 fn wal_segment_rotation_crash_recovery_picks_highest_segment() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut wal, _) = Wal::open(tmp.path()).unwrap();
-    wal.append(&[Bytes::from_static(b"seg1-old")]).unwrap();
+    wal.append(&[Frame::from_bytes(Bytes::from_static(b"seg1-old"))]).unwrap();
     let seg1 = wal.active_path().to_path_buf();
-    let old = wal.replace(&[Bytes::from_static(b"seg2-new")]).unwrap();
+    let old = wal.replace(&[Frame::from_bytes(Bytes::from_static(b"seg2-new"))]).unwrap();
     assert_eq!(old, seg1);
     let seg2 = wal.active_path().to_path_buf();
     // Simulate crash after rename before deferred unlink ran: both segments remain on disk.
@@ -69,7 +75,7 @@ fn p3_disk_writer_saves_snapshot_before_wal_replace_and_aborts_on_failure() {
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let (mut wal, _) = Wal::open(tmp.path()).unwrap();
-    wal.append(&[Bytes::from_static(b"pre-existing")]).unwrap();
+    wal.append(&[Frame::from_bytes(Bytes::from_static(b"pre-existing"))]).unwrap();
     let snapshots = SnapshotStore::new(tmp.path());
     let peers = crate::peer_table::PeerTable::new(
         0,
@@ -93,7 +99,7 @@ fn p3_disk_writer_saves_snapshot_before_wal_replace_and_aborts_on_failure() {
     disk_tx
         .send(crate::disk_writer::DiskJob::Persist {
             id: quepaxa::PersistId(2),
-            records: vec![Bytes::from_static(b"should-not-replace")],
+            records: vec![Frame::from_bytes(Bytes::from_static(b"should-not-replace"))],
             then: Vec::new(),
             replace: true,
         })
@@ -138,7 +144,7 @@ fn p3_disk_writer_saves_snapshot_before_wal_replace_and_aborts_on_failure() {
     disk_tx2
         .send(crate::disk_writer::DiskJob::Persist {
             id: quepaxa::PersistId(3),
-            records: vec![Bytes::from_static(b"after-snap")],
+            records: vec![Frame::from_bytes(Bytes::from_static(b"after-snap"))],
             then: Vec::new(),
             replace: true,
         })
@@ -194,7 +200,8 @@ proptest! {
         let tmp = tempfile::tempdir().unwrap();
         let (mut wal, _) = Wal::open(tmp.path()).unwrap();
         let byte_recs: Vec<Bytes> = records.into_iter().map(Bytes::from).collect();
-        wal.append(&byte_recs).unwrap();
+        let frame_recs: Vec<Frame> = byte_recs.iter().cloned().map(Frame::from_bytes).collect();
+        wal.append(&frame_recs).unwrap();
         let log_path = wal.active_path().to_path_buf();
         drop(wal);
 
@@ -264,13 +271,14 @@ proptest! {
 
         let mut expected: Vec<Bytes> = Vec::new();
         for (do_replace, recs) in batches {
-            let brecs: Vec<Bytes> = recs.into_iter().map(Bytes::from).collect();
+            let frecs: Vec<Frame> =
+                recs.into_iter().map(|r| Frame::from_bytes(Bytes::from(r))).collect();
             if do_replace {
-                let _old = wal.replace(&brecs).unwrap();
-                expected = brecs;
+                let _old = wal.replace(&frecs).unwrap();
+                expected = frecs.into_iter().map(Frame::into_bytes).collect();
             } else {
-                wal.append(&brecs).unwrap();
-                expected.extend(brecs);
+                wal.append(&frecs).unwrap();
+                expected.extend(frecs.into_iter().map(Frame::into_bytes));
             }
         }
         let log_path = wal.active_path().to_path_buf();
@@ -320,4 +328,145 @@ proptest! {
             }
         }
     }
+}
+
+#[test]
+fn wal_two_segment_frames_roundtrip_and_auto_uring_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f1 = Frame::from_parts(Bytes::from_static(b"head-one-"), Bytes::from_static(b"tail-one"));
+    let f2 = Frame::from_parts(Bytes::from_static(b"head-two-"), Bytes::from_static(b"tail-two"));
+
+    // Explicit EPERM probe failure falls back cleanly to VectoredWalBackend.
+    let eperm = AutoWalBackend::open_with_probe_error(true, Some(libc::EPERM));
+    assert!(!eperm.is_io_uring());
+    assert_eq!(eperm.name(), "vectored-sync");
+    let (mut wal, _) = Wal::open_with_backend(tmp.path(), eperm).unwrap();
+    wal.append(&[f1.clone()]).unwrap();
+    let _old = wal.replace(&[f1.clone(), f2.clone()]).unwrap();
+    drop(wal);
+
+    // Reopen via default backend and compare bit-for-bit.
+    let (wal2, recs) = Wal::open(tmp.path()).unwrap();
+    let _ = wal2;
+    assert_eq!(
+        recs,
+        vec![Bytes::from_static(b"head-one-tail-one"), Bytes::from_static(b"head-two-tail-two")]
+    );
+}
+
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+#[test]
+fn wal_uring_backend_append_replace_and_torn_tail_parity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut wal, _) = Wal::open_with_uring(tmp.path(), true).unwrap();
+    let f1 = Frame::from_parts(Bytes::from_static(b"uring-h1-"), Bytes::from_static(b"uring-t1"));
+    let f2 = Frame::from_bytes(Bytes::from_static(b"uring-rec-2"));
+    wal.append(&[f1.clone(), f2.clone()]).unwrap();
+    let log_path = wal.active_path().to_path_buf();
+    drop(wal);
+
+    let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+    f.write_all(&[0xDE, 0xAD, 0xBE]).unwrap();
+    drop(f);
+
+    let (mut wal2, recovered) = Wal::open_with_uring(tmp.path(), true).unwrap();
+    assert_eq!(
+        recovered,
+        vec![Bytes::from_static(b"uring-h1-uring-t1"), Bytes::from_static(b"uring-rec-2")]
+    );
+    let _old = wal2.replace(&[f2.clone()]).unwrap();
+    drop(wal2);
+    let (_, after_replace) = Wal::open(tmp.path()).unwrap();
+    assert_eq!(after_replace, vec![f2.into_bytes()]);
+}
+
+#[test]
+fn recover_cluster_from_node_snapshot_writes_clean_wal_and_guards_cluster_id() {
+    use pelago_mvcc::{Command, PutReq};
+    use quepaxa::{Action, Config as QCfg, Input, NodeId, Replica, Slot, Timestamp};
+
+    let old_cluster = [0x11; 16];
+    let new_cluster = [0x22; 16];
+    let cfg = QCfg::new(old_cluster, NodeId(0), vec![NodeId(0)], [0x33; 32]);
+    let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+    let mut actions = Vec::new();
+    let mut committed = false;
+    let mut core_state = None;
+    let cmd = Command::Put(PutReq {
+        key: Bytes::from_static(b"/dr/k"),
+        value: Bytes::from_static(b"dr-v"),
+        ..Default::default()
+    });
+    let mut store = pelago_mvcc::Store::new();
+    let mut ts = 0u64;
+    let mut proposed = false;
+
+    while core_state.is_none() {
+        actions.clear();
+        r.poll_actions(&mut actions);
+        for a in actions.drain(..) {
+            match a {
+                Action::Persist { id, .. } => {
+                    ts += 1;
+                    r.handle(Timestamp(ts), Input::Persisted(id)).unwrap();
+                }
+                Action::Commit { slot, entries } => {
+                    for e in entries {
+                        let c = pelago_mvcc::Command::decode(&e.payload).unwrap();
+                        store.apply(&c).unwrap();
+                    }
+                    committed = true;
+                    core_state = Some((slot.0, r.core_state()));
+                }
+                _ => {}
+            }
+        }
+        if !proposed && r.incarnation() > 0 {
+            if r.propose(Timestamp(ts + 1), cmd.encode()).is_ok() {
+                proposed = true;
+            } else {
+                ts += 1_000_000;
+                let _ = r.handle_timeout(Timestamp(ts));
+            }
+        }
+    }
+    assert!(committed);
+    let (through, core) = core_state.unwrap();
+    let view = store.snapshot_view();
+    let snap_bytes = encode_node_snapshot_view(through, &core, &view);
+
+    let dst = tempfile::tempdir().unwrap();
+    // Reusing the original cluster_id must be refused by Replica::recover_new_cluster.
+    let err =
+        recover_cluster_from_snapshot(&snap_bytes, dst.path(), old_cluster, 0, vec![0], false)
+            .unwrap_err();
+    assert!(err.contains("cluster_id"), "{err}");
+
+    let rev =
+        recover_cluster_from_snapshot(&snap_bytes, dst.path(), new_cluster, 0, vec![0], false)
+            .unwrap();
+    assert_eq!(rev, store.revision());
+
+    // Non-empty target refuses overwrite unless `force = true`.
+    assert!(
+        recover_cluster_from_snapshot(&snap_bytes, dst.path(), new_cluster, 0, vec![0], false)
+            .is_err()
+    );
+    let rev2 =
+        recover_cluster_from_snapshot(&snap_bytes, dst.path(), new_cluster, 0, vec![0], true)
+            .unwrap();
+    assert_eq!(rev2, rev);
+
+    // Recovered WAL opens cleanly into Replica::new on the new cluster_id.
+    let (_, recs) = Wal::open(dst.path()).unwrap();
+    let new_cfg = QCfg::new(new_cluster, NodeId(0), vec![NodeId(0)], [0x44; 32]);
+    let mut recovered = Replica::new(new_cfg, recs, Timestamp(0)).unwrap();
+    recovered.poll_actions(&mut Vec::new());
+    let snaps = SnapshotStore::new(dst.path());
+    let loaded = decode_node_snapshot(&snaps.load().unwrap().unwrap()).unwrap();
+    assert_eq!(loaded.store.revision(), store.revision());
+    assert_eq!(
+        recovered.install_snapshot(Timestamp(0), Slot(loaded.through), loaded.core),
+        Ok(false)
+    );
 }

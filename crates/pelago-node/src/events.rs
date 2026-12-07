@@ -224,12 +224,16 @@ pub fn wire_cluster_id(id: [u8; 16]) -> u64 {
 }
 
 pub(crate) fn map_quepaxa_err(e: quepaxa::Error) -> NodeError {
+    if e.is_retryable() {
+        return match e {
+            quepaxa::Error::Busy => NodeError::Busy,
+            _ => NodeError::FailedPrecondition(e.to_string()),
+        };
+    }
     match e {
-        quepaxa::Error::Busy => NodeError::Busy,
         quepaxa::Error::PayloadTooLarge => NodeError::PayloadTooLarge,
         quepaxa::Error::Fenced => NodeError::Fenced,
         quepaxa::Error::InvalidConfig(why) => NodeError::InvalidArgument(why.to_owned()),
-        quepaxa::Error::ReconfigurationPending => NodeError::FailedPrecondition(e.to_string()),
         other => NodeError::Consensus(other.to_string()),
     }
 }

@@ -45,8 +45,8 @@ fn redial_watchdog_recovers_held_and_partitioned_peer_links() -> turmoil::Result
                 PeerMesh::start_turmoil(SIM_PEER_PORT, None, in_tx, sd_rx, FaultState::default())
                     .await?;
             while let Some(frame) = in_rx.recv().await {
-                if let PeerFrame::Consensus(b) = frame
-                    && b == marker_rx
+                if let PeerFrame::Consensus(f) = frame
+                    && f.into_bytes() == marker_rx
                 {
                     arrived_rx.lock().unwrap().push(turmoil::sim_elapsed().unwrap());
                 }
@@ -72,7 +72,7 @@ fn redial_watchdog_recovers_held_and_partitioned_peer_links() -> turmoil::Result
         tokio::spawn(async move {
             loop {
                 feed.send_frame(
-                    PeerFrame::Consensus(Bytes::from(vec![0x11; 1024])),
+                    PeerFrame::Consensus(quepaxa::Frame::from_bytes(Bytes::from(vec![0x11; 1024]))),
                     OutboundClass::Consensus,
                 );
                 tokio::time::sleep(Duration::from_millis(15)).await;
@@ -83,7 +83,10 @@ fn redial_watchdog_recovers_held_and_partitioned_peer_links() -> turmoil::Result
         tokio::time::sleep(Duration::from_secs(3)).await;
         turmoil::release("sender", "receiver");
         tokio::time::sleep(Duration::from_millis(200)).await;
-        link.send_frame(PeerFrame::Consensus(marker.clone()), OutboundClass::Consensus);
+        link.send_frame(
+            PeerFrame::Consensus(quepaxa::Frame::from_bytes(marker.clone())),
+            OutboundClass::Consensus,
+        );
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(arrived_drv.lock().unwrap().len(), 1, "marker must arrive after release");
 
@@ -93,7 +96,10 @@ fn redial_watchdog_recovers_held_and_partitioned_peer_links() -> turmoil::Result
         turmoil::repair("sender", "receiver");
         let repaired_at = turmoil::sim_elapsed().unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
-        link.send_frame(PeerFrame::Consensus(marker), OutboundClass::Consensus);
+        link.send_frame(
+            PeerFrame::Consensus(quepaxa::Frame::from_bytes(marker)),
+            OutboundClass::Consensus,
+        );
         tokio::time::sleep(Duration::from_secs(3)).await;
         let log = arrived_drv.lock().unwrap();
         assert_eq!(log.len(), 2, "second marker must arrive after partition repair");

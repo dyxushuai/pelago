@@ -159,10 +159,10 @@ impl ReplicaRuntime {
 
     pub(crate) fn handle_peer_frame(&mut self, frame: PeerFrame) {
         match frame {
-            PeerFrame::Consensus(bytes) => {
+            PeerFrame::Consensus(frame) => {
                 if !self.fenced {
                     let now = self.now_ts();
-                    if let Err(e) = self.replica.handle(now, Input::Message(bytes)) {
+                    if let Err(e) = self.replica.handle(now, Input::Message(frame.into_bytes())) {
                         warn!("node {}: replica.handle(Message) failed: {e}", self.cfg.id);
                     }
                     self.drain_actions();

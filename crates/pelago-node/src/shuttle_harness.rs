@@ -12,7 +12,7 @@ use tokio::time::Instant;
 
 use bytes::Bytes;
 use pelago_mvcc::{Command, CompactReq, Store};
-use quepaxa::{Config as QuepaxaConfig, NodeId, Replica, Timestamp};
+use quepaxa::{Config as QuepaxaConfig, Frame, NodeId, Replica, Timestamp};
 use tokio::sync::mpsc as tmpsc;
 
 use crate::auto_compactor::AutoCompaction;
@@ -55,7 +55,7 @@ pub(crate) struct MemWal {
 }
 
 impl WalStorage for MemWal {
-    fn append(&mut self, records: &[Bytes]) -> io::Result<()> {
+    fn append(&mut self, records: &[Frame]) -> io::Result<()> {
         let mut st = self.state.lock().unwrap();
         st.appends += 1;
         if self.fail_at_append == Some(st.appends)
@@ -63,17 +63,17 @@ impl WalStorage for MemWal {
         {
             return Err(io::Error::other("injected wal append failure"));
         }
-        st.records.extend_from_slice(records);
+        st.records.extend(records.iter().map(Frame::to_bytes));
         Ok(())
     }
 
-    fn replace(&mut self, records: &[Bytes]) -> io::Result<PathBuf> {
+    fn replace(&mut self, records: &[Frame]) -> io::Result<PathBuf> {
         let mut st = self.state.lock().unwrap();
         st.replaces += 1;
         if self.fail_at_replace == Some(st.replaces) {
             return Err(io::Error::other("injected wal replace failure"));
         }
-        st.records = records.to_vec();
+        st.records = records.iter().map(Frame::to_bytes).collect();
         Ok(PathBuf::from(format!("mem-wal-{}.log", st.replaces)))
     }
 

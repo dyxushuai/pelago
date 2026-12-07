@@ -63,8 +63,20 @@ use crate::sync::{Arc, AtomicBool, disk_done_channel, thread, unbounded_job_chan
 pub use crate::tls::PeerTlsConfig;
 use crate::tls::PeerTlsState;
 use crate::transport::PeerMesh;
-pub use crate::wal::restore_bootstrap_snapshot;
+pub use crate::transport::PeerTransport;
 use crate::wal::{SnapshotStore, Wal};
+pub use crate::wal::{recover_cluster_from_snapshot, restore_bootstrap_snapshot};
+
+/// Derives a deterministic 16-byte cluster identifier from a human-readable cluster name.
+#[must_use]
+pub fn derive_cluster_id(name: &str) -> [u8; 16] {
+    let mut h: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    for &b in name.as_bytes() {
+        h ^= u128::from(b);
+        h = h.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+    }
+    h.to_le_bytes()
+}
 
 /// Configuration for starting one [`ClusterNode`].
 #[derive(Clone, Debug)]
@@ -89,8 +101,10 @@ pub struct NodeConfig {
     pub snapshot_min_interval: Duration,
     /// Periodic interval for `Watch` progress notifications.
     pub progress_notify_interval: Duration,
-    /// Optional TLS / mTLS configuration for peer TCP links (plaintext when `None`).
+    /// Optional TLS / mTLS configuration for peer links (plaintext TCP when `None`; required for QUIC).
     pub peer_tls: Option<PeerTlsConfig>,
+    /// Peer-to-peer transport protocol (`Tcp` by default, or `Quic`).
+    pub peer_transport: PeerTransport,
     /// Optional preferred leader order (every member ID once).
     pub leader_order: Option<Vec<u32>>,
     /// Optional `quepaxa::Config::retransmit_interval` in milliseconds.
@@ -143,6 +157,7 @@ impl NodeConfig {
             snapshot_min_interval: Duration::from_secs(5),
             progress_notify_interval: Duration::from_secs(10),
             peer_tls: None,
+            peer_transport: PeerTransport::default(),
             leader_order: None,
             retransmit_ms: None,
             hedge_min_ms: None,
@@ -230,6 +245,7 @@ pub struct ClusterNode {
     handle: NodeHandle,
     peer_addr: SocketAddr,
     peers: PeerTable,
+    _peer_mesh: PeerMesh,
     #[cfg(feature = "test-util")]
     fault: FaultState,
     shutdown_tx: watch::Sender<bool>,
@@ -264,7 +280,11 @@ impl ClusterNode {
         let mut seed = [0u8; 32];
         getrandom::fill(&mut seed).map_err(|e| NodeError::Consensus(format!("rng failed: {e}")))?;
 
-        let peer_scheme = if peer_tls_state.is_some() { "https" } else { "tcp" };
+        let peer_scheme = match (cfg.peer_transport, peer_tls_state.is_some()) {
+            (PeerTransport::Quic, _) => "quic",
+            (PeerTransport::Tcp, true) => "https",
+            (PeerTransport::Tcp, false) => "tcp",
+        };
         let (replica, rt_cfg) = build_replica_and_rt_cfg(cfg.clone(), records, seed, peer_scheme)?;
 
         let (events_tx, events_rx) = mpsc::channel(4096);
@@ -272,17 +292,23 @@ impl ClusterNode {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let fault = FaultState::default();
 
-        let mesh = PeerMesh::start(
+        let (mesh, dialer) = PeerMesh::start_tcp_or_quic(
             cfg.listen_peer,
+            cfg.peer_transport,
             peer_tls_state.clone(),
             peer_tx,
             shutdown_rx.clone(),
             fault.clone(),
             &tokio_rt,
-        )
-        .map_err(|e| NodeError::Storage(format!("bind peer {}: {e}", cfg.listen_peer)))?;
-        let peers =
-            PeerTable::new(cfg.id, &cfg.peers, peer_tls_state, fault.clone(), tokio_rt.clone());
+        )?;
+        let peers = PeerTable::new_with_dialer(
+            cfg.id,
+            &cfg.peers,
+            peer_tls_state,
+            fault.clone(),
+            dialer,
+            tokio_rt.clone(),
+        );
 
         let fenced = Arc::new(AtomicBool::new(false));
         let (disk_done_tx, disk_done_rx) = disk_done_channel();
@@ -313,6 +339,7 @@ impl ClusterNode {
             handle,
             peer_addr: mesh.listen_addr,
             peers,
+            _peer_mesh: mesh,
             #[cfg(feature = "test-util")]
             fault,
             shutdown_tx,
@@ -345,7 +372,7 @@ impl ClusterNode {
     /// Gracefully shuts down the consensus loop, peer mesh, WAL writer, and snapshot worker.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
-        self.peers.shutdown_all();
+        self.peers.shutdown_and_wait().await;
         let _ = self.events_tx.try_send(Ev::Shutdown);
         if let Some(task) = self.loop_task.take() {
             let _ = task.await;
@@ -356,6 +383,7 @@ impl ClusterNode {
         if let Some(t) = self.snap_thread.take() {
             let _ = t.join();
         }
+        self._peer_mesh.shutdown().await;
     }
 }
 

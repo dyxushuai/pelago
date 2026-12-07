@@ -8,6 +8,7 @@ use std::time::Duration;
 use bytes::Bytes;
 #[cfg(test)]
 use bytes::BytesMut;
+use quepaxa::Frame;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio_rustls::client::TlsStream as ClientTlsStream;
@@ -16,11 +17,11 @@ use crate::tls::PeerTlsState;
 
 pub(crate) const SNAPSHOT_CHUNK: usize = 32 << 10;
 
-/// Wire frame exchanged between pelago peer nodes over TCP (or TLS).
+/// Wire frame exchanged between pelago peer nodes over TCP (or TLS / QUIC).
 #[derive(Clone, Debug)]
 pub(crate) enum PeerFrame {
-    /// QuePaxa consensus protocol message.
-    Consensus(Bytes),
+    /// QuePaxa consensus protocol message (2-segment zero-copy frame).
+    Consensus(Frame),
     /// Request the peer's latest node snapshot (`from` is the requester's node ID).
     SnapshotRequest { from: u32 },
     /// Response carrying an encoded node snapshot (`from` is the sender's node ID).
@@ -29,13 +30,14 @@ pub(crate) enum PeerFrame {
     LearnerProgress { from: u32, applied: u64 },
 }
 
-/// Stack-framed peer wire message holding an inline `[len][tag][meta]` header plus a zero-copy
-/// `Bytes` payload for vectored (`IoSlice`) writes without copying payload bytes.
+/// Stack-framed peer wire message holding an inline `[len][tag][meta]` header plus two zero-copy
+/// `Bytes` segments for vectored (`IoSlice` / QUIC chunks) writes without flattening payloads.
 #[derive(Clone, Debug)]
 pub(crate) struct WireFrame {
     hdr: [u8; 17],
     hdr_len: u8,
-    pub(crate) payload: Bytes,
+    pub(crate) head: Bytes,
+    pub(crate) tail: Bytes,
 }
 
 impl WireFrame {
@@ -46,17 +48,18 @@ impl WireFrame {
 
     #[inline]
     pub(crate) fn total_len(&self) -> usize {
-        self.hdr_len as usize + self.payload.len()
+        self.hdr_len as usize + self.head.len() + self.tail.len()
     }
 
     #[inline]
     pub(crate) fn body_len(&self) -> usize {
-        (self.hdr_len as usize - 4) + self.payload.len()
+        (self.hdr_len as usize - 4) + self.head.len() + self.tail.len()
     }
 
-    fn build(tag: u8, from: Option<u32>, applied: Option<u64>, payload: Bytes) -> Self {
+    fn build(tag: u8, from: Option<u32>, applied: Option<u64>, frame: Frame) -> Self {
+        let (head, tail) = frame.into_parts();
         let extra = if from.is_some() { 4 } else { 0 } + if applied.is_some() { 8 } else { 0 };
-        let body_len = 1 + extra + payload.len();
+        let body_len = 1 + extra + head.len() + tail.len();
         let mut hdr = [0u8; 17];
         hdr[..4].copy_from_slice(
             &u32::try_from(body_len).expect("frame exceeds u32::MAX").to_le_bytes(),
@@ -71,7 +74,25 @@ impl WireFrame {
             hdr[pos..pos + 8].copy_from_slice(&a.to_le_bytes());
             pos += 8;
         }
-        Self { hdr, hdr_len: pos as u8, payload }
+        Self { hdr, hdr_len: pos as u8, head, tail }
+    }
+}
+
+fn push_segment<'a>(
+    seg: &'a [u8],
+    rem_off: &mut usize,
+    slices: &mut [IoSlice<'a>],
+    count: &mut usize,
+) {
+    if *count >= slices.len() {
+        return;
+    }
+    if *rem_off < seg.len() {
+        slices[*count] = IoSlice::new(&seg[*rem_off..]);
+        *count += 1;
+        *rem_off = 0;
+    } else {
+        *rem_off -= seg.len();
     }
 }
 
@@ -90,20 +111,13 @@ pub(crate) async fn write_all_vectored_timed<S: AsyncWrite + Unpin>(
         let mut cur_off = offset;
         while cur_idx < frames.len() && count < MAX_IOV {
             let f = &frames[cur_idx];
-            let hdr = f.header();
-            if cur_off < hdr.len() {
-                slices[count] = IoSlice::new(&hdr[cur_off..]);
-                count += 1;
-                if count < MAX_IOV && !f.payload.is_empty() {
-                    slices[count] = IoSlice::new(&f.payload);
-                    count += 1;
-                }
-            } else {
-                let p_off = cur_off - hdr.len();
-                if p_off < f.payload.len() {
-                    slices[count] = IoSlice::new(&f.payload[p_off..]);
-                    count += 1;
-                }
+            let mut rem = cur_off;
+            push_segment(f.header(), &mut rem, &mut slices, &mut count);
+            if !f.head.is_empty() {
+                push_segment(&f.head, &mut rem, &mut slices, &mut count);
+            }
+            if !f.tail.is_empty() {
+                push_segment(&f.tail, &mut rem, &mut slices, &mut count);
             }
             cur_idx += 1;
             cur_off = 0;
@@ -160,11 +174,13 @@ pub(crate) async fn write_all_timed<S: AsyncWrite + Unpin>(
 impl PeerFrame {
     pub(crate) fn into_wire(self) -> WireFrame {
         match self {
-            Self::Consensus(b) => WireFrame::build(1, None, None, b),
-            Self::SnapshotRequest { from } => WireFrame::build(2, Some(from), None, Bytes::new()),
-            Self::SnapshotResponse { from, data } => WireFrame::build(3, Some(from), None, data),
+            Self::Consensus(frame) => WireFrame::build(1, None, None, frame),
+            Self::SnapshotRequest { from } => WireFrame::build(2, Some(from), None, Frame::new()),
+            Self::SnapshotResponse { from, data } => {
+                WireFrame::build(3, Some(from), None, Frame::from_bytes(data))
+            }
             Self::LearnerProgress { from, applied } => {
-                WireFrame::build(4, Some(from), Some(applied), Bytes::new())
+                WireFrame::build(4, Some(from), Some(applied), Frame::new())
             }
         }
     }
@@ -174,14 +190,15 @@ impl PeerFrame {
         let wf = self.clone().into_wire();
         let mut buf = BytesMut::with_capacity(wf.total_len());
         buf.extend_from_slice(wf.header());
-        buf.extend_from_slice(&wf.payload);
+        buf.extend_from_slice(&wf.head);
+        buf.extend_from_slice(&wf.tail);
         buf.freeze()
     }
 
     pub(crate) fn decode(raw: Bytes) -> Option<Self> {
         let (&tag, rest) = raw.split_first()?;
         match tag {
-            1 => Some(Self::Consensus(raw.slice(1..))),
+            1 => Some(Self::Consensus(Frame::from_bytes(raw.slice(1..)))),
             2 if rest.len() == 4 => {
                 let from = u32::from_le_bytes(rest.try_into().ok()?);
                 Some(Self::SnapshotRequest { from })
@@ -282,7 +299,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> OutboundConn<S> {
                 tls_scratch.reserve(total);
                 for f in frames {
                     tls_scratch.extend_from_slice(f.header());
-                    tls_scratch.extend_from_slice(&f.payload);
+                    tls_scratch.extend_from_slice(&f.head);
+                    tls_scratch.extend_from_slice(&f.tail);
                 }
                 write_all_timed(&mut **stream, tls_scratch, stall_timeout).await?;
                 if tls_scratch.capacity() > (4 << 20) {
@@ -301,7 +319,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> OutboundConn<S> {
         shutdown: &mut watch::Receiver<bool>,
     ) -> std::io::Result<bool> {
         let mut hdr_written = false;
-        let payload = &frame.payload;
+        let payload = &frame.head;
         if payload.is_empty() {
             self.write_all_stream(frame.header(), stall_timeout).await?;
             self.flush_timed(stall_timeout).await?;
@@ -342,7 +360,7 @@ mod tests {
             let _ = PeerFrame::decode(Bytes::from(fuzz));
 
             let frames = vec![
-                PeerFrame::Consensus(Bytes::from(payload.clone())),
+                PeerFrame::Consensus(Frame::from_bytes(Bytes::from(payload.clone()))),
                 PeerFrame::SnapshotRequest { from },
                 PeerFrame::SnapshotResponse { from, data: Bytes::from(payload) },
                 PeerFrame::LearnerProgress { from, applied },
